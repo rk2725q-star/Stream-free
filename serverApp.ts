@@ -1438,12 +1438,23 @@ export async function createStreamVaultApp(): Promise<Express> {
   app.post('/api/admin/tg/target', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
     try {
       const { target_chat } = req.body as { target_chat?: string };
-      const updated = await telegramStorage.setTargetChat(String(target_chat || 'me'));
+      const updated = await telegramStorage.setTargetChat(String(target_chat || 'auto'));
       await catalogStore.pushToTelegramNow();
       await userStore.syncFromTelegram();
       res.json({ ok: true, target_chat: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to switch channel' });
+    }
+  });
+
+  app.post('/api/admin/tg/create-vault', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
+    try {
+      const targetChat = await telegramStorage.switchToAutoPrivateVault();
+      await catalogStore.pushToTelegramNow();
+      await userStore.syncFromTelegram();
+      res.json({ ok: true, target_chat: targetChat });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create private vault channel' });
     }
   });
 

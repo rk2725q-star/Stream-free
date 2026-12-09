@@ -13,7 +13,7 @@ Add these in **Vercel → Project Settings → Environment Variables** (never co
 - `TELEGRAM_API_ID`
 - `TELEGRAM_API_HASH`
 - `TELEGRAM_SESSION_STRING` (generated via Admin Dashboard Phone OTP login or any Telethon/GramJS `StringSession`)
-- `STORAGE_CHANNEL_ID` (`me` or your private channel ID `-100xxxxxxxxxx`)
+- `STORAGE_CHANNEL_ID` (optional — leave unset or `auto` to auto-create and reuse a private `StreamVault Private Storage` channel, or set a specific `-100xxxxxxxxxx` channel ID / `me`)
 - `ADMIN_SECRET` (your Admin console password, min 8 chars)
 - `SESSION_SECRET` (random 32+ char signing secret)
 

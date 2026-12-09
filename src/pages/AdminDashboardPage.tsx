@@ -778,7 +778,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {tgDialogs.length > 0 && (
                   <select
-                    value={telegramStatus.target_chat || 'me'}
+                    value={telegramStatus.target_chat || 'auto'}
                     onChange={(e) => void handleTargetChatChange(e.target.value)}
                     aria-label="Telegram storage channel"
                     className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-emerald-500/30 text-xs text-emerald-100"
@@ -790,11 +790,33 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     ))}
                   </select>
                 )}
-                {telegramStatus.target_chat && (
+                {telegramStatus.target_chat === 'me' && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const res = await fetch('/api/admin/tg/create-vault', {
+                          method: 'POST',
+                          credentials: 'include',
+                          headers: getAdminRequestHeaders(),
+                        });
+                        if (!res.ok) throw new Error('Failed');
+                        await refreshTelegramStatus();
+                        toast.success('Switched to auto Private Telegram Channel!');
+                      } catch {
+                        toast.error('Could not create private Telegram channel');
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-emerald-500/30 text-xs text-emerald-200 cursor-pointer"
+                  >
+                    Use Auto Private Channel
+                  </button>
+                )}
+                {telegramStatus.target_chat && telegramStatus.target_chat !== 'auto' && (
                   <button
                     type="button"
                     onClick={() => {
-                      void navigator.clipboard.writeText(telegramStatus.target_chat || 'me');
+                      void navigator.clipboard.writeText(telegramStatus.target_chat || 'auto');
                       toast.success(`Copied STORAGE_CHANNEL_ID: ${telegramStatus.target_chat}`);
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 font-mono cursor-pointer"

@@ -78,7 +78,7 @@ function loadInitialTargetChat(): string {
   } catch {
     // Ignore
   }
-  return 'me';
+  return 'auto';
 }
 
 function saveFallbackTargetChat(target: string): void {
@@ -89,11 +89,16 @@ function saveFallbackTargetChat(target: string): void {
   }
 }
 
+const AUTO_CHANNEL_TITLE = 'StreamVault Private Storage';
+
 class DirectTelegramStorage {
   private sessionString: string = loadInitialSessionString();
   private targetChat: string = loadInitialTargetChat();
   private client: TelegramClient | null = null;
   private connectPromise: Promise<TelegramClient> | null = null;
+  private autoChannelPeer: Api.TypeInputPeer | null = null;
+  private autoChannelId: string | null = null;
+  private autoChannelPromise: Promise<Api.TypeInputPeer> | null = null;
   private readonly kvLocks = new Map<string, Promise<unknown>>();
 
   public hasApiCredentials(): boolean {
@@ -101,6 +106,9 @@ class DirectTelegramStorage {
   }
 
   public getTargetChat(): string {
+    if (this.targetChat === 'auto' && this.autoChannelId) {
+      return this.autoChannelId;
+    }
     return this.targetChat;
   }
 
@@ -165,15 +173,68 @@ class DirectTelegramStorage {
   }
 
   private async resetClient(): Promise<void> {
+    this.autoChannelPeer = null;
+    this.autoChannelId = null;
     if (this.client) {
       await this.client.disconnect().catch(() => undefined);
       this.client = null;
     }
   }
 
+  private async ensureAutoPrivateChannel(client: TelegramClient): Promise<Api.TypeInputPeer> {
+    if (this.autoChannelPeer) {
+      return this.autoChannelPeer;
+    }
+    if (this.autoChannelPromise) {
+      return this.autoChannelPromise;
+    }
+
+    this.autoChannelPromise = (async () => {
+      try {
+        const dialogs = await client.getDialogs({ limit: 150 });
+        const existing = dialogs.find(
+          (d) => d.isChannel && (d.title || '').trim() === AUTO_CHANNEL_TITLE && d.inputEntity,
+        );
+        if (existing?.inputEntity && existing.id !== undefined) {
+          this.autoChannelPeer = existing.inputEntity;
+          this.autoChannelId = String(existing.id);
+          return existing.inputEntity;
+        }
+
+        const result = await client.invoke(
+          new Api.channels.CreateChannel({
+            title: AUTO_CHANNEL_TITLE,
+            about: 'StreamVault private catalog, user watchlist, and thumbnail storage',
+            broadcast: true,
+          }),
+        );
+        const chats = (result as { chats?: Api.TypeChat[] }).chats ?? [];
+        const created = chats.find((c): c is Api.Channel => c instanceof Api.Channel);
+        if (!created || created.accessHash === undefined) {
+          throw new Error('Failed to create private Telegram storage channel.');
+        }
+
+        const peer = new Api.InputPeerChannel({
+          channelId: created.id,
+          accessHash: created.accessHash,
+        });
+        this.autoChannelPeer = peer;
+        this.autoChannelId = `-100${String(created.id)}`;
+        return peer;
+      } finally {
+        this.autoChannelPromise = null;
+      }
+    })();
+
+    return this.autoChannelPromise;
+  }
+
   private async resolveTarget(client: TelegramClient, targetRaw = this.targetChat): Promise<string | Api.TypeInputPeer> {
-    const val = (targetRaw || 'me').trim();
-    if (!val || val.toLowerCase() === 'me') return 'me';
+    const val = (targetRaw || 'auto').trim();
+    if (!val || val.toLowerCase() === 'auto') {
+      return this.ensureAutoPrivateChannel(client);
+    }
+    if (val.toLowerCase() === 'me') return 'me';
     const parsed = /^-?\d+$/.test(val) ? Number(val) : val;
     try {
       return await client.getInputEntity(parsed);
@@ -211,11 +272,14 @@ class DirectTelegramStorage {
     try {
       const client = await this.getConnectedClient();
       const me = (await client.getMe()) as Api.User;
+      if (this.targetChat === 'auto') {
+        await this.ensureAutoPrivateChannel(client).catch(() => undefined);
+      }
       return {
         apiConfigured: true,
         configured: true,
         connected: true,
-        target_chat: this.targetChat,
+        target_chat: this.getTargetChat(),
         sessionPersistedInEnv: Boolean((process.env.TELEGRAM_SESSION_STRING || '').trim()),
         user: {
           id: Number(me.id),
@@ -379,12 +443,20 @@ class DirectTelegramStorage {
   }
 
   public async setTargetChat(nextTarget: string): Promise<string> {
-    const clean = (nextTarget || 'me').trim() || 'me';
+    const clean = (nextTarget || 'auto').trim() || 'auto';
     const client = await this.getConnectedClient();
     await this.resolveTarget(client, clean);
     this.targetChat = clean;
     saveFallbackTargetChat(clean);
-    return clean;
+    return this.getTargetChat();
+  }
+
+  public async switchToAutoPrivateVault(): Promise<string> {
+    const client = await this.getConnectedClient();
+    await this.ensureAutoPrivateChannel(client);
+    this.targetChat = 'auto';
+    saveFallbackTargetChat('auto');
+    return this.getTargetChat();
   }
 
   public async kvGet<T>(key: string): Promise<{ found: boolean; data: T | null }> {
