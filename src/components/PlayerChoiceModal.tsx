@@ -3,6 +3,7 @@ import { Clock, Copy, ExternalLink, Info, Loader2, MonitorPlay, Play, X } from '
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import { buildVlcLaunchUri, resolveDefaultEpisode, usePlayback } from '../context/PlaybackContext';
+import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
 import { summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode } from '../types/streamvault';
 import { MediaThumbnail } from './MediaThumbnail';
@@ -98,6 +99,7 @@ export function PlayerChoiceModal() {
     if (!choiceRequest) return;
     const req = choiceRequest;
     const ep = selectedEpisode;
+    void enterBrowserFullscreenLandscape();
     closeChoiceModal();
     req.onOpenBrowser(req.content, ep);
   };

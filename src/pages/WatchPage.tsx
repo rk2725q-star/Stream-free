@@ -19,6 +19,7 @@ import { VideoPlayer, type VideoPlayerHandle } from '../components/VideoPlayer';
 import { useAuth } from '../context/AuthContext';
 import { useCatalog } from '../context/CatalogContext';
 import { usePlayback } from '../context/PlaybackContext';
+import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
 import { summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode, StreamProbeResult } from '../types/streamvault';
 
@@ -31,15 +32,21 @@ interface WatchPageProps {
 export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPageProps) {
   const { items, loading, recordPlayView } = useCatalog();
   const { profile, toggleWatchlist } = useAuth();
-  const { playbackMode, setPlaybackMode, prefetchProbe, launchVlc, requestPlay } = usePlayback();
+  const { playbackMode, setPlaybackMode, getCachedProbe, prefetchProbe, launchVlc, requestPlay } = usePlayback();
 
   const playerRef = useRef<VideoPlayerHandle | null>(null);
-  const [playerActive, setPlayerActive] = useState(false);
-  const [autoLandscape, setAutoLandscape] = useState(false);
-  const [selectedEpId, setSelectedEpId] = useState<string>('');
+  const [playerActive, setPlayerActive] = useState(
+    () => new URLSearchParams(queryString).get('play') === 'browser',
+  );
+  const [autoLandscape, setAutoLandscape] = useState(
+    () => new URLSearchParams(queryString).get('play') === 'browser',
+  );
+  const [selectedEpId, setSelectedEpId] = useState<string>(
+    () => new URLSearchParams(queryString).get('ep') || '',
+  );
   const [browseSeasonIdx, setBrowseSeasonIdx] = useState(0);
   const [streamProbe, setStreamProbe] = useState<StreamProbeResult | null>(null);
-  const [probingStream, setProbingStream] = useState(true);
+  const [probingStream, setProbingStream] = useState(false);
 
   const content = useMemo(
     () => items.find((item) => item.id === contentId) ?? null,
@@ -123,8 +130,20 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
     setBrowseSeasonIdx(activeSeasonIndex);
   }, [activeSeasonIndex]);
 
+  const cachedProbe = useMemo(
+    () => (content ? getCachedProbe(content, activeEpisode) : null),
+    [activeEpisode, content, getCachedProbe],
+  );
+  const effectiveProbe = streamProbe ?? cachedProbe;
+  const effectiveProbing = effectiveProbe ? false : probingStream;
+
   useEffect(() => {
     if (!content) return;
+    if (cachedProbe) {
+      setStreamProbe(cachedProbe);
+      setProbingStream(false);
+      return;
+    }
     let cancelled = false;
     setStreamProbe(null);
     setProbingStream(true);
@@ -142,7 +161,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
     return () => {
       cancelled = true;
     };
-  }, [activeEpisode, content, prefetchProbe]);
+  }, [activeEpisode, cachedProbe, content, prefetchProbe]);
 
   const related = useMemo(() => {
     if (!content) return [];
@@ -160,6 +179,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
     (target = content, episodeOverride?: SeriesEpisode) => {
       if (!target) return;
       const epToPlay = episodeOverride ?? activeEpisode;
+      void enterBrowserFullscreenLandscape();
       flushSync(() => {
         if (epToPlay) {
           setSelectedEpId(epToPlay.id);
@@ -202,7 +222,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
 
   const inWatchlist = profile?.watchlist.includes(content.id) ?? false;
   const resolvedStreamUrl =
-    (streamProbe && 'directUrl' in streamProbe && streamProbe.directUrl) ||
+    (effectiveProbe && 'directUrl' in effectiveProbe && effectiveProbe.directUrl) ||
     activeEpisode?.streamUrl ||
     content.streamUrl;
 
@@ -258,8 +278,8 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               onSelectEpisode={(nextEp) => startBrowserLandscape(content, nextEp)}
               autoPlay
               autoLandscape={autoLandscape}
-              preloadedProbe={streamProbe}
-              probingExternal={probingStream}
+              preloadedProbe={effectiveProbe}
+              probingExternal={effectiveProbing}
               onOpenVlc={() => handleOpenVlc(activeEpisode)}
               onPlaybackStart={() => {
                 // View tracked on play start
@@ -371,7 +391,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 className="col-span-2 min-h-11 py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <ExternalLink className="w-4 h-4" />
-                {probingStream
+                {probingStream && !effectiveProbe
                   ? 'Preparing VLC...'
                   : activeEpisode
                     ? `Ep ${activeEpisode.episodeNumber} in VLC`
@@ -432,7 +452,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
 
             <p className="text-xs text-zinc-500 pt-1">
               Format:{' '}
-              {streamProbe?.kind === 'hls' || /\.m3u8(\?.*)?$/i.test(resolvedStreamUrl)
+              {effectiveProbe?.kind === 'hls' || /\.m3u8(\?.*)?$/i.test(resolvedStreamUrl)
                 ? 'Adaptive HLS (.m3u8)'
                 : 'Direct MP4 Stream'}
             </p>

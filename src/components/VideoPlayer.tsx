@@ -32,6 +32,12 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../context/AuthContext';
+import {
+  enterBrowserFullscreenLandscape,
+  exitBrowserFullscreen,
+  lockLandscapeOrientationOnce,
+  unlockOrientationSafe,
+} from '../lib/fullscreen';
 import type { ContentItem, SeriesEpisode, StreamProbeResult } from '../types/streamvault';
 
 export interface VideoPlayerHandle {
@@ -149,11 +155,16 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [activePopover, setActivePopover] = useState<'none' | 'quality' | 'speed'>('none');
 
   // Fullscreen, fit, lock & HUD state
-  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(() =>
+    Boolean(typeof document !== 'undefined' && document.fullscreenElement),
+  );
   const [cinemaLandscape, setCinemaLandscape] = useState(autoLandscape);
   const [fitMode, setFitMode] = useState<FitMode>(autoLandscape ? 'cover' : 'contain');
   const [isLocked, setIsLocked] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const controlsVisibleRef = useRef(controlsVisible);
+  controlsVisibleRef.current = controlsVisible;
+  const justSwipedRef = useRef(false);
   const [seekHud, setSeekHud] = useState<{ side: 'left' | 'right'; seconds: number } | null>(null);
   const [statusHud, setStatusHud] = useState<string | null>(null);
   const [gestureHud, setGestureHud] = useState<{ kind: 'volume' | 'brightness'; value: number } | null>(
@@ -181,7 +192,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   }, []);
 
   const revealControls = useCallback(() => {
+    if (tapTimerRef.current) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
     setControlsVisible(true);
+    controlsVisibleRef.current = true;
     if (hideControlsTimerRef.current) {
       window.clearTimeout(hideControlsTimerRef.current);
       hideControlsTimerRef.current = null;
@@ -189,7 +205,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     if (playing && !streamError && activePopover === 'none' && !draggingSeek) {
       hideControlsTimerRef.current = window.setTimeout(() => {
         setControlsVisible(false);
-      }, 3200);
+        controlsVisibleRef.current = false;
+      }, 4000);
     }
   }, [activePopover, draggingSeek, playing, streamError]);
 
@@ -220,38 +237,20 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     };
     window.addEventListener('resize', syncViewport);
     window.addEventListener('orientationchange', syncViewport);
+    const orientationObj = screen.orientation as EventTarget | undefined;
+    orientationObj?.addEventListener?.('change', syncViewport);
     return () => {
       window.removeEventListener('resize', syncViewport);
       window.removeEventListener('orientationchange', syncViewport);
+      orientationObj?.removeEventListener?.('change', syncViewport);
     };
   }, []);
-
-  const unlockOrientationSafe = () => {
-    try {
-      const orientation = screen.orientation as { unlock?: () => void } | undefined;
-      orientation?.unlock?.();
-    } catch {
-      // Ignore browsers without unlock support
-    }
-  };
-
-  const lockLandscapeSafe = async () => {
-    try {
-      const orientation = screen.orientation as
-        | { lock?: (orientation: string) => Promise<void> }
-        | undefined;
-      if (orientation?.lock) {
-        await orientation.lock('landscape');
-      }
-    } catch {
-      // Fallback CSS landscape rotation handles browsers that block orientation lock
-    }
-  };
 
   const enterLandscapeFullscreen = useCallback(async () => {
     setCinemaLandscape(true);
     setFitMode('cover');
-    if (!fsHistoryPushedRef.current) {
+    const fsGranted = await enterBrowserFullscreenLandscape();
+    if (!fsGranted && !fsHistoryPushedRef.current) {
       try {
         window.history.pushState(
           { ...(window.history.state as Record<string, unknown> | null), svLandscapeFs: true },
@@ -263,27 +262,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         // Ignore
       }
     }
-
-    const target = wrapperRef.current as
-      | (HTMLDivElement & {
-          requestFullscreen?: (opts?: FullscreenOptions) => Promise<void>;
-          webkitRequestFullscreen?: () => Promise<void>;
-        })
-      | null;
-    if (target) {
-      try {
-        if (!document.fullscreenElement) {
-          if (target.requestFullscreen) {
-            await target.requestFullscreen({ navigationUI: 'hide' }).catch(() => target.requestFullscreen!());
-          } else if (target.webkitRequestFullscreen) {
-            await target.webkitRequestFullscreen();
-          }
-        }
-      } catch {
-        // Full-viewport CSS landscape cinema overlay stays active as reliable fallback
-      }
-    }
-    await lockLandscapeSafe();
     setViewport({ width: window.innerWidth, height: window.innerHeight });
   }, []);
 
@@ -292,15 +270,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setIsLocked(false);
     setFitMode('contain');
     setActivePopover('none');
-    unlockOrientationSafe();
-
-    if (document.fullscreenElement) {
-      try {
-        await document.exitFullscreen();
-      } catch {
-        // Ignore
-      }
-    }
+    await exitBrowserFullscreen();
 
     if (!viaPopState && fsHistoryPushedRef.current) {
       fsHistoryPushedRef.current = false;
@@ -325,6 +295,33 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     [enterLandscapeFullscreen, exitLandscapeFullscreen],
   );
 
+  // Sync if VideoPlayer mounted directly with autoLandscape (?play=browser)
+  useEffect(() => {
+    if (!autoLandscape) return;
+    setCinemaLandscape(true);
+    setFitMode('cover');
+    if (document.fullscreenElement) {
+      setIsNativeFullscreen(true);
+      void lockLandscapeOrientationOnce();
+    }
+  }, [autoLandscape]);
+
+  // Clean up fullscreen and timers when leaving WatchPage
+  useEffect(() => {
+    return () => {
+      if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current);
+      if (hideControlsTimerRef.current) window.clearTimeout(hideControlsTimerRef.current);
+      if (seekHudTimerRef.current) window.clearTimeout(seekHudTimerRef.current);
+      if (statusHudTimerRef.current) window.clearTimeout(statusHudTimerRef.current);
+      if (gestureHudTimerRef.current) window.clearTimeout(gestureHudTimerRef.current);
+      if (document.fullscreenElement) {
+        void exitBrowserFullscreen();
+      } else {
+        unlockOrientationSafe();
+      }
+    };
+  }, []);
+
   // Sync native fullscreen change & mobile Back / Escape button exit
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -332,15 +329,13 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       setIsNativeFullscreen(fsActive);
       if (fsActive) {
         setFitMode('cover');
-        void lockLandscapeSafe();
+        void lockLandscapeOrientationOnce();
       } else {
         unlockOrientationSafe();
         setCinemaLandscape(false);
         setIsLocked(false);
         setFitMode('contain');
-        if (fsHistoryPushedRef.current) {
-          fsHistoryPushedRef.current = false;
-        }
+        fsHistoryPushedRef.current = false;
       }
     };
 
@@ -351,9 +346,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     };
 
     document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange);
     window.addEventListener('popstate', onPopState);
     return () => {
       document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
       window.removeEventListener('popstate', onPopState);
     };
   }, [cinemaLandscape, exitLandscapeFullscreen]);
@@ -742,18 +739,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   };
 
   // Pointer / Touch Seekbar scrubbing
-  const computeSeekRatio = (clientX: number): number => {
-    const bar = progressBarRef.current;
-    if (!bar) return 0;
-    const rect = bar.getBoundingClientRect();
-    if (needsCssRotateLandscape) {
-      // Visual bar is rotated 90deg clockwise, so screen X maps along height or clientY maps along width
-      const rectHeight = rect.height || 1;
-      return Math.max(0, Math.min(1, (clientX - rect.left) / rectHeight));
-    }
-    return Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
-  };
-
   const seekFromClientPoint = (clientX: number, clientY: number) => {
     const bar = progressBarRef.current;
     const video = videoRef.current;
@@ -770,6 +755,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
   // Surface tap / double-tap / vertical swipe gesture handling
   const handleSurfaceClick = (clientX: number, clientY: number) => {
+    if (justSwipedRef.current) {
+      return;
+    }
     if (autoplayBlocked) {
       handleTapStartLandscape();
       return;
@@ -780,6 +768,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
     if (activePopover !== 'none') {
       setActivePopover('none');
+      revealControls();
       return;
     }
     const el = wrapperRef.current;
@@ -811,15 +800,23 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
 
     lastTapRef.current = { time: now, zone };
+
+    // Snapshot before any timer so mobile touch never flips newly shown controls off
+    if (!controlsVisibleRef.current) {
+      revealControls();
+      return;
+    }
+
     if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current);
     tapTimerRef.current = window.setTimeout(() => {
       tapTimerRef.current = null;
-      setControlsVisible((v) => {
-        const next = !v;
-        if (next) revealControls();
-        return next;
-      });
-    }, 240);
+      if (hideControlsTimerRef.current) {
+        window.clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      setControlsVisible(false);
+      controlsVisibleRef.current = false;
+    }, 230);
   };
 
   const handleTouchStartSurface = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -870,6 +867,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   };
 
   const handleTouchEndSurface = () => {
+    if (swipeStartRef.current?.active) {
+      justSwipedRef.current = true;
+      window.setTimeout(() => {
+        justSwipedRef.current = false;
+      }, 350);
+    }
     swipeStartRef.current = null;
   };
 
@@ -887,10 +890,15 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     probe?.kind === 'embed' && /^https:\/\//i.test(probe.embedUrl) ? probe.embedUrl : null;
 
   const containerGeometryClass = isExpanded
-    ? needsCssRotateLandscape
-      ? 'sv-player-fullscreen fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 w-[100lvh] h-[100lvw] z-[100] bg-black'
-      : 'sv-player-fullscreen fixed inset-0 w-screen h-[100lvh] z-[100] bg-black'
-    : 'sv-player-fullscreen relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-black border border-zinc-800 shadow-2xl';
+    ? 'fixed inset-0 w-full h-full z-100 bg-black overflow-hidden'
+    : 'relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-black border border-zinc-800 shadow-2xl';
+
+  const stageGeometryClass = needsCssRotateLandscape
+    ? 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 w-dvh h-dvw bg-black overflow-hidden'
+    : 'relative w-full h-full bg-black overflow-hidden';
+
+  const safeTopClass = needsCssRotateLandscape ? 'sv-rotated-safe-top' : 'sv-safe-top';
+  const safeBottomClass = needsCssRotateLandscape ? 'sv-rotated-safe-bottom' : 'sv-safe-bottom';
 
   const videoFitClass =
     fitMode === 'cover'
@@ -906,77 +914,69 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       ? 'Auto'
       : qualityOptions.find((q) => q.index === selectedQuality)?.label || 'Auto';
 
-  void computeSeekRatio;
-
-  const renderExpandedBackdrop = (children: React.ReactNode) =>
-    isExpanded ? (
-      <div className="fixed inset-0 z-95 bg-black">{children}</div>
-    ) : (
-      <>{children}</>
-    );
-
   if (probing) {
-    return renderExpandedBackdrop(
-      <div
-        ref={wrapperRef}
-        className={`${containerGeometryClass} flex flex-col items-center justify-center gap-3`}
-      >
-        <Loader2 className="w-8 h-8 text-[#E50914] animate-spin" />
-        <p className="text-xs sm:text-sm text-zinc-300">
-          Preparing cinema stream...
-        </p>
-        {isExpanded && (
-          <button
-            type="button"
-            onClick={() => void exitLandscapeFullscreen(false)}
-            className="mt-2 px-4 py-2 rounded-lg bg-zinc-900 border border-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
-          >
-            Exit Fullscreen
-          </button>
-        )}
-      </div>,
+    return (
+      <div ref={wrapperRef} className={containerGeometryClass}>
+        <div className={`${stageGeometryClass} flex flex-col items-center justify-center gap-3`}>
+          <Loader2 className="w-8 h-8 text-[#E50914] animate-spin" />
+          <p className="text-xs sm:text-sm text-zinc-300">
+            Preparing cinema stream...
+          </p>
+          {isExpanded && (
+            <button
+              type="button"
+              onClick={() => void exitLandscapeFullscreen(false)}
+              className="mt-2 px-4 py-2 rounded-lg bg-zinc-900 border border-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
+            >
+              Exit Fullscreen
+            </button>
+          )}
+        </div>
+      </div>
     );
   }
 
   if (safeEmbedUrl) {
-    return renderExpandedBackdrop(
+    return (
       <div ref={wrapperRef} className={containerGeometryClass}>
-        {isExpanded && (
-          <div className="sv-safe-top absolute inset-x-0 top-0 z-20 flex items-center justify-end gap-2 pointer-events-none">
-            {onOpenVlc && (
+        <div className={stageGeometryClass}>
+          {isExpanded && (
+            <div className={`${safeTopClass} absolute inset-x-0 top-0 z-20 flex items-center justify-end gap-2 pointer-events-none`}>
+              {onOpenVlc && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void exitLandscapeFullscreen(false);
+                    onOpenVlc();
+                  }}
+                  className="pointer-events-auto min-h-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  VLC
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => {
-                  void exitLandscapeFullscreen(false);
-                  onOpenVlc();
-                }}
-                className="pointer-events-auto min-h-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                onClick={() => void exitLandscapeFullscreen(false)}
+                aria-label="Exit landscape fullscreen"
+                className="pointer-events-auto min-h-10 min-w-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-                VLC
+                <X className="w-4 h-4" />
+                Exit
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void exitLandscapeFullscreen(false)}
-              aria-label="Exit landscape fullscreen"
-              className="pointer-events-auto min-h-10 min-w-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-              Exit
-            </button>
-          </div>
-        )}
-        <iframe
-          src={safeEmbedUrl}
-          title={content.title}
-          allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-          allowFullScreen
-          referrerPolicy="no-referrer"
-          sandbox="allow-scripts allow-same-origin allow-presentation allow-forms"
-          className="w-full h-full border-0 bg-black"
-        />
-      </div>,
+            </div>
+          )}
+          <iframe
+            src={safeEmbedUrl}
+            title={content.title}
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+            allowFullScreen
+            referrerPolicy="no-referrer"
+            sandbox="allow-scripts allow-same-origin allow-presentation allow-forms"
+            className="w-full h-full border-0 bg-black"
+          />
+        </div>
+      </div>
     );
   }
 
@@ -1017,16 +1017,19 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     );
   }
 
-  return renderExpandedBackdrop(
+  return (
     <div
       ref={wrapperRef}
-      onMouseMove={revealControls}
+      onPointerMove={(e) => {
+        if (e.pointerType === 'mouse') revealControls();
+      }}
       onTouchStart={handleTouchStartSurface}
       onTouchMove={handleTouchMoveSurface}
       onTouchEnd={handleTouchEndSurface}
       onClick={(e) => handleSurfaceClick(e.clientX, e.clientY)}
-      className={`${containerGeometryClass} group select-none overflow-hidden`}
+      className={`${containerGeometryClass} group select-none`}
     >
+      <div className={stageGeometryClass}>
       <video
         ref={videoRef}
         poster={content.thumbnailUrl}
@@ -1180,9 +1183,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       {/* Screen Lock Floating Unlock Button */}
       {isLocked && (
         <div
-          className={`sv-safe-bottom absolute inset-x-0 bottom-0 flex justify-center z-30 transition-opacity duration-200 ${
+          className={`${safeBottomClass} absolute inset-x-0 bottom-0 flex justify-center z-30 transition-opacity duration-200 ${
             controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
         >
           <button
@@ -1203,8 +1208,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       {/* Top Overlay Bar */}
       {!isLocked && (
         <div
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          className={`sv-safe-top absolute inset-x-0 top-0 bg-linear-to-b from-black/85 via-black/45 to-transparent pb-6 flex items-center justify-between gap-2 transition-opacity duration-200 z-20 ${
+          className={`${safeTopClass} absolute inset-x-0 top-0 bg-linear-to-b from-black/85 via-black/45 to-transparent pb-6 flex items-center justify-between gap-2 transition-opacity duration-200 z-20 ${
             controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -1298,6 +1305,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         >
           <button
             type="button"
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               seekBy(-10, true);
@@ -1312,6 +1321,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
           <button
             type="button"
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               togglePlay();
@@ -1330,6 +1341,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
           <button
             type="button"
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               seekBy(10, true);
@@ -1381,6 +1394,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-3 z-25">
           <button
             type="button"
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               handleTapStartLandscape();
@@ -1388,7 +1403,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             className="min-h-13 px-6 py-3 rounded-full bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold inline-flex items-center gap-2.5 shadow-2xl cursor-pointer"
           >
             <Play className="w-5 h-5 fill-white" />
-            Tap to Play Fullscreen
+            {isExpanded ? 'Tap to Play' : 'Tap to Play Fullscreen'}
           </button>
         </div>
       )}
@@ -1442,7 +1457,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           onClick={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
-          className={`sv-safe-bottom absolute inset-x-0 bottom-0 bg-linear-to-t from-black/95 via-black/75 to-transparent pt-8 space-y-2 transition-opacity duration-200 z-20 ${
+          onTouchEnd={(e) => e.stopPropagation()}
+          className={`${safeBottomClass} absolute inset-x-0 bottom-0 bg-linear-to-t from-black/95 via-black/75 to-transparent pt-8 space-y-2 transition-opacity duration-200 z-20 ${
             controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -1649,6 +1665,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           </div>
         </div>
       )}
-    </div>,
+      </div>
+    </div>
   );
 });

@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
 import { useCatalog } from './CatalogContext';
 import type {
   ContentItem,
@@ -264,6 +265,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         if (playbackMode === 'browser') {
+          void enterBrowserFullscreenLandscape();
           onOpenBrowser(content, ep);
           return;
         }
