@@ -33,3 +33,28 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* Edge-to-edge notch-safe fullscreen player rules */
+.sv-player-fullscreen:fullscreen,
+.sv-player-fullscreen:-webkit-full-screen {
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  background: #000 !important;
+}
+
+.sv-safe-top {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+  padding-left: max(0.875rem, env(safe-area-inset-left));
+  padding-right: max(0.875rem, env(safe-area-inset-right));
+}
+
+.sv-safe-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  padding-left: max(0.875rem, env(safe-area-inset-left));
+  padding-right: max(0.875rem, env(safe-area-inset-right));
+}

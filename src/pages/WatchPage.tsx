@@ -12,7 +12,6 @@ import {
   Plus,
   Star,
 } from 'lucide-react';
-import { motion } from 'motion/react';
 import { toast } from 'sonner';
 import { ContentRow } from '../components/ContentRow';
 import { MediaThumbnail } from '../components/MediaThumbnail';
@@ -249,11 +248,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
 
         {/* Active Video Player OR Poster Preview */}
         {playerActive ? (
-          <motion.div
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.2 }}
-          >
+          <div>
             <VideoPlayer
               ref={playerRef}
               content={content}
@@ -270,7 +265,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 // View tracked on play start
               }}
             />
-          </motion.div>
+          </div>
         ) : (
           <div className="relative aspect-video max-h-[78dvh] rounded-2xl overflow-hidden border border-zinc-800 bg-zinc-950 shadow-2xl">
             <MediaThumbnail src={content.thumbnailUrl} alt={content.title} title={content.title} />

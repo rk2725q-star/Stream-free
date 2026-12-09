@@ -8,9 +8,12 @@ import React, {
 } from 'react';
 import Hls from 'hls.js';
 import {
+  Check,
   Copy,
   ExternalLink,
+  FastForward,
   Loader2,
+  Lock,
   Maximize,
   Maximize2,
   Minimize,
@@ -19,7 +22,10 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Settings,
   Smartphone,
+  Sun,
+  Unlock,
   Volume2,
   VolumeX,
   X,
@@ -45,6 +51,14 @@ interface VideoPlayerProps {
   probingExternal?: boolean;
   onPlaybackStart?: () => void;
   onOpenVlc?: () => void;
+}
+
+type FitMode = 'contain' | 'cover' | 'zoom';
+
+interface QualityOption {
+  index: number;
+  label: string;
+  height: number;
 }
 
 function formatTimecode(seconds: number): string {
@@ -83,13 +97,31 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const startedRef = useRef(false);
   const lastSyncRef = useRef(0);
   const hideControlsTimerRef = useRef<number | null>(null);
+  const seekHudTimerRef = useRef<number | null>(null);
+  const statusHudTimerRef = useRef<number | null>(null);
+  const gestureHudTimerRef = useRef<number | null>(null);
   const fsHistoryPushedRef = useRef(false);
   const onPlaybackStartRef = useRef(onPlaybackStart);
   onPlaybackStartRef.current = onPlaybackStart;
+
+  // Tap & gesture tracking
+  const tapTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ time: number; zone: 'left' | 'center' | 'right' }>({
+    time: 0,
+    zone: 'center',
+  });
+  const swipeStartRef = useRef<{
+    x: number;
+    y: number;
+    side: 'left' | 'right';
+    startVal: number;
+    active: boolean;
+  } | null>(null);
 
   const [probe, setProbe] = useState<StreamProbeResult | null>(preloadedProbe ?? null);
   const [probing, setProbing] = useState(preloadedProbe ? false : true);
@@ -97,17 +129,39 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [retryNonce, setRetryNonce] = useState(0);
 
   const [playing, setPlaying] = useState(false);
+  const [buffering, setBuffering] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(0.9);
+  const [volume, setVolume] = useState(0.95);
+  const [brightness, setBrightness] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
+  const [bufferedEnd, setBufferedEnd] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
 
+  // Seekbar drag & hover state
+  const [draggingSeek, setDraggingSeek] = useState(false);
+  const [hoverRatio, setHoverRatio] = useState<number | null>(null);
+
+  // Quality & popovers
+  const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
+  const [selectedQuality, setSelectedQuality] = useState<number>(-1);
+  const [activePopover, setActivePopover] = useState<'none' | 'quality' | 'speed'>('none');
+
+  // Fullscreen, fit, lock & HUD state
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [cinemaLandscape, setCinemaLandscape] = useState(autoLandscape);
-  const [fitMode, setFitMode] = useState<'cover' | 'contain'>(autoLandscape ? 'cover' : 'contain');
+  const [fitMode, setFitMode] = useState<FitMode>(autoLandscape ? 'cover' : 'contain');
+  const [isLocked, setIsLocked] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [seekHud, setSeekHud] = useState<{ side: 'left' | 'right'; seconds: number } | null>(null);
+  const [statusHud, setStatusHud] = useState<string | null>(null);
+  const [gestureHud, setGestureHud] = useState<{ kind: 'volume' | 'brightness'; value: number } | null>(
+    null,
+  );
+  const [nextEpDismissed, setNextEpDismissed] = useState(false);
+  const [nextEpCountdown, setNextEpCountdown] = useState<number | null>(null);
+
   const [viewport, setViewport] = useState(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1280,
     height: typeof window !== 'undefined' ? window.innerHeight : 720,
@@ -120,21 +174,27 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const isPortraitViewport = viewport.height > viewport.width;
   const needsCssRotateLandscape = isExpanded && isPortraitViewport;
 
+  const showStatusHud = useCallback((label: string) => {
+    setStatusHud(label);
+    if (statusHudTimerRef.current) window.clearTimeout(statusHudTimerRef.current);
+    statusHudTimerRef.current = window.setTimeout(() => setStatusHud(null), 1300);
+  }, []);
+
   const revealControls = useCallback(() => {
     setControlsVisible(true);
     if (hideControlsTimerRef.current) {
       window.clearTimeout(hideControlsTimerRef.current);
       hideControlsTimerRef.current = null;
     }
-    if (playing && !streamError) {
+    if (playing && !streamError && activePopover === 'none' && !draggingSeek) {
       hideControlsTimerRef.current = window.setTimeout(() => {
         setControlsVisible(false);
       }, 3200);
     }
-  }, [playing, streamError]);
+  }, [activePopover, draggingSeek, playing, streamError]);
 
   useEffect(() => {
-    if (!playing || streamError) {
+    if (!playing || streamError || activePopover !== 'none' || draggingSeek) {
       setControlsVisible(true);
       if (hideControlsTimerRef.current) {
         window.clearTimeout(hideControlsTimerRef.current);
@@ -148,7 +208,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         window.clearTimeout(hideControlsTimerRef.current);
       }
     };
-  }, [playing, revealControls, streamError]);
+  }, [activePopover, draggingSeek, playing, revealControls, streamError]);
 
   // Track dynamic screen size & device orientation changes
   useEffect(() => {
@@ -205,13 +265,16 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
 
     const target = wrapperRef.current as
-      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> })
+      | (HTMLDivElement & {
+          requestFullscreen?: (opts?: FullscreenOptions) => Promise<void>;
+          webkitRequestFullscreen?: () => Promise<void>;
+        })
       | null;
     if (target) {
       try {
         if (!document.fullscreenElement) {
           if (target.requestFullscreen) {
-            await target.requestFullscreen();
+            await target.requestFullscreen({ navigationUI: 'hide' }).catch(() => target.requestFullscreen!());
           } else if (target.webkitRequestFullscreen) {
             await target.webkitRequestFullscreen();
           }
@@ -226,7 +289,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
   const exitLandscapeFullscreen = useCallback(async (viaPopState = false) => {
     setCinemaLandscape(false);
+    setIsLocked(false);
     setFitMode('contain');
+    setActivePopover('none');
     unlockOrientationSafe();
 
     if (document.fullscreenElement) {
@@ -271,6 +336,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       } else {
         unlockOrientationSafe();
         setCinemaLandscape(false);
+        setIsLocked(false);
         setFitMode('contain');
         if (fsHistoryPushedRef.current) {
           fsHistoryPushedRef.current = false;
@@ -284,19 +350,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       }
     };
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && cinemaLandscape && !document.fullscreenElement) {
-        void exitLandscapeFullscreen(false);
-      }
-    };
-
     document.addEventListener('fullscreenchange', onFullscreenChange);
     window.addEventListener('popstate', onPopState);
-    window.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('popstate', onPopState);
-      window.removeEventListener('keydown', onKeyDown);
     };
   }, [cinemaLandscape, exitLandscapeFullscreen]);
 
@@ -319,6 +377,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   }, [preloadedProbe]);
 
   useEffect(() => {
+    setNextEpDismissed(false);
+    setNextEpCountdown(null);
+    setQualityOptions([]);
+    setSelectedQuality(-1);
+
     if (preloadedProbe || probingExternal) {
       setProbing(probingExternal);
       return;
@@ -332,6 +395,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setStreamError(null);
     setResumedFrom(null);
     setCurrentTime(0);
+    setBufferedEnd(0);
     setDuration(0);
 
     const runProbe = async () => {
@@ -379,6 +443,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
     setStreamError(null);
     setAutoplayBlocked(false);
+    setBuffering(true);
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -391,6 +456,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     const isHls = probe.kind === 'hls' || /\.m3u8(\?.*)?$/i.test(activeSrc);
 
     const restoreSavedPosition = () => {
+      setBuffering(false);
       const saved = getLocalProgress(progressStorageId);
       if (saved > 5 && video.duration && saved < video.duration - 10) {
         video.currentTime = saved;
@@ -407,11 +473,26 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 90,
+        backBufferLength: 30,
+        startLevel: -1,
       });
       hlsRef.current = hls;
       hls.loadSource(activeSrc);
       hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, restoreSavedPosition);
+      hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+        const levels: QualityOption[] = data.levels
+          .map((lvl, idx) => ({
+            index: idx,
+            height: lvl.height || 0,
+            label: lvl.height ? `${lvl.height}p` : `Stream ${idx + 1}`,
+          }))
+          .sort((a, b) => b.height - a.height);
+        setQualityOptions(levels);
+        setSelectedQuality(-1);
+        restoreSavedPosition();
+      });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
         if (!useProxySource) {
@@ -421,6 +502,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           hls.recoverMediaError();
         } else {
+          setBuffering(false);
           setStreamError('Stream connection interrupted. Retry playback or open the direct stream in VLC.');
         }
       });
@@ -450,7 +532,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     useProxySource,
   ]);
 
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
     setAutoplayBlocked(false);
@@ -462,7 +544,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       video.pause();
     }
     revealControls();
-  };
+  }, [revealControls]);
 
   const handleTapStartLandscape = () => {
     const video = videoRef.current;
@@ -473,21 +555,161 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
   };
 
-  const seekBy = (delta: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.currentTime = Math.max(0, Math.min(video.duration || 0, video.currentTime + delta));
-    revealControls();
-  };
+  const seekBy = useCallback(
+    (delta: number, showRipple = false) => {
+      const video = videoRef.current;
+      if (!video) return;
+      const next = Math.max(0, Math.min(video.duration || 0, video.currentTime + delta));
+      video.currentTime = next;
+      setCurrentTime(next);
+      if (showRipple) {
+        const side: 'left' | 'right' = delta < 0 ? 'left' : 'right';
+        setSeekHud((prev) => ({
+          side,
+          seconds:
+            prev && prev.side === side
+              ? prev.seconds + Math.abs(delta)
+              : Math.abs(delta),
+        }));
+        if (seekHudTimerRef.current) window.clearTimeout(seekHudTimerRef.current);
+        seekHudTimerRef.current = window.setTimeout(() => setSeekHud(null), 700);
+      }
+      revealControls();
+    },
+    [revealControls],
+  );
 
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const toggleMute = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
-    const next = Number(e.target.value);
-    video.currentTime = next;
-    setCurrentTime(next);
+    video.muted = !video.muted;
+    setMuted(video.muted);
+    showStatusHud(video.muted ? 'Muted' : `Volume ${Math.round(video.volume * 100)}%`);
     revealControls();
-  };
+  }, [revealControls, showStatusHud]);
+
+  const cycleFitMode = useCallback(() => {
+    setFitMode((prev) => {
+      const next: FitMode = prev === 'contain' ? 'cover' : prev === 'cover' ? 'zoom' : 'contain';
+      showStatusHud(
+        next === 'cover' ? 'Fill Screen (Notch)' : next === 'zoom' ? 'Cinema Zoom' : 'Original Fit',
+      );
+      return next;
+    });
+    revealControls();
+  }, [revealControls, showStatusHud]);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (isExpanded) {
+      await exitLandscapeFullscreen(false);
+    } else {
+      await enterLandscapeFullscreen();
+    }
+  }, [enterLandscapeFullscreen, exitLandscapeFullscreen, isExpanded]);
+
+  // Desktop keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (probe?.kind === 'embed' || probe?.kind === 'webpage') {
+        if (e.key === 'Escape' && isExpanded) void exitLandscapeFullscreen(false);
+        return;
+      }
+
+      switch (e.key) {
+        case ' ':
+        case 'k':
+        case 'K':
+          e.preventDefault();
+          togglePlay();
+          break;
+        case 'ArrowLeft':
+        case 'j':
+        case 'J':
+          e.preventDefault();
+          seekBy(-10, true);
+          break;
+        case 'ArrowRight':
+        case 'l':
+        case 'L':
+          e.preventDefault();
+          seekBy(10, true);
+          break;
+        case 'ArrowUp':
+          if (videoRef.current) {
+            e.preventDefault();
+            const v = Math.min(1, videoRef.current.volume + 0.1);
+            videoRef.current.volume = v;
+            videoRef.current.muted = false;
+            setVolume(v);
+            setMuted(false);
+            showStatusHud(`Volume ${Math.round(v * 100)}%`);
+          }
+          break;
+        case 'ArrowDown':
+          if (videoRef.current) {
+            e.preventDefault();
+            const v = Math.max(0, videoRef.current.volume - 0.1);
+            videoRef.current.volume = v;
+            videoRef.current.muted = v === 0;
+            setVolume(v);
+            setMuted(v === 0);
+            showStatusHud(`Volume ${Math.round(v * 100)}%`);
+          }
+          break;
+        case 'm':
+        case 'M':
+          e.preventDefault();
+          toggleMute();
+          break;
+        case 'f':
+        case 'F':
+          e.preventDefault();
+          void toggleFullscreen();
+          break;
+        case 'c':
+        case 'C':
+          e.preventDefault();
+          cycleFitMode();
+          break;
+        case 'Escape':
+          if (activePopover !== 'none') {
+            setActivePopover('none');
+          } else if (isExpanded && !document.fullscreenElement) {
+            void exitLandscapeFullscreen(false);
+          }
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activePopover,
+    cycleFitMode,
+    exitLandscapeFullscreen,
+    isExpanded,
+    probe?.kind,
+    seekBy,
+    showStatusHud,
+    toggleFullscreen,
+    toggleMute,
+    togglePlay,
+  ]);
+
+  // Next episode countdown timer
+  useEffect(() => {
+    if (!nextEpisode || !onSelectEpisode || nextEpDismissed) {
+      setNextEpCountdown(null);
+      return;
+    }
+    if (duration > 30 && duration - currentTime <= 10 && currentTime > 5) {
+      const remaining = Math.max(0, Math.ceil(duration - currentTime));
+      setNextEpCountdown(remaining);
+    } else {
+      setNextEpCountdown(null);
+    }
+  }, [currentTime, duration, nextEpDismissed, nextEpisode, onSelectEpisode]);
 
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const video = videoRef.current;
@@ -499,36 +721,156 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setMuted(next === 0);
   };
 
-  const toggleMute = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.muted = !video.muted;
-    setMuted(video.muted);
-    revealControls();
-  };
-
-  const cycleSpeed = () => {
-    const speeds = [0.75, 1, 1.25, 1.5, 2];
-    const nextIdx = (speeds.indexOf(playbackRate) + 1) % speeds.length;
-    const nextRate = speeds[nextIdx];
+  const applySpeed = (rate: number) => {
     if (videoRef.current) {
-      videoRef.current.playbackRate = nextRate;
+      videoRef.current.playbackRate = rate;
     }
-    setPlaybackRate(nextRate);
+    setPlaybackRate(rate);
+    setActivePopover('none');
+    showStatusHud(`${rate}x Speed`);
     revealControls();
   };
 
-  const toggleFitMode = () => {
-    setFitMode((prev) => (prev === 'cover' ? 'contain' : 'cover'));
+  const applyQuality = (levelIndex: number, label: string) => {
+    if (hlsRef.current) {
+      hlsRef.current.currentLevel = levelIndex;
+    }
+    setSelectedQuality(levelIndex);
+    setActivePopover('none');
+    showStatusHud(`Quality: ${label}`);
     revealControls();
   };
 
-  const toggleFullscreen = async () => {
-    if (isExpanded) {
-      await exitLandscapeFullscreen(false);
-    } else {
-      await enterLandscapeFullscreen();
+  // Pointer / Touch Seekbar scrubbing
+  const computeSeekRatio = (clientX: number): number => {
+    const bar = progressBarRef.current;
+    if (!bar) return 0;
+    const rect = bar.getBoundingClientRect();
+    if (needsCssRotateLandscape) {
+      // Visual bar is rotated 90deg clockwise, so screen X maps along height or clientY maps along width
+      const rectHeight = rect.height || 1;
+      return Math.max(0, Math.min(1, (clientX - rect.left) / rectHeight));
     }
+    return Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
+  };
+
+  const seekFromClientPoint = (clientX: number, clientY: number) => {
+    const bar = progressBarRef.current;
+    const video = videoRef.current;
+    if (!bar || !video) return;
+    const rect = bar.getBoundingClientRect();
+    const ratio = needsCssRotateLandscape
+      ? Math.max(0, Math.min(1, (clientY - rect.top) / (rect.height || 1)))
+      : Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
+    const next = ratio * (duration || 0);
+    setHoverRatio(ratio);
+    video.currentTime = next;
+    setCurrentTime(next);
+  };
+
+  // Surface tap / double-tap / vertical swipe gesture handling
+  const handleSurfaceClick = (clientX: number, clientY: number) => {
+    if (autoplayBlocked) {
+      handleTapStartLandscape();
+      return;
+    }
+    if (isLocked) {
+      revealControls();
+      return;
+    }
+    if (activePopover !== 'none') {
+      setActivePopover('none');
+      return;
+    }
+    const el = wrapperRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const relX = needsCssRotateLandscape
+      ? (clientY - rect.top) / (rect.height || 1)
+      : (clientX - rect.left) / (rect.width || 1);
+    const zone: 'left' | 'center' | 'right' =
+      relX < 0.34 ? 'left' : relX > 0.66 ? 'right' : 'center';
+
+    const now = Date.now();
+    const prev = lastTapRef.current;
+
+    if (now - prev.time < 280 && prev.zone === zone) {
+      if (tapTimerRef.current) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      lastTapRef.current = { time: 0, zone: 'center' };
+      if (zone === 'left') {
+        seekBy(-10, true);
+      } else if (zone === 'right') {
+        seekBy(10, true);
+      } else {
+        void toggleFullscreen();
+      }
+      return;
+    }
+
+    lastTapRef.current = { time: now, zone };
+    if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current);
+    tapTimerRef.current = window.setTimeout(() => {
+      tapTimerRef.current = null;
+      setControlsVisible((v) => {
+        const next = !v;
+        if (next) revealControls();
+        return next;
+      });
+    }, 240);
+  };
+
+  const handleTouchStartSurface = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!isExpanded || isLocked || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const el = wrapperRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const relX = needsCssRotateLandscape
+      ? (touch.clientY - rect.top) / (rect.height || 1)
+      : (touch.clientX - rect.left) / (rect.width || 1);
+    const side: 'left' | 'right' = relX < 0.5 ? 'left' : 'right';
+    swipeStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      side,
+      startVal: side === 'left' ? brightness : volume,
+      active: false,
+    };
+  };
+
+  const handleTouchMoveSurface = (e: React.TouchEvent<HTMLDivElement>) => {
+    const st = swipeStartRef.current;
+    if (!st || e.touches.length !== 1 || !isExpanded || isLocked) return;
+    const touch = e.touches[0];
+    const dy = needsCssRotateLandscape ? touch.clientX - st.x : st.y - touch.clientY;
+    const dx = needsCssRotateLandscape ? touch.clientY - st.y : touch.clientX - st.x;
+    if (!st.active && Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx)) {
+      st.active = true;
+    }
+    if (!st.active) return;
+
+    const delta = dy / 180;
+    if (st.side === 'left') {
+      const nextB = Math.max(0.35, Math.min(1.35, Number((st.startVal + delta).toFixed(2))));
+      setBrightness(nextB);
+      setGestureHud({ kind: 'brightness', value: Math.round(((nextB - 0.35) / 1.0) * 100) });
+    } else if (videoRef.current) {
+      const nextV = Math.max(0, Math.min(1, Number((st.startVal + delta).toFixed(2))));
+      videoRef.current.volume = nextV;
+      videoRef.current.muted = nextV === 0;
+      setVolume(nextV);
+      setMuted(nextV === 0);
+      setGestureHud({ kind: 'volume', value: Math.round(nextV * 100) });
+    }
+    if (gestureHudTimerRef.current) window.clearTimeout(gestureHudTimerRef.current);
+    gestureHudTimerRef.current = window.setTimeout(() => setGestureHud(null), 900);
+  };
+
+  const handleTouchEndSurface = () => {
+    swipeStartRef.current = null;
   };
 
   const copyDirectUrl = async () => {
@@ -546,9 +888,25 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
   const containerGeometryClass = isExpanded
     ? needsCssRotateLandscape
-      ? 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 w-[100dvh] h-[100dvw] z-[100] bg-black'
-      : 'fixed inset-0 w-screen h-[100dvh] z-[100] bg-black'
-    : 'relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-black border border-zinc-800 shadow-2xl';
+      ? 'sv-player-fullscreen fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 w-[100lvh] h-[100lvw] z-[100] bg-black'
+      : 'sv-player-fullscreen fixed inset-0 w-screen h-[100lvh] z-[100] bg-black'
+    : 'sv-player-fullscreen relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-black border border-zinc-800 shadow-2xl';
+
+  const videoFitClass =
+    fitMode === 'cover'
+      ? 'object-cover'
+      : fitMode === 'zoom'
+        ? 'object-cover scale-[1.14]'
+        : 'object-contain';
+
+  const playedPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+  const bufferedPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / duration) * 100)) : 0;
+  const activeQualityLabel =
+    selectedQuality === -1
+      ? 'Auto'
+      : qualityOptions.find((q) => q.index === selectedQuality)?.label || 'Auto';
+
+  void computeSeekRatio;
 
   const renderExpandedBackdrop = (children: React.ReactNode) =>
     isExpanded ? (
@@ -565,7 +923,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       >
         <Loader2 className="w-8 h-8 text-[#E50914] animate-spin" />
         <p className="text-xs sm:text-sm text-zinc-300">
-          Extracting direct stream for StreamVault player...
+          Preparing cinema stream...
         </p>
         {isExpanded && (
           <button
@@ -584,7 +942,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     return renderExpandedBackdrop(
       <div ref={wrapperRef} className={containerGeometryClass}>
         {isExpanded && (
-          <div className="absolute top-3 right-3 z-20 flex items-center gap-2">
+          <div className="sv-safe-top absolute inset-x-0 top-0 z-20 flex items-center justify-end gap-2 pointer-events-none">
             {onOpenVlc && (
               <button
                 type="button"
@@ -592,7 +950,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   void exitLandscapeFullscreen(false);
                   onOpenVlc();
                 }}
-                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                className="pointer-events-auto min-h-[40px] px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 VLC
@@ -602,7 +960,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               type="button"
               onClick={() => void exitLandscapeFullscreen(false)}
               aria-label="Exit landscape fullscreen"
-              className="min-h-[40px] min-w-[40px] px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+              className="pointer-events-auto min-h-[40px] min-w-[40px] px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
             >
               <X className="w-4 h-4" />
               Exit
@@ -663,22 +1021,25 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     <div
       ref={wrapperRef}
       onMouseMove={revealControls}
-      onTouchStart={revealControls}
-      className={`${containerGeometryClass} group select-none`}
+      onTouchStart={handleTouchStartSurface}
+      onTouchMove={handleTouchMoveSurface}
+      onTouchEnd={handleTouchEndSurface}
+      onClick={(e) => handleSurfaceClick(e.clientX, e.clientY)}
+      className={`${containerGeometryClass} group select-none overflow-hidden`}
     >
       <video
         ref={videoRef}
         poster={content.thumbnailUrl}
         playsInline
-        preload="metadata"
-        onClick={() => {
-          if (autoplayBlocked) {
-            handleTapStartLandscape();
-          } else if (controlsVisible) {
-            togglePlay();
-          } else {
-            revealControls();
-          }
+        preload="auto"
+        style={{ filter: brightness !== 1 ? `brightness(${brightness})` : undefined }}
+        onWaiting={() => setBuffering(true)}
+        onCanPlay={() => setBuffering(false)}
+        onPlaying={() => {
+          setBuffering(false);
+          setPlaying(true);
+          setAutoplayBlocked(false);
+          setStreamError(null);
         }}
         onPlay={() => {
           setPlaying(true);
@@ -710,11 +1071,25 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             void saveWatchProgress(content, video.currentTime, video.duration || 0);
           }
         }}
+        onEnded={() => {
+          setPlaying(false);
+          if (nextEpisode && onSelectEpisode && !nextEpDismissed) {
+            onSelectEpisode(nextEpisode.episode);
+          }
+        }}
+        onProgress={() => {
+          const video = videoRef.current;
+          if (!video || video.buffered.length === 0) return;
+          setBufferedEnd(video.buffered.end(video.buffered.length - 1));
+        }}
         onTimeUpdate={() => {
           const video = videoRef.current;
           if (!video) return;
-          setCurrentTime(video.currentTime);
+          if (!draggingSeek) setCurrentTime(video.currentTime);
           setDuration(video.duration || 0);
+          if (video.buffered.length > 0) {
+            setBufferedEnd(video.buffered.end(video.buffered.length - 1));
+          }
           const now = Date.now();
           if (now - lastSyncRef.current > 5000 && video.currentTime > 3) {
             lastSyncRef.current = now;
@@ -740,103 +1115,289 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             setUseProxySource(true);
             return;
           }
+          setBuffering(false);
           setStreamError(
             'Unable to decode this stream in browser right now. Retry or open the resolved stream in VLC.',
           );
         }}
-        className={`w-full h-full bg-black cursor-pointer transition-all duration-150 ${
-          fitMode === 'cover' ? 'object-cover' : 'object-contain'
-        }`}
+        className={`w-full h-full bg-black cursor-pointer transition-transform duration-200 ${videoFitClass}`}
       />
 
-      {/* Top Overlay Bar (Expanded / Controls Visible) */}
-      <div
-        className={`absolute inset-x-0 top-0 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3 sm:px-5 pt-3 pb-6 flex items-center justify-between gap-2 transition-opacity duration-200 z-20 ${
-          controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        <div className="min-w-0 flex items-center gap-2.5">
-          {isExpanded && (
-            <button
-              type="button"
-              onClick={() => void exitLandscapeFullscreen(false)}
-              aria-label="Exit landscape fullscreen"
-              className="min-h-[40px] min-w-[40px] p-2 rounded-lg bg-black/50 hover:bg-black/80 border border-zinc-700/80 text-white flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
+      {/* Buffering Spinner */}
+      {buffering && !autoplayBlocked && !streamError && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-15">
+          <div className="w-12 h-12 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center">
+            <Loader2 className="w-6 h-6 text-[#E50914] animate-spin" />
+          </div>
+        </div>
+      )}
+
+      {/* Double-Tap Seek Ripple HUD */}
+      {seekHud && (
+        <div
+          className={`pointer-events-none absolute inset-y-0 ${
+            seekHud.side === 'left' ? 'left-0 rounded-r-full' : 'right-0 rounded-l-full'
+          } w-2/5 bg-white/10 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1 z-25 animate-pulse`}
+        >
+          {seekHud.side === 'left' ? (
+            <RotateCcw className="w-7 h-7 text-white" />
+          ) : (
+            <FastForward className="w-7 h-7 text-white" />
           )}
-          <div className="min-w-0">
-            <p className="text-xs sm:text-sm font-semibold text-white truncate">
-              {content.title}
-              {episode ? (
-                <span className="text-amber-300 font-medium">
-                  {' '}
-                  · S{seasonNumber} E{episode.episodeNumber}: {episode.title}
-                </span>
-              ) : null}
-            </p>
-            {resumedFrom !== null && (
-              <p className="text-[11px] text-zinc-300 font-mono-tabular">
-                Resumed at {formatTimecode(resumedFrom)}
+          <span className="text-xs font-semibold text-white font-mono-tabular">
+            {seekHud.side === 'left' ? `-${seekHud.seconds}s` : `+${seekHud.seconds}s`}
+          </span>
+        </div>
+      )}
+
+      {/* Gesture HUD (Volume / Brightness Swipe) */}
+      {gestureHud && (
+        <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 px-4 py-3 rounded-2xl bg-black/75 backdrop-blur-md border border-white/15 flex items-center gap-3 z-30">
+          {gestureHud.kind === 'brightness' ? (
+            <Sun className="w-4 h-4 text-amber-300" />
+          ) : (
+            <Volume2 className="w-4 h-4 text-white" />
+          )}
+          <div className="w-24 h-1.5 rounded-full bg-white/20 overflow-hidden">
+            <div
+              className="h-full bg-[#E50914] rounded-full transition-all duration-75"
+              style={{ width: `${gestureHud.value}%` }}
+            />
+          </div>
+          <span className="text-xs font-mono-tabular text-white w-8 text-right">
+            {gestureHud.value}%
+          </span>
+        </div>
+      )}
+
+      {/* Status Toast Pill (Fit / Speed / Quality / Mute) */}
+      {statusHud && !gestureHud && (
+        <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-black/75 backdrop-blur-md border border-white/15 text-xs font-medium text-white z-30">
+          {statusHud}
+        </div>
+      )}
+
+      {/* Screen Lock Floating Unlock Button */}
+      {isLocked && (
+        <div
+          className={`sv-safe-bottom absolute inset-x-0 bottom-0 flex justify-center z-30 transition-opacity duration-200 ${
+            controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setIsLocked(false);
+              showStatusHud('Controls Unlocked');
+              revealControls();
+            }}
+            className="px-4 py-2 rounded-full bg-black/80 backdrop-blur-md border border-white/20 text-xs font-semibold text-white inline-flex items-center gap-2 shadow-xl cursor-pointer"
+          >
+            <Unlock className="w-4 h-4 text-[#E50914]" />
+            Screen Locked · Tap to Unlock
+          </button>
+        </div>
+      )}
+
+      {/* Top Overlay Bar */}
+      {!isLocked && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`sv-safe-top absolute inset-x-0 top-0 bg-gradient-to-b from-black/85 via-black/45 to-transparent pb-6 flex items-center justify-between gap-2 transition-opacity duration-200 z-20 ${
+            controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="min-w-0 flex items-center gap-2.5">
+            {isExpanded && (
+              <button
+                type="button"
+                onClick={() => void exitLandscapeFullscreen(false)}
+                aria-label="Exit landscape fullscreen"
+                className="min-h-[40px] min-w-[40px] p-2 rounded-full bg-black/55 hover:bg-black/80 border border-white/15 text-white flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-semibold text-white truncate drop-shadow">
+                {content.title}
+                {episode ? (
+                  <span className="text-amber-300 font-medium">
+                    {' '}
+                    · S{seasonNumber} E{episode.episodeNumber}: {episode.title}
+                  </span>
+                ) : null}
               </p>
+              {resumedFrom !== null && (
+                <p className="text-[11px] text-zinc-300 font-mono-tabular">
+                  Resumed at {formatTimecode(resumedFrom)}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {nextEpisode && onSelectEpisode && (
+              <button
+                type="button"
+                onClick={() => onSelectEpisode(nextEpisode.episode)}
+                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Play className="w-3 h-3 fill-white" />
+                Next: S{nextEpisode.seasonNumber}E{nextEpisode.episode.episodeNumber}
+              </button>
+            )}
+            {isExpanded && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsLocked(true);
+                  setControlsVisible(true);
+                  showStatusHud('Screen Locked');
+                }}
+                aria-label="Lock screen controls"
+                className="min-h-[36px] min-w-[36px] px-2.5 py-1 rounded-lg bg-black/65 hover:bg-black/85 border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center justify-center cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {!isExpanded && (
+              <button
+                type="button"
+                onClick={() => void enterLandscapeFullscreen()}
+                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Smartphone className="w-3.5 h-3.5 rotate-90 text-[#E50914]" />
+                Full Screen
+              </button>
+            )}
+            {onOpenVlc && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isExpanded) void exitLandscapeFullscreen(false);
+                  onOpenVlc();
+                }}
+                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                VLC
+              </button>
             )}
           </div>
         </div>
+      )}
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {nextEpisode && onSelectEpisode && (
+      {/* Center Cinema Playback Controls (Netflix / Hotstar style) */}
+      {!isLocked && !autoplayBlocked && !streamError && !buffering && (
+        <div
+          className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-6 sm:gap-12 transition-opacity duration-200 z-15 ${
+            controlsVisible ? 'opacity-100' : 'opacity-0'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              seekBy(-10, true);
+            }}
+            aria-label="Rewind 10 seconds"
+            className={`${
+              controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+            } w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/55 hover:bg-black/80 backdrop-blur-md border border-white/15 text-white flex items-center justify-center transition-transform active:scale-90 cursor-pointer`}
+          >
+            <RotateCcw className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              togglePlay();
+            }}
+            aria-label={playing ? 'Pause' : 'Play'}
+            className={`${
+              controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+            } w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#E50914]/95 hover:bg-[#E50914] text-white flex items-center justify-center shadow-2xl border border-white/20 transition-transform active:scale-95 cursor-pointer`}
+          >
+            {playing ? (
+              <Pause className="w-6 h-6 sm:w-7 sm:h-7 fill-white" />
+            ) : (
+              <Play className="w-6 h-6 sm:w-7 sm:h-7 fill-white ml-0.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              seekBy(10, true);
+            }}
+            aria-label="Forward 10 seconds"
+            className={`${
+              controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+            } w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/55 hover:bg-black/80 backdrop-blur-md border border-white/15 text-white flex items-center justify-center transition-transform active:scale-90 cursor-pointer`}
+          >
+            <RotateCw className="w-5 h-5" />
+          </button>
+        </div>
+      )}
+
+      {/* Next Episode Auto-Play Overlay */}
+      {nextEpisode && onSelectEpisode && nextEpCountdown !== null && !streamError && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute right-4 bottom-20 sm:right-6 sm:bottom-24 z-30 w-64 sm:w-72 rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-zinc-700/80 p-3.5 shadow-2xl space-y-2.5"
+        >
+          <p className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
+            Next Episode in {nextEpCountdown}s
+          </p>
+          <p className="text-xs sm:text-sm font-semibold text-white truncate">
+            S{nextEpisode.seasonNumber} E{nextEpisode.episode.episodeNumber} · {nextEpisode.episode.title}
+          </p>
+          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => onSelectEpisode(nextEpisode.episode)}
-              className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="flex-1 py-2 px-3 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Play className="w-3 h-3 fill-white" />
-              Next: S{nextEpisode.seasonNumber}E{nextEpisode.episode.episodeNumber}
+              <Play className="w-3.5 h-3.5 fill-white" />
+              Play Now
             </button>
-          )}
-          {!isExpanded && (
             <button
               type="button"
-              onClick={() => void enterLandscapeFullscreen()}
-              className="min-h-[36px] px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              onClick={() => setNextEpDismissed(true)}
+              className="py-2 px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium cursor-pointer"
             >
-              <Smartphone className="w-3.5 h-3.5 rotate-90 text-[#E50914]" />
-              Landscape
+              Cancel
             </button>
-          )}
-          {onOpenVlc && (
-            <button
-              type="button"
-              onClick={() => {
-                if (isExpanded) void exitLandscapeFullscreen(false);
-                onOpenVlc();
-              }}
-              className="min-h-[36px] px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
-              VLC
-            </button>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Autoplay gesture overlay when browser paused initial start */}
       {autoplayBlocked && !streamError && (
-        <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-3 z-15">
+        <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-3 z-25">
           <button
             type="button"
-            onClick={handleTapStartLandscape}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleTapStartLandscape();
+            }}
             className="min-h-[52px] px-6 py-3 rounded-full bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold inline-flex items-center gap-2.5 shadow-2xl cursor-pointer"
           >
             <Play className="w-5 h-5 fill-white" />
-            Tap to Play Landscape
+            Tap to Play Fullscreen
           </button>
         </div>
       )}
 
       {streamError && (
-        <div className="absolute inset-0 bg-black/90 flex flex-col items-center justify-center p-5 text-center space-y-4 z-30">
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-0 bg-black/90 flex flex-col items-center justify-center p-5 text-center space-y-4 z-30"
+        >
           <p className="text-xs sm:text-sm font-medium text-red-300 max-w-md">{streamError}</p>
           <div className="flex flex-wrap items-center justify-center gap-2">
             <button
@@ -875,119 +1436,219 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         </div>
       )}
 
-      {/* Player Controls Bar */}
-      <div
-        className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 sm:px-5 pt-6 pb-3 sm:pb-4 space-y-2 transition-opacity duration-200 z-20 ${
-          controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        <input
-          type="range"
-          min={0}
-          max={duration || 100}
-          step={0.5}
-          value={Math.min(currentTime, duration || 100)}
-          onChange={handleSeek}
-          aria-label="Seek timeline"
-          className="w-full h-2 accent-[#E50914] cursor-pointer"
-        />
-
-        <div className="flex items-center justify-between gap-2 text-zinc-100">
-          <div className="flex items-center gap-1 sm:gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={togglePlay}
-              aria-label={playing ? 'Pause' : 'Play'}
-              className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
-            >
-              {playing ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 fill-white" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => seekBy(-10)}
-              aria-label="Rewind 10 seconds"
-              className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => seekBy(10)}
-              aria-label="Forward 10 seconds"
-              className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
-            >
-              <RotateCw className="w-4 h-4" />
-            </button>
-
-            <div className="hidden sm:flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={toggleMute}
-                aria-label={muted ? 'Unmute' : 'Mute'}
-                className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
+      {/* Bottom Controls Bar */}
+      {!isLocked && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchMove={(e) => e.stopPropagation()}
+          className={`sv-safe-bottom absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-8 space-y-2 transition-opacity duration-200 z-20 ${
+            controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          {/* Custom Interactive Cinema Progress Bar (Buffered + Scrubbing + Preview) */}
+          <div
+            ref={progressBarRef}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDraggingSeek(true);
+              seekFromClientPoint(e.clientX, e.clientY);
+            }}
+            onPointerMove={(e) => {
+              const bar = progressBarRef.current;
+              if (!bar) return;
+              const rect = bar.getBoundingClientRect();
+              const ratio = needsCssRotateLandscape
+                ? Math.max(0, Math.min(1, (e.clientY - rect.top) / (rect.height || 1)))
+                : Math.max(0, Math.min(1, (e.clientX - rect.left) / (rect.width || 1)));
+              setHoverRatio(ratio);
+              if (draggingSeek) {
+                seekFromClientPoint(e.clientX, e.clientY);
+              }
+            }}
+            onPointerUp={(e) => {
+              if (draggingSeek) {
+                seekFromClientPoint(e.clientX, e.clientY);
+                setDraggingSeek(false);
+              }
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // Ignore
+              }
+            }}
+            onPointerLeave={() => {
+              if (!draggingSeek) setHoverRatio(null);
+            }}
+            role="slider"
+            aria-label="Seek timeline"
+            aria-valuemin={0}
+            aria-valuemax={Math.floor(duration || 100)}
+            aria-valuenow={Math.floor(currentTime)}
+            tabIndex={0}
+            className="relative h-6 flex items-center cursor-pointer touch-none group/bar"
+          >
+            {hoverRatio !== null && duration > 0 && (
+              <div
+                className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-[11px] font-mono-tabular text-white shadow-lg"
+                style={{ left: `${hoverRatio * 100}%` }}
               >
-                {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={muted ? 0 : volume}
-                onChange={handleVolumeChange}
-                aria-label="Volume"
-                className="w-20 h-1 accent-white cursor-pointer"
+                {formatTimecode(hoverRatio * duration)}
+              </div>
+            )}
+            <div className="relative w-full h-1.5 group-hover/bar:h-2 transition-all rounded-full bg-white/20 overflow-hidden">
+              <div
+                className="absolute inset-y-0 left-0 bg-white/35 rounded-full"
+                style={{ width: `${bufferedPct}%` }}
+              />
+              <div
+                className="absolute inset-y-0 left-0 bg-[#E50914] rounded-full"
+                style={{ width: `${playedPct}%` }}
               />
             </div>
-
-            <span className="ml-1 text-xs text-zinc-200 font-mono-tabular whitespace-nowrap">
-              {formatTimecode(currentTime)} / {formatTimecode(duration)}
-            </span>
+            <div
+              className="pointer-events-none absolute w-3.5 h-3.5 -ml-1.5 rounded-full bg-[#E50914] ring-2 ring-white shadow-md transition-transform group-hover/bar:scale-125"
+              style={{ left: `${playedPct}%` }}
+            />
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={toggleFitMode}
-              aria-label={fitMode === 'cover' ? 'Switch to original fit' : 'Fill full screen'}
-              title={fitMode === 'cover' ? 'Screen Cover (Crop to Fill)' : 'Original Aspect Fit'}
-              className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              {fitMode === 'cover' ? (
-                <>
-                  <Maximize2 className="w-3.5 h-3.5 text-[#E50914]" />
-                  <span>Cover</span>
-                </>
-              ) : (
-                <>
-                  <Minimize2 className="w-3.5 h-3.5" />
-                  <span>Fit</span>
-                </>
+          <div className="flex items-center justify-between gap-2 text-zinc-100">
+            <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label={playing ? 'Pause' : 'Play'}
+                className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
+              >
+                {playing ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 fill-white" />}
+              </button>
+
+              <div className="hidden sm:flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  aria-label={muted ? 'Unmute' : 'Mute'}
+                  className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
+                >
+                  {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  onChange={handleVolumeChange}
+                  aria-label="Volume"
+                  className="w-20 h-1 accent-white cursor-pointer"
+                />
+              </div>
+
+              <span className="ml-1 text-xs text-zinc-200 font-mono-tabular whitespace-nowrap">
+                {formatTimecode(currentTime)} <span className="text-zinc-500">/</span> {formatTimecode(duration)}
+              </span>
+            </div>
+
+            <div className="relative flex items-center gap-1.5 shrink-0">
+              {/* Quality Picker (HLS) */}
+              {qualityOptions.length > 0 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover((p) => (p === 'quality' ? 'none' : 'quality'))}
+                    aria-label="Stream quality"
+                    className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-zinc-300" />
+                    <span>{activeQualityLabel}</span>
+                  </button>
+                  {activePopover === 'quality' && (
+                    <div className="absolute bottom-11 right-0 w-36 rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-zinc-800 p-1.5 shadow-2xl z-30 space-y-0.5">
+                      <button
+                        type="button"
+                        onClick={() => applyQuality(-1, 'Auto')}
+                        className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <span>Auto</span>
+                        {selectedQuality === -1 && <Check className="w-3.5 h-3.5 text-[#E50914]" />}
+                      </button>
+                      {qualityOptions.map((q) => (
+                        <button
+                          key={q.index}
+                          type="button"
+                          onClick={() => applyQuality(q.index, q.label)}
+                          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                        >
+                          <span>{q.label}</span>
+                          {selectedQuality === q.index && <Check className="w-3.5 h-3.5 text-[#E50914]" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
-            </button>
 
-            <button
-              type="button"
-              onClick={cycleSpeed}
-              aria-label="Playback speed"
-              className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-mono-tabular text-zinc-200 hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
-            >
-              {playbackRate}x
-            </button>
+              {/* Fit / Fill Notch / Cinema Zoom */}
+              <button
+                type="button"
+                onClick={cycleFitMode}
+                aria-label="Cycle screen fit mode"
+                title="Cycle Fit / Fill Notch / Zoom"
+                className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                {fitMode === 'contain' ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span>Fit</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5 text-[#E50914]" />
+                    <span>{fitMode === 'cover' ? 'Fill' : 'Zoom'}</span>
+                  </>
+                )}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => void toggleFullscreen()}
-              aria-label={isExpanded ? 'Exit landscape fullscreen' : 'Landscape fullscreen'}
-              className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
-            >
-              {isExpanded ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
-            </button>
+              {/* Speed Picker */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setActivePopover((p) => (p === 'speed' ? 'none' : 'speed'))}
+                  aria-label="Playback speed"
+                  className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-mono-tabular text-zinc-200 hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
+                >
+                  {playbackRate}x
+                </button>
+                {activePopover === 'speed' && (
+                  <div className="absolute bottom-11 right-0 w-28 rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-zinc-800 p-1.5 shadow-2xl z-30 space-y-0.5">
+                    {[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => (
+                      <button
+                        key={rate}
+                        type="button"
+                        onClick={() => applySpeed(rate)}
+                        className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-mono-tabular text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <span>{rate}x</span>
+                        {playbackRate === rate && <Check className="w-3.5 h-3.5 text-[#E50914]" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                aria-label={isExpanded ? 'Exit landscape fullscreen' : 'Landscape fullscreen'}
+                className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
+              >
+                {isExpanded ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>,
   );
 });
