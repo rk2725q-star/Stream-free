@@ -732,7 +732,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   return (
     <main className="min-h-screen bg-[#09090b] text-zinc-100 pb-20">
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-[#09090b]/95 backdrop-blur-md">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 h-16 flex items-center justify-between gap-3">
+        <div className="max-w-360 mx-auto px-4 sm:px-6 lg:px-10 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="inline-block w-2 h-5 rounded-sm bg-[#E50914] shrink-0" aria-hidden="true" />
             <h1 className="font-display text-base sm:text-xl font-bold text-white whitespace-nowrap">
@@ -763,7 +763,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         </div>
       </header>
 
-      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 pt-8 space-y-8">
+      <div className="max-w-360 mx-auto px-4 sm:px-6 lg:px-10 pt-8 space-y-8">
         {/* Telegram Storage Backend Status Banner */}
         {telegramStatus?.connected ? (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 space-y-3">
@@ -1246,7 +1246,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         <button
                           type="button"
                           onClick={handleAddSeason}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          className="min-h-9 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                         >
                           <Plus className="w-3.5 h-3.5 text-[#E50914]" />
                           Add Season
@@ -1260,7 +1260,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                             key={season.seasonNumber}
                             type="button"
                             onClick={() => setActiveSeasonIdx(sIdx)}
-                            className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            className={`min-h-9.5 px-3 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                               sIdx === safeSeasonIdx
                                 ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
                                 : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
@@ -1296,7 +1296,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                 type="button"
                                 onClick={() => handleRemoveSeason(safeSeasonIdx)}
                                 aria-label={`Delete ${activeSeason.title}`}
-                                className="mt-5 min-h-[38px] px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/70 text-xs text-zinc-300 hover:text-red-300 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                                className="mt-5 min-h-9.5 px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/70 text-xs text-zinc-300 hover:text-red-300 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                                 <span className="hidden sm:inline">Remove Season</span>
@@ -1381,7 +1381,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                           <button
                             type="button"
                             onClick={() => handleAddEpisode(safeSeasonIdx)}
-                            className="w-full min-h-[42px] py-2 px-3 rounded-lg border border-dashed border-zinc-700 hover:border-zinc-500 bg-zinc-900/40 hover:bg-zinc-900 text-xs font-medium text-zinc-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            className="w-full min-h-10.5 py-2 px-3 rounded-lg border border-dashed border-zinc-700 hover:border-zinc-500 bg-zinc-900/40 hover:bg-zinc-900 text-xs font-medium text-zinc-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
                           >
                             <Plus className="w-3.5 h-3.5 text-[#E50914]" />
                             Add Episode to {activeSeason.title.trim() || `Season ${activeSeason.seasonNumber}`}
@@ -1596,7 +1596,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   filteredRows.map((item) => (
                     <tr key={item.id} className="hover:bg-zinc-900/70 transition-colors">
                       <td className="py-3 px-5">
-                        <div className="flex items-center gap-3 min-w-[200px]">
+                        <div className="flex items-center gap-3 min-w-50">
                           <div className="w-16 aspect-video rounded overflow-hidden bg-zinc-950 border border-zinc-800 shrink-0">
                             <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
                           </div>
