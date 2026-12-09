@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { createStreamVaultApp } from '../serverApp';
+import { createStreamVaultApp } from '../serverApp.js';
 
 let appPromise: Promise<Express> | null = null;
 

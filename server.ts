@@ -1,7 +1,7 @@
 import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { createStreamVaultApp } from './serverApp';
+import { createStreamVaultApp } from './serverApp.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';

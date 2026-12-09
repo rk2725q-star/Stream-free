@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { telegramStorage } from './lib/telegramStorage';
+import { telegramStorage } from './lib/telegramStorage.js';
 
 function isValidEmailFormat(email: unknown): email is string {
   return (
