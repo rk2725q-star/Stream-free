@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { toast } from 'sonner';
 import { getAdminRequestHeaders } from '../lib/adminSession';
 import { organizeCatalog } from '../lib/catalogOrganizer';
@@ -27,29 +35,89 @@ interface CatalogContextValue {
 }
 
 const CatalogContext = createContext<CatalogContextValue | null>(null);
+const CATALOG_CACHE_KEY = 'sv_catalog_cache_v1';
+
+function readCachedCatalog(): ContentItem[] {
+  try {
+    const raw = sessionStorage.getItem(CATALOG_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as ContentItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedCatalog(items: ContentItem[]): void {
+  try {
+    sessionStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage limits
+  }
+}
 
 export function CatalogProvider({ children }: { children: React.ReactNode }) {
-  const [serverItems, setServerItems] = useState<ContentItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [serverItems, setServerItems] = useState<ContentItem[]>(() => readCachedCatalog());
+  const [loading, setLoading] = useState(() => readCachedCatalog().length === 0);
   const [totalUsersCount, setTotalUsersCount] = useState(0);
   const [telegramStatus, setTelegramStatus] = useState<TelegramStorageStatus | null>(null);
+  const recentWritesRef = useRef<Map<string, { item: ContentItem; at: number }>>(new Map());
+  const recentDeletesRef = useRef<Map<string, number>>(new Map());
 
-  // Load edge-cached catalog & subscribe to live Server-Sent Events for instant Netflix-style updates across all viewers
+  const reconcileWithRecentWrites = useCallback((remoteItems: ContentItem[]): ContentItem[] => {
+    const now = Date.now();
+    const map = new Map<string, ContentItem>();
+    for (const item of remoteItems) {
+      const deletedAt = recentDeletesRef.current.get(item.id);
+      if (deletedAt && now - deletedAt < 20_000 && deletedAt >= item.updatedAtMs) {
+        continue;
+      }
+      if (deletedAt && now - deletedAt >= 20_000) {
+        recentDeletesRef.current.delete(item.id);
+      }
+      map.set(item.id, item);
+    }
+    for (const [id, entry] of recentWritesRef.current.entries()) {
+      if (now - entry.at >= 20_000) {
+        recentWritesRef.current.delete(id);
+        continue;
+      }
+      const existing = map.get(id);
+      if (!existing || entry.item.updatedAtMs > existing.updatedAtMs) {
+        map.set(id, entry.item);
+      }
+    }
+    return Array.from(map.values());
+  }, []);
+
+  // Poll fresh catalog cleanly (avoids serverless SSE 30s disconnect storms & stale wipes)
   useEffect(() => {
     let active = true;
+    let inFlight = false;
 
     const loadCatalog = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const res = await fetch('/api/catalog');
+        const res = await fetch('/api/catalog', { cache: 'no-store' });
         if (res.ok) {
-          const data = (await res.json()) as { items?: ContentItem[] };
+          const data = (await res.json()) as { items?: ContentItem[]; synced?: boolean };
           if (active && Array.isArray(data.items)) {
-            setServerItems(data.items);
+            setServerItems((prev) => {
+              // Never wipe non-empty catalog with an unsynced empty response
+              if (data.synced === false && data.items!.length === 0 && prev.length > 0) {
+                return prev;
+              }
+              const merged = reconcileWithRecentWrites(data.items!);
+              writeCachedCatalog(merged);
+              return merged;
+            });
           }
         }
       } catch {
-        // Non-fatal; SSE or next poll will populate
+        // Keep current catalog intact on transient network failure
       } finally {
+        inFlight = false;
         if (active) setLoading(false);
       }
     };
@@ -60,7 +128,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       if (document.visibilityState === 'visible') {
         void loadCatalog();
       }
-    }, 30000);
+    }, 12000);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
@@ -69,26 +137,12 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
 
-    const eventSource = new EventSource('/api/catalog/stream');
-    eventSource.addEventListener('catalog', (event: MessageEvent) => {
-      try {
-        const payload = JSON.parse(String(event.data)) as { items?: ContentItem[] };
-        if (active && Array.isArray(payload.items)) {
-          setServerItems(payload.items);
-          setLoading(false);
-        }
-      } catch {
-        // Ignore malformed frame
-      }
-    });
-
     return () => {
       active = false;
       window.clearInterval(pollTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      eventSource.close();
     };
-  }, []);
+  }, [reconcileWithRecentWrites]);
 
   const items = useMemo(() => {
     return [...serverItems]
@@ -181,7 +235,13 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       }
 
       const createdItem = data.item;
-      setServerItems((prev) => [createdItem, ...prev.filter((i) => i.id !== createdItem.id)]);
+      recentDeletesRef.current.delete(createdItem.id);
+      recentWritesRef.current.set(createdItem.id, { item: createdItem, at: Date.now() });
+      setServerItems((prev) => {
+        const next = [createdItem, ...prev.filter((i) => i.id !== createdItem.id)];
+        writeCachedCatalog(next);
+        return next;
+      });
       return { id: createdItem.id, persistedToCloud: Boolean(data.persistedToCloud) };
     },
     [],
@@ -208,7 +268,13 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
         throw new Error(data.error || 'Failed to update title.');
       }
 
-      setServerItems((prev) => prev.map((i) => (i.id === id ? data.item! : i)));
+      recentDeletesRef.current.delete(id);
+      recentWritesRef.current.set(id, { item: data.item, at: Date.now() });
+      setServerItems((prev) => {
+        const next = prev.map((i) => (i.id === id ? data.item! : i));
+        writeCachedCatalog(next);
+        return next;
+      });
       return { persistedToCloud: Boolean(data.persistedToCloud) };
     },
     [],
@@ -224,7 +290,13 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       const data = (await res.json()) as { error?: string };
       throw new Error(data.error || 'Failed to delete title.');
     }
-    setServerItems((prev) => prev.filter((i) => i.id !== id));
+    recentWritesRef.current.delete(id);
+    recentDeletesRef.current.set(id, Date.now());
+    setServerItems((prev) => {
+      const next = prev.filter((i) => i.id !== id);
+      writeCachedCatalog(next);
+      return next;
+    });
   }, []);
 
   const toggleFeatured = useCallback(async (item: ContentItem): Promise<void> => {
@@ -238,7 +310,12 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     if (!res.ok || !data.item) {
       throw new Error(data.error || 'Failed to toggle featured state.');
     }
-    setServerItems((prev) => prev.map((i) => (i.id === item.id ? data.item! : i)));
+    recentWritesRef.current.set(item.id, { item: data.item, at: Date.now() });
+    setServerItems((prev) => {
+      const next = prev.map((i) => (i.id === item.id ? data.item! : i));
+      writeCachedCatalog(next);
+      return next;
+    });
 
     toast.success(
       nextFeatured

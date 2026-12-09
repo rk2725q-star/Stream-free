@@ -174,6 +174,28 @@ class DirectTelegramStorage {
     return this.connectPromise;
   }
 
+  private async withReconnectRetry<T>(op: (client: TelegramClient) => Promise<T>): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const client = await this.getConnectedClient();
+        return await op(client);
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTransient =
+          /timeout|not connected|disconnect|connection|econnreset|epipe|broken|socket|network|auth_key/i.test(
+            msg,
+          ) && !/flood|password|session is not authorized/i.test(msg);
+        if (!isTransient || attempt === 1) {
+          throw err;
+        }
+        await this.resetClient();
+      }
+    }
+    throw lastErr;
+  }
+
   private async resetClient(): Promise<void> {
     this.autoChannelPeer = null;
     this.autoChannelId = null;
@@ -193,14 +215,35 @@ class DirectTelegramStorage {
 
     this.autoChannelPromise = (async () => {
       try {
-        const dialogs = await client.getDialogs({ limit: 150 });
-        const existing = dialogs.find(
+        const dialogs = await client.getDialogs({ limit: 200 });
+        const matching = dialogs.filter(
           (d) => d.isChannel && (d.title || '').trim() === AUTO_CHANNEL_TITLE && d.inputEntity,
         );
-        if (existing?.inputEntity && existing.id !== undefined) {
-          this.autoChannelPeer = existing.inputEntity;
-          this.autoChannelId = String(existing.id);
-          return existing.inputEntity;
+        if (matching.length === 1 && matching[0].inputEntity && matching[0].id !== undefined) {
+          this.autoChannelPeer = matching[0].inputEntity;
+          this.autoChannelId = String(matching[0].id);
+          return matching[0].inputEntity;
+        }
+        if (matching.length > 1) {
+          // Pick the channel that holds existing SV_KV catalog/data if duplicates exist
+          for (const candidate of matching) {
+            if (!candidate.inputEntity || candidate.id === undefined) continue;
+            const recent = await client.getMessages(candidate.inputEntity, { limit: 25 }).catch(() => []);
+            const hasKv = recent.some(
+              (m) => m instanceof Api.Message && (m.message || '').startsWith('SV_KV:'),
+            );
+            if (hasKv) {
+              this.autoChannelPeer = candidate.inputEntity;
+              this.autoChannelId = String(candidate.id);
+              return candidate.inputEntity;
+            }
+          }
+          const primary = matching[0];
+          if (primary?.inputEntity && primary.id !== undefined) {
+            this.autoChannelPeer = primary.inputEntity;
+            this.autoChannelId = String(primary.id);
+            return primary.inputEntity;
+          }
         }
 
         const result = await client.invoke(
@@ -466,34 +509,41 @@ class DirectTelegramStorage {
       throw new Error('Invalid KV key.');
     }
     return this.runWithKeyLock(key, async () => {
-      const client = await this.getConnectedClient();
-      const target = await this.resolveTarget(client);
-      const marker = `SV_KV:${key}`;
+      return this.withReconnectRetry(async (client) => {
+        const target = await this.resolveTarget(client);
+        const marker = `SV_KV:${key}`;
 
-      let foundMsg: Api.Message | undefined;
-      const searched = await client.getMessages(target, { search: marker, limit: 15 });
-      foundMsg = searched.find(
-        (m) => m instanceof Api.Message && Boolean(m.document) && (m.message || '').trim() === marker,
-      );
-
-      if (!foundMsg) {
-        const recent = await client.getMessages(target, { limit: 80 });
-        foundMsg = recent.find(
-          (m) => m instanceof Api.Message && Boolean(m.document) && (m.message || '').trim() === marker,
+        // Always read live channel history first (real-time ordered by message id, zero search-index lag)
+        const recent = await client.getMessages(target, { limit: 100 });
+        let candidates = recent.filter(
+          (m): m is Api.Message =>
+            m instanceof Api.Message && Boolean(m.document) && (m.message || '').trim() === marker,
         );
-      }
 
-      if (!foundMsg) {
-        return { found: false, data: null };
-      }
+        if (candidates.length === 0) {
+          const searched = await client.getMessages(target, { search: marker, limit: 25 });
+          candidates = searched.filter(
+            (m): m is Api.Message =>
+              m instanceof Api.Message && Boolean(m.document) && (m.message || '').trim() === marker,
+          );
+        }
 
-      const downloaded = await client.downloadMedia(foundMsg, {});
-      if (!Buffer.isBuffer(downloaded)) {
-        return { found: false, data: null };
-      }
+        if (candidates.length === 0) {
+          return { found: false, data: null };
+        }
 
-      const parsed = JSON.parse(downloaded.toString('utf8')) as T;
-      return { found: true, data: parsed };
+        // Strictly pick highest message ID (newest write)
+        candidates.sort((a, b) => b.id - a.id);
+        const foundMsg = candidates[0];
+
+        const downloaded = await client.downloadMedia(foundMsg, {});
+        if (!Buffer.isBuffer(downloaded)) {
+          return { found: false, data: null };
+        }
+
+        const parsed = JSON.parse(downloaded.toString('utf8')) as T;
+        return { found: true, data: parsed };
+      });
     });
   }
 
@@ -502,92 +552,99 @@ class DirectTelegramStorage {
       throw new Error('Invalid KV key.');
     }
     return this.runWithKeyLock(key, async () => {
-      const client = await this.getConnectedClient();
-      const target = await this.resolveTarget(client);
-      const marker = `SV_KV:${key}`;
-      const jsonBuf = Buffer.from(JSON.stringify(data), 'utf8');
-      const fileName = `sv_kv_${key}.json`;
+      return this.withReconnectRetry(async (client) => {
+        const target = await this.resolveTarget(client);
+        const marker = `SV_KV:${key}`;
+        const jsonBuf = Buffer.from(JSON.stringify(data), 'utf8');
+        const fileName = `sv_kv_${key}.json`;
 
-      const sent = await client.sendFile(target, {
-        file: new CustomFile(fileName, jsonBuf.length, '', jsonBuf),
-        caption: marker,
-        forceDocument: true,
-        attributes: [new Api.DocumentAttributeFilename({ fileName })],
-      });
+        const sent = await client.sendFile(target, {
+          file: new CustomFile(fileName, jsonBuf.length, '', jsonBuf),
+          caption: marker,
+          forceDocument: true,
+          attributes: [new Api.DocumentAttributeFilename({ fileName })],
+        });
 
-      try {
-        const older = await client.getMessages(target, { search: marker, limit: 20 });
-        const staleIds = older
-          .filter(
-            (m) =>
+        try {
+          const recent = await client.getMessages(target, { limit: 80 });
+          const older = await client.getMessages(target, { search: marker, limit: 25 }).catch(() => []);
+          const staleSet = new Set<number>();
+          for (const m of [...recent, ...older]) {
+            if (
               m instanceof Api.Message &&
-              m.id !== sent.id &&
+              m.id < sent.id &&
               Boolean(m.document) &&
-              (m.message || '').trim() === marker,
-          )
-          .map((m) => m.id);
-        if (staleIds.length > 1) {
-          await client.deleteMessages(target, staleIds.slice(1), { revoke: true });
+              (m.message || '').trim() === marker
+            ) {
+              staleSet.add(m.id);
+            }
+          }
+          const staleIds = Array.from(staleSet);
+          if (staleIds.length > 0) {
+            await client.deleteMessages(target, staleIds, { revoke: true });
+          }
+        } catch {
+          // Non-fatal cleanup; kvGet always sorts by highest msg.id
         }
-      } catch {
-        // Non-fatal cleanup
-      }
 
-      return { messageId: sent.id, bytes: jsonBuf.length };
+        return { messageId: sent.id, bytes: jsonBuf.length };
+      });
     });
   }
 
   public async uploadMedia(buffer: Buffer, fileName: string, mimeType: string): Promise<{ messageId: number }> {
-    const client = await this.getConnectedClient();
-    const target = await this.resolveTarget(client);
-    const sent = await client.sendFile(target, {
-      file: new CustomFile(fileName, buffer.length, '', buffer),
-      caption: `SV_THUMB:${fileName}`,
-      forceDocument: true,
-      attributes: [new Api.DocumentAttributeFilename({ fileName })],
-      workers: 1,
-    });
     void mimeType;
-    return { messageId: sent.id };
+    return this.withReconnectRetry(async (client) => {
+      const target = await this.resolveTarget(client);
+      const sent = await client.sendFile(target, {
+        file: new CustomFile(fileName, buffer.length, '', buffer),
+        caption: `SV_THUMB:${fileName}`,
+        forceDocument: true,
+        attributes: [new Api.DocumentAttributeFilename({ fileName })],
+        workers: 1,
+      });
+      return { messageId: sent.id };
+    });
   }
 
   public async downloadMediaById(
     messageId: number,
   ): Promise<{ buffer: Buffer; mimeType: string; fileName: string } | null> {
-    const client = await this.getConnectedClient();
-    const target = await this.resolveTarget(client);
-    const msgs = await client.getMessages(target, { ids: [messageId] });
-    const msg = msgs[0];
-    if (!msg || !(msg instanceof Api.Message) || (!msg.document && !msg.photo)) {
-      return null;
-    }
-
-    const media = await client.downloadMedia(msg, {});
-    if (!Buffer.isBuffer(media)) {
-      return null;
-    }
-
-    let mimeType = 'image/jpeg';
-    let fileName = `media_${messageId}.jpg`;
-
-    if (msg.document) {
-      if (msg.document.mimeType && msg.document.mimeType !== 'application/octet-stream') {
-        mimeType = msg.document.mimeType;
+    return this.withReconnectRetry(async (client) => {
+      const target = await this.resolveTarget(client);
+      const msgs = await client.getMessages(target, { ids: [messageId] });
+      const msg = msgs[0];
+      if (!msg || !(msg instanceof Api.Message) || (!msg.document && !msg.photo)) {
+        return null;
       }
-      for (const attr of msg.document.attributes) {
-        if (attr instanceof Api.DocumentAttributeFilename && attr.fileName) {
-          fileName = attr.fileName;
-          break;
+
+      const media = await client.downloadMedia(msg, {});
+      if (!Buffer.isBuffer(media)) {
+        return null;
+      }
+
+      let mimeType = 'image/jpeg';
+      let fileName = `media_${messageId}.jpg`;
+
+      if (msg.document) {
+        if (msg.document.mimeType && msg.document.mimeType !== 'application/octet-stream') {
+          mimeType = msg.document.mimeType;
+        }
+        for (const attr of msg.document.attributes) {
+          if (attr instanceof Api.DocumentAttributeFilename && attr.fileName) {
+            fileName = attr.fileName;
+            break;
+          }
+        }
+        if (fileName.toLowerCase().endsWith('.png')) mimeType = 'image/png';
+        else if (fileName.toLowerCase().endsWith('.webp')) mimeType = 'image/webp';
+        else if (fileName.toLowerCase().endsWith('.jpg') || fileName.toLowerCase().endsWith('.jpeg')) {
+          mimeType = 'image/jpeg';
         }
       }
-      if (fileName.toLowerCase().endsWith('.png')) mimeType = 'image/png';
-      else if (fileName.toLowerCase().endsWith('.webp')) mimeType = 'image/webp';
-      else if (fileName.toLowerCase().endsWith('.jpg') || fileName.toLowerCase().endsWith('.jpeg')) {
-        mimeType = 'image/jpeg';
-      }
-    }
 
-    return { buffer: media, mimeType, fileName };
+      return { buffer: media, mimeType, fileName };
+    });
   }
 }
 

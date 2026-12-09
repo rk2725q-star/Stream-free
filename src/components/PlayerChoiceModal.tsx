@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Clock, Copy, ExternalLink, Info, Loader2, MonitorPlay, Play, X } from 'lucide-react';
+import { Clock, Copy, Download, ExternalLink, Info, Loader2, MonitorPlay, Play, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
-import { buildVlcLaunchUri, resolveDefaultEpisode, usePlayback } from '../context/PlaybackContext';
+import {
+  buildVlcLaunchUri,
+  downloadVlcPlaylistFile,
+  resolveDefaultEpisode,
+  usePlayback,
+} from '../context/PlaybackContext';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
 import { summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode } from '../types/streamvault';
@@ -341,58 +346,84 @@ export function PlayerChoiceModal() {
         )}
       </AnimatePresence>
 
-      {/* Reliable mobile synchronous-tap fallback if browser deferred redirect after stream probe */}
+      {/* Reliable mobile & desktop VLC launcher bar */}
       <AnimatePresence>
-        {pendingVlcPrompt && (
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 20 }}
-            className="fixed bottom-4 inset-x-4 sm:left-auto sm:right-6 sm:w-96 z-50 rounded-2xl border border-zinc-700 bg-zinc-950/95 backdrop-blur-xl p-4 shadow-2xl space-y-3"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-amber-400">VLC Stream Ready</p>
-                <p className="text-sm font-semibold text-white truncate">
-                  {pendingVlcPrompt.title}
-                </p>
+        {pendingVlcPrompt && (() => {
+          const vlcInfo = buildVlcLaunchUri(pendingVlcPrompt.directUrl);
+          return (
+            <motion.div
+              initial={{ opacity: 0, y: 20 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 20 }}
+              className="fixed bottom-4 inset-x-4 sm:left-auto sm:right-6 sm:w-md z-50 rounded-2xl border border-zinc-700 bg-zinc-950/95 backdrop-blur-xl p-4 shadow-2xl space-y-3"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-amber-400">VLC Stream Ready</p>
+                  <p className="text-sm font-semibold text-white truncate">
+                    {pendingVlcPrompt.title}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={dismissVlcPrompt}
+                  aria-label="Dismiss VLC launch prompt"
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-900 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={dismissVlcPrompt}
-                aria-label="Dismiss VLC launch prompt"
-                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-900 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex items-center gap-2">
-              <a
-                href={buildVlcLaunchUri(pendingVlcPrompt.directUrl).uri}
-                onClick={() => window.setTimeout(dismissVlcPrompt, 300)}
-                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2"
-              >
-                <Play className="w-4 h-4 fill-white" />
-                Open VLC Now
-              </a>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(pendingVlcPrompt.directUrl);
-                    toast.success('Direct stream URL copied');
-                  } catch {
-                    toast.error('Unable to copy link');
-                  }
-                }}
-                className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                Copy
-              </button>
-            </div>
-          </motion.div>
-        )}
+              <div className="flex flex-wrap items-center gap-2">
+                {vlcInfo.platform !== 'desktop' ? (
+                  <>
+                    <a
+                      href={vlcInfo.uri}
+                      onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                      className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2"
+                    >
+                      <Play className="w-4 h-4 fill-white" />
+                      Open VLC
+                    </a>
+                    <a
+                      href={vlcInfo.altUri}
+                      onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                      className="min-h-11 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center justify-center"
+                    >
+                      Alt Link
+                    </a>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      downloadVlcPlaylistFile(pendingVlcPrompt.directUrl, pendingVlcPrompt.title);
+                      toast.success('Playlist .m3u downloaded — double-click to play in VLC');
+                    }}
+                    className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    Download .m3u (VLC)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(pendingVlcPrompt.directUrl);
+                      toast.success('Direct stream URL copied — paste in VLC Network Stream');
+                    } catch {
+                      toast.error('Unable to copy link');
+                    }
+                  }}
+                  className="min-h-11 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy URL
+                </button>
+              </div>
+            </motion.div>
+          );
+        })()}
       </AnimatePresence>
     </>
   );

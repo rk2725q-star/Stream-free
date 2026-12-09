@@ -31,6 +31,8 @@ export function normalizeAbsoluteStreamUrl(targetUrl: string): string {
 
 export function buildVlcLaunchUri(targetUrl: string): {
   uri: string;
+  altUri: string;
+  platform: 'android' | 'ios' | 'desktop';
   platformLabel: string;
   cleanUrl: string;
 } {
@@ -47,7 +49,10 @@ export function buildVlcLaunchUri(targetUrl: string): {
       'https://play.google.com/store/apps/details?id=org.videolan.vlc',
     );
     return {
-      uri: `intent://${withoutScheme}#Intent;scheme=${scheme};package=org.videolan.vlc;type=video/*;S.browser_fallback_url=${fallbackUrl};end`,
+      // Omit restrictive type=video/* so both MP4/MKV and HLS .m3u8 signed URLs open cleanly in VLC
+      uri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;package=org.videolan.vlc;S.browser_fallback_url=${fallbackUrl};end`,
+      altUri: `vlc://${cleanUrl}`,
+      platform: 'android',
       platformLabel: 'VLC for Android',
       cleanUrl,
     };
@@ -56,6 +61,8 @@ export function buildVlcLaunchUri(targetUrl: string): {
   if (isIos) {
     return {
       uri: `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(cleanUrl)}`,
+      altUri: `vlc://${cleanUrl}`,
+      platform: 'ios',
       platformLabel: 'VLC for iOS',
       cleanUrl,
     };
@@ -63,9 +70,32 @@ export function buildVlcLaunchUri(targetUrl: string): {
 
   return {
     uri: `vlc://${cleanUrl}`,
+    altUri: cleanUrl,
+    platform: 'desktop',
     platformLabel: 'VLC Media Player',
     cleanUrl,
   };
+}
+
+export function downloadVlcPlaylistFile(streamUrl: string, title = 'StreamVault'): void {
+  const cleanUrl = normalizeAbsoluteStreamUrl(streamUrl);
+  const safeTitle = title.replace(/[\r\n]+/g, ' ').trim() || 'StreamVault';
+  const safeSlug =
+    safeTitle
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'stream';
+  const m3u = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${cleanUrl}\n`;
+  const blob = new Blob([m3u], { type: 'audio/x-mpegurl;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = `${safeSlug}.m3u`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 }
 
 export function resolveDefaultEpisode(
@@ -222,7 +252,24 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       const cached = probeCacheRef.current.get(cacheKeyFor(content, ep));
       if (cached) {
         const direct = normalizeAbsoluteStreamUrl(('directUrl' in cached && cached.directUrl) || fallbackUrl);
-        triggerVlcUri(direct, displayTitle);
+        if (!/^https?:\/\//i.test(direct)) {
+          toast.error('Invalid stream URL.');
+          return;
+        }
+        const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct);
+        if (platform === 'desktop') {
+          downloadVlcPlaylistFile(cleanUrl, displayTitle);
+          setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
+          toast.success('Downloaded .m3u file — open it with VLC, or copy URL into VLC (Ctrl+N).');
+          return;
+        }
+        toast.info(`Opening ${displayTitle} in ${platformLabel}...`);
+        window.location.href = uri;
+        window.setTimeout(() => {
+          if (document.visibilityState === 'visible') {
+            setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
+          }
+        }, 700);
         return;
       }
 
@@ -233,17 +280,19 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const { uri, platformLabel, cleanUrl } = buildVlcLaunchUri(direct);
-      toast.info(`Launching ${displayTitle} in ${platformLabel}...`);
-      window.location.href = uri;
+      const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct);
+      if (platform === 'desktop') {
+        downloadVlcPlaylistFile(cleanUrl, displayTitle);
+        setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
+        toast.success('Downloaded .m3u file — open it with VLC, or copy URL into VLC (Ctrl+N).');
+        return;
+      }
 
-      window.setTimeout(() => {
-        if (document.visibilityState === 'visible') {
-          setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
-        }
-      }, 850);
+      toast.info(`Opening ${displayTitle} in ${platformLabel}...`);
+      setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
+      window.location.href = uri;
     },
-    [prefetchProbe, recordPlayView, triggerVlcUri],
+    [prefetchProbe, recordPlayView],
   );
 
   const requestPlay = useCallback(

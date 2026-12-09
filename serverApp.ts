@@ -17,8 +17,29 @@ function isValidEmailFormat(email: unknown): email is string {
   );
 }
 
-// Ephemeral fallback signing key when SESSION_SECRET is unset (kept strictly in server memory)
-const SESSION_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function deriveSigningKey(): string {
+  const explicit = (process.env.SESSION_SECRET || '').trim();
+  if (explicit) return explicit;
+  const seed = [
+    process.env.ADMIN_SECRET || '',
+    process.env.TELEGRAM_API_ID || '',
+    process.env.TELEGRAM_API_HASH || '',
+    process.env.TELEGRAM_SESSION_STRING || '',
+  ]
+    .map((v) => v.trim())
+    .filter(Boolean)
+    .join(':');
+  if (seed) {
+    return crypto
+      .createHmac('sha256', 'streamvault-serverless-signing-key-v1')
+      .update(seed)
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+// Deterministic across serverless instances when env credentials are configured
+const SESSION_SIGNING_KEY = deriveSigningKey();
 const ADMIN_COOKIE_NAME = 'sv_admin_session';
 const USER_COOKIE_NAME = 'sv_user_session';
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
@@ -579,9 +600,53 @@ function validateServerContentPayload(body: unknown): {
   };
 }
 
+interface CatalogStorageEnvelope {
+  items: ServerContentItem[];
+  deletedIds?: Record<string, number>;
+  savedAtMs?: number;
+}
+
+function parseCatalogStorageData(raw: unknown): {
+  items: ServerContentItem[];
+  deletedIds: Record<string, number>;
+} | null {
+  if (Array.isArray(raw)) {
+    return {
+      items: (raw as ServerContentItem[]).map((item) => ({
+        ...item,
+        industry: item.industry?.trim() || inferIndustryFromLanguage(item.language),
+      })),
+      deletedIds: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && Array.isArray((raw as CatalogStorageEnvelope).items)) {
+    const env = raw as CatalogStorageEnvelope;
+    return {
+      items: env.items.map((item) => ({
+        ...item,
+        industry: item.industry?.trim() || inferIndustryFromLanguage(item.language),
+      })),
+      deletedIds: env.deletedIds && typeof env.deletedIds === 'object' ? { ...env.deletedIds } : {},
+    };
+  }
+  return null;
+}
+
+function pruneOldTombstones(deletedIds: Record<string, number>): Record<string, number> {
+  const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  const next: Record<string, number> = {};
+  for (const [id, ts] of Object.entries(deletedIds)) {
+    if (typeof ts === 'number' && ts >= cutoff) {
+      next[id] = ts;
+    }
+  }
+  return next;
+}
+
 class CatalogStore {
   private readonly dataFile: string;
   private items: ServerContentItem[] = [];
+  private deletedIds: Record<string, number> = {};
   private version = 1;
   private etag = '"v1-empty"';
   private lastSyncedAt = 0;
@@ -603,34 +668,42 @@ class CatalogStore {
     this.recomputeEtag();
   }
 
+  private isTelegramEnabled(): boolean {
+    return Boolean(telegramStorage.getSessionString() && telegramStorage.hasApiCredentials());
+  }
+
   private loadFromDisk(): void {
     try {
       if (!fs.existsSync(this.dataFile)) return;
       const raw = fs.readFileSync(this.dataFile, 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) {
-        this.items = (parsed as ServerContentItem[]).map((item) => ({
-          ...item,
-          industry: item.industry?.trim() || inferIndustryFromLanguage(item.language),
-        }));
+      const parsed = parseCatalogStorageData(JSON.parse(raw) as unknown);
+      if (parsed) {
+        this.items = parsed.items;
+        this.deletedIds = pruneOldTombstones(parsed.deletedIds);
       }
     } catch {
       this.items = [];
+      this.deletedIds = {};
     }
   }
 
   private flushNow(): void {
     try {
       const tmpFile = `${this.dataFile}.tmp`;
-      fs.writeFileSync(tmpFile, JSON.stringify(this.items), 'utf8');
+      const payload: CatalogStorageEnvelope = {
+        items: this.items,
+        deletedIds: pruneOldTombstones(this.deletedIds),
+        savedAtMs: Date.now(),
+      };
+      fs.writeFileSync(tmpFile, JSON.stringify(payload), 'utf8');
       fs.renameSync(tmpFile, this.dataFile);
     } catch {
       // Non-fatal on ephemeral environments
     }
   }
 
-  public async ensureFresh(maxAgeMs = 8000): Promise<void> {
-    if (!telegramStorage.getSessionString() || !telegramStorage.hasApiCredentials()) {
+  public async ensureFresh(maxAgeMs = process.env.VERCEL ? 1500 : 8000): Promise<void> {
+    if (!this.isTelegramEnabled()) {
       return;
     }
     if (Date.now() - this.lastSyncedAt < maxAgeMs && this.telegramSynced) {
@@ -640,36 +713,67 @@ class CatalogStore {
   }
 
   public async syncFromTelegram(): Promise<boolean> {
+    if (!this.isTelegramEnabled()) {
+      return true;
+    }
     if (this.syncInFlight) return this.syncInFlight;
     this.syncInFlight = (async () => {
       try {
-        const res = await telegramStorage.kvGet<ServerContentItem[]>('streamvault_catalog');
-        if (res.found && Array.isArray(res.data)) {
-          const mergedMap = new Map<string, ServerContentItem>();
-          for (const item of res.data) {
-            mergedMap.set(item.id, {
-              ...item,
-              industry: item.industry?.trim() || inferIndustryFromLanguage(item.language),
-            });
+        const res = await telegramStorage.kvGet<unknown>('streamvault_catalog');
+        if (res.found) {
+          const parsed = parseCatalogStorageData(res.data);
+          if (!parsed) {
+            throw new Error('Invalid catalog format stored in Telegram.');
           }
+          const combinedDeleted: Record<string, number> = { ...parsed.deletedIds };
           let hadUnsynced = false;
+
+          for (const [delId, delTs] of Object.entries(this.deletedIds)) {
+            if (delTs > (combinedDeleted[delId] ?? 0)) {
+              combinedDeleted[delId] = delTs;
+              hadUnsynced = true;
+            }
+          }
+
+          const mergedMap = new Map<string, ServerContentItem>();
+          for (const remoteItem of parsed.items) {
+            const delTs = combinedDeleted[remoteItem.id] ?? 0;
+            if (delTs < remoteItem.updatedAtMs) {
+              mergedMap.set(remoteItem.id, remoteItem);
+            }
+          }
+
           for (const localItem of this.items) {
+            const delTs = combinedDeleted[localItem.id] ?? 0;
+            if (delTs >= localItem.updatedAtMs) {
+              continue;
+            }
             const existing = mergedMap.get(localItem.id);
             if (!existing || localItem.updatedAtMs > existing.updatedAtMs) {
               mergedMap.set(localItem.id, localItem);
               hadUnsynced = true;
             }
           }
+
+          this.deletedIds = pruneOldTombstones(combinedDeleted);
           this.items = Array.from(mergedMap.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
           this.version += 1;
           this.recomputeEtag();
           this.flushNow();
           this.broadcast();
           if (hadUnsynced) {
-            await telegramStorage.kvPut('streamvault_catalog', this.items);
+            await telegramStorage.kvPut('streamvault_catalog', {
+              items: this.items,
+              deletedIds: this.deletedIds,
+              savedAtMs: Date.now(),
+            });
           }
-        } else if (this.items.length > 0) {
-          await telegramStorage.kvPut('streamvault_catalog', this.items);
+        } else if (this.items.length > 0 || Object.keys(this.deletedIds).length > 0) {
+          await telegramStorage.kvPut('streamvault_catalog', {
+            items: this.items,
+            deletedIds: pruneOldTombstones(this.deletedIds),
+            savedAtMs: Date.now(),
+          });
         }
         this.telegramSynced = true;
         this.lastTelegramError = null;
@@ -687,8 +791,16 @@ class CatalogStore {
   }
 
   public async pushToTelegramNow(): Promise<boolean> {
+    if (!this.isTelegramEnabled()) {
+      return false;
+    }
     try {
-      await telegramStorage.kvPut('streamvault_catalog', this.items);
+      const envelope: CatalogStorageEnvelope = {
+        items: this.items,
+        deletedIds: pruneOldTombstones(this.deletedIds),
+        savedAtMs: Date.now(),
+      };
+      await telegramStorage.kvPut('streamvault_catalog', envelope);
       this.telegramSynced = true;
       this.lastTelegramError = null;
       this.lastSyncedAt = Date.now();
@@ -701,12 +813,9 @@ class CatalogStore {
   }
 
   private recomputeEtag(): void {
-    const hash = crypto
-      .createHash('sha1')
-      .update(`${this.version}:${this.items.length}:${this.items[0]?.updatedAtMs ?? 0}`)
-      .digest('hex')
-      .slice(0, 12);
-    this.etag = `W/"v${this.version}-${hash}"`;
+    const signature = this.items.map((i) => `${i.id}:${i.updatedAtMs}:${i.featured ? 1 : 0}:${i.views}`).join('|');
+    const hash = crypto.createHash('sha1').update(`${this.items.length}:${signature}`).digest('hex').slice(0, 12);
+    this.etag = `W/"v${this.items.length}-${hash}"`;
   }
 
   private broadcast(): void {
@@ -745,11 +854,21 @@ class CatalogStore {
     return this.items.find((item) => item.id === id) ?? null;
   }
 
+  private async ensureSyncedBeforeWrite(): Promise<void> {
+    if (!this.isTelegramEnabled()) return;
+    const ok = await this.syncFromTelegram();
+    if (!ok) {
+      throw new Error(
+        this.lastTelegramError || 'Unable to sync latest catalog from Telegram before saving.',
+      );
+    }
+  }
+
   public async create(
     payload: NonNullable<ReturnType<typeof validateServerContentPayload>['data']>,
     createdBy: string,
   ): Promise<{ item: ServerContentItem; persistedToCloud: boolean }> {
-    await this.ensureFresh(2000);
+    await this.ensureSyncedBeforeWrite();
     const now = Date.now();
     const item: ServerContentItem = {
       id: sanitizeSlugId(payload.title),
@@ -768,6 +887,9 @@ class CatalogStore {
     this.flushNow();
     this.broadcast();
     const persistedToCloud = await this.pushToTelegramNow();
+    if (this.isTelegramEnabled() && !persistedToCloud) {
+      throw new Error(this.lastTelegramError || 'Failed to save title to Telegram storage.');
+    }
     return { item, persistedToCloud };
   }
 
@@ -775,7 +897,7 @@ class CatalogStore {
     id: string,
     payload: NonNullable<ReturnType<typeof validateServerContentPayload>['data']>,
   ): Promise<{ item: ServerContentItem; persistedToCloud: boolean } | null> {
-    await this.ensureFresh(2000);
+    await this.ensureSyncedBeforeWrite();
     const idx = this.items.findIndex((i) => i.id === id);
     if (idx === -1) return null;
     const updated: ServerContentItem = {
@@ -789,11 +911,14 @@ class CatalogStore {
     this.flushNow();
     this.broadcast();
     const persistedToCloud = await this.pushToTelegramNow();
+    if (this.isTelegramEnabled() && !persistedToCloud) {
+      throw new Error(this.lastTelegramError || 'Failed to update title in Telegram storage.');
+    }
     return { item: updated, persistedToCloud };
   }
 
   public async toggleFeatured(id: string): Promise<ServerContentItem | null> {
-    await this.ensureFresh(2000);
+    await this.ensureSyncedBeforeWrite();
     const idx = this.items.findIndex((i) => i.id === id);
     if (idx === -1) return null;
     const updated: ServerContentItem = {
@@ -806,25 +931,33 @@ class CatalogStore {
     this.recomputeEtag();
     this.flushNow();
     this.broadcast();
-    await this.pushToTelegramNow();
+    const persisted = await this.pushToTelegramNow();
+    if (this.isTelegramEnabled() && !persisted) {
+      throw new Error(this.lastTelegramError || 'Failed to update featured status in Telegram storage.');
+    }
     return updated;
   }
 
   public async remove(id: string): Promise<boolean> {
-    await this.ensureFresh(2000);
+    await this.ensureSyncedBeforeWrite();
     const next = this.items.filter((i) => i.id !== id);
     if (next.length === this.items.length) return false;
+    this.deletedIds[id] = Date.now();
     this.items = next;
     this.version += 1;
     this.recomputeEtag();
     this.flushNow();
     this.broadcast();
-    await this.pushToTelegramNow();
+    const persisted = await this.pushToTelegramNow();
+    if (this.isTelegramEnabled() && !persisted) {
+      throw new Error(this.lastTelegramError || 'Failed to delete title from Telegram storage.');
+    }
     return true;
   }
 
   public async recordView(id: string): Promise<boolean> {
-    await this.ensureFresh(15000);
+    // Always sync fresh before incrementing + saving so a view never overwrites a recent upload
+    const synced = await this.syncFromTelegram();
     const idx = this.items.findIndex((i) => i.id === id);
     if (idx === -1) return false;
     const now = Date.now();
@@ -837,13 +970,14 @@ class CatalogStore {
       dailyViews: (sameDay ? current.dailyViews : 0) + 1,
       weeklyViews: (sameWeek ? current.weeklyViews : 0) + 1,
       lastViewedAtMs: now,
+      updatedAtMs: now,
     };
     this.version += 1;
     this.recomputeEtag();
     this.flushNow();
     this.broadcast();
-    // Persist view counts periodically on Telegram (always if serverless so views survive)
-    if (process.env.VERCEL || current.views % 5 === 0) {
+    // Only write back to Telegram when sync succeeded, never overwrite with stale state
+    if (this.isTelegramEnabled() && synced && (process.env.VERCEL || current.views % 5 === 0)) {
       await this.pushToTelegramNow();
     }
     return true;
@@ -914,7 +1048,7 @@ class UserStore {
     }
   }
 
-  public async ensureFresh(maxAgeMs = 8000): Promise<void> {
+  public async ensureFresh(maxAgeMs = process.env.VERCEL ? 1500 : 8000): Promise<void> {
     if (!telegramStorage.getSessionString() || !telegramStorage.hasApiCredentials()) {
       return;
     }
@@ -1234,15 +1368,27 @@ export async function createStreamVaultApp(): Promise<Express> {
 
   // ── Public Catalog Feed & Live SSE ──────────────────────────────────────────
   app.get('/api/catalog', async (req: Request, res: Response) => {
-    await catalogStore.ensureFresh();
+    await catalogStore.ensureFresh(process.env.VERCEL ? 1000 : 8000);
     const snap = catalogStore.getSnapshot();
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+
+    const telegramConfigured = Boolean(
+      telegramStorage.getSessionString() && telegramStorage.hasApiCredentials(),
+    );
+    if (telegramConfigured && !catalogStore.telegramSynced && snap.items.length === 0) {
+      res.status(503).json({
+        error: catalogStore.lastTelegramError || 'Catalog sync temporarily unavailable.',
+      });
+      return;
+    }
+
     res.setHeader('ETag', snap.etag);
-    res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
     if (req.headers['if-none-match'] === snap.etag) {
       res.status(304).end();
       return;
     }
-    res.json({ version: snap.version, items: snap.items });
+    res.json({ version: snap.version, items: snap.items, synced: catalogStore.telegramSynced });
   });
 
   app.get('/api/catalog/stream', async (req: Request, res: Response) => {
@@ -1510,8 +1656,14 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: validated.error || 'Invalid content payload.' });
       return;
     }
-    const result = await catalogStore.create(validated.data, req.adminEmail || 'admin');
-    res.status(201).json(result);
+    try {
+      const result = await catalogStore.create(validated.data, req.adminEmail || 'admin');
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to save title to Telegram storage.',
+      });
+    }
   });
 
   app.put('/api/admin/contents/:id', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
@@ -1525,12 +1677,18 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: validated.error || 'Invalid content payload.' });
       return;
     }
-    const result = await catalogStore.update(id, validated.data);
-    if (!result) {
-      res.status(404).json({ error: 'Title not found.' });
-      return;
+    try {
+      const result = await catalogStore.update(id, validated.data);
+      if (!result) {
+        res.status(404).json({ error: 'Title not found.' });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to update title in Telegram storage.',
+      });
     }
-    res.json(result);
   });
 
   app.patch('/api/admin/contents/:id/featured', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
@@ -1539,12 +1697,18 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Invalid content ID.' });
       return;
     }
-    const item = await catalogStore.toggleFeatured(id);
-    if (!item) {
-      res.status(404).json({ error: 'Title not found.' });
-      return;
+    try {
+      const item = await catalogStore.toggleFeatured(id);
+      if (!item) {
+        res.status(404).json({ error: 'Title not found.' });
+        return;
+      }
+      res.json({ item });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to update featured status in Telegram storage.',
+      });
     }
-    res.json({ item });
   });
 
   app.delete('/api/admin/contents/:id', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
@@ -1553,12 +1717,18 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Invalid content ID.' });
       return;
     }
-    const removed = await catalogStore.remove(id);
-    if (!removed) {
-      res.status(404).json({ error: 'Title not found.' });
-      return;
+    try {
+      const removed = await catalogStore.remove(id);
+      if (!removed) {
+        res.status(404).json({ error: 'Title not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to delete title from Telegram storage.',
+      });
     }
-    res.json({ ok: true });
   });
 
   app.post('/api/admin/validate-stream', verifyCsrfOrigin, requireAdminSession, (req: Request, res: Response) => {
@@ -1637,9 +1807,13 @@ export async function createStreamVaultApp(): Promise<Express> {
 
   async function resolveContentStreamUrl(contentId: string, episodeId?: string): Promise<string | null> {
     await catalogStore.ensureFresh();
-    const cleanEp = episodeId && /^[a-zA-Z0-9_-]{1,128}$/.test(episodeId) ? episodeId : undefined;
-    const fromStore = catalogStore.getById(contentId);
+    let fromStore = catalogStore.getById(contentId);
+    if (!fromStore) {
+      await catalogStore.syncFromTelegram();
+      fromStore = catalogStore.getById(contentId);
+    }
     if (!fromStore) return null;
+    const cleanEp = episodeId && /^[a-zA-Z0-9_-]{1,128}$/.test(episodeId) ? episodeId : undefined;
     if (cleanEp && fromStore.seasons) {
       for (const s of fromStore.seasons) {
         const found = s.episodes.find((e) => e.id === cleanEp);
@@ -1969,10 +2143,10 @@ export async function createStreamVaultApp(): Promise<Express> {
         /\.m3u8(\?.*)?$/i.test(finalUrl)
       ) {
         await response.body?.cancel().catch(() => undefined);
-        res.json({
+        sendProbeResult({
           kind: 'hls',
           directUrl: finalUrl,
-          proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}`,
+          proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
         });
         return;
       }
@@ -1986,7 +2160,7 @@ export async function createStreamVaultApp(): Promise<Express> {
           if (nestedIframe) {
             const nestedEmbed = detectKnownEmbedUrl(nestedIframe);
             if (nestedEmbed) {
-              res.json({ kind: 'embed', embedUrl: nestedEmbed, directUrl: nestedIframe });
+              sendProbeResult({ kind: 'embed', embedUrl: nestedEmbed, directUrl: nestedIframe });
               return;
             }
             try {
