@@ -102,11 +102,12 @@ export interface AuthUser {
 }
 
 export interface TelegramStorageStatus {
+  apiConfigured?: boolean;
   backendReachable: boolean;
   configured: boolean;
   connected: boolean;
+  sessionPersistedInEnv?: boolean;
   target_chat?: string;
-  telegramBackendUrl?: string;
   catalogSynced?: boolean;
   lastTelegramError?: string | null;
   totalUsersCount?: number;

@@ -83,7 +83,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [sessionChecked, setSessionChecked] = useState(false);
   const [authorized, setAuthorized] = useState(false);
 
-  // Telegram setup & video upload state
+  // Telegram setup state
   const [tgSetupOpen, setTgSetupOpen] = useState(false);
   const [tgAuthStep, setTgAuthStep] = useState<'phone' | 'code' | '2fa' | 'session'>('phone');
   const [tgPhone, setTgPhone] = useState('');
@@ -92,10 +92,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [tgCode, setTgCode] = useState('');
   const [tgPassword2fa, setTgPassword2fa] = useState('');
   const [tgPasteSession, setTgPasteSession] = useState('');
+  const [tgGeneratedSession, setTgGeneratedSession] = useState('');
   const [tgAuthBusy, setTgAuthBusy] = useState(false);
   const [tgDialogs, setTgDialogs] = useState<Array<{ id: string; title: string; type: string }>>([]);
   const [tgSyncing, setTgSyncing] = useState(false);
-  const [videoUploadProgress, setVideoUploadProgress] = useState<Record<string, number>>({});
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ContentFormInput>(EMPTY_FORM);
@@ -295,86 +295,6 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     }
   };
 
-  const uploadVideoToTelegram = async (
-    file: File,
-    progressKey: string,
-    onDone: (streamUrl: string) => void,
-  ) => {
-    const CHUNK_SIZE = 4 * 1024 * 1024;
-    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-    setVideoUploadProgress((p) => ({ ...p, [progressKey]: 1 }));
-
-    try {
-      const initRes = await fetch('/api/admin/tg/upload/init', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getAdminRequestHeaders(),
-        body: JSON.stringify({
-          filename: file.name,
-          totalSize: file.size,
-          totalChunks,
-          mimeType: file.type || 'video/mp4',
-        }),
-      });
-      const initData = (await initRes.json()) as { upload_id?: string; detail?: string; error?: string };
-      if (!initRes.ok || !initData.upload_id) {
-        throw new Error(initData.error || initData.detail || 'Could not start Telegram upload.');
-      }
-
-      const uploadId = initData.upload_id;
-      for (let i = 0; i < totalChunks; i += 1) {
-        const start = i * CHUNK_SIZE;
-        const end = Math.min(file.size, start + CHUNK_SIZE);
-        const slice = file.slice(start, end);
-        const chunkRes = await fetch(
-          `/api/admin/tg/upload/chunk?upload_id=${encodeURIComponent(uploadId)}&chunk_index=${i}`,
-          {
-            method: 'POST',
-            credentials: 'include',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'X-Requested-With': 'StreamVault',
-              ...(getAdminBearerToken() ? { Authorization: `Bearer ${getAdminBearerToken()}` } : {}),
-            },
-            body: slice,
-          },
-        );
-        if (!chunkRes.ok) {
-          const errData = (await chunkRes.json().catch(() => ({}))) as { detail?: string; error?: string };
-          throw new Error(errData.error || errData.detail || `Chunk ${i + 1} upload failed.`);
-        }
-        const pct = Math.min(95, Math.round(((i + 1) / totalChunks) * 92));
-        setVideoUploadProgress((p) => ({ ...p, [progressKey]: pct }));
-      }
-
-      setVideoUploadProgress((p) => ({ ...p, [progressKey]: 97 }));
-      const finRes = await fetch('/api/admin/tg/upload/finalize', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getAdminRequestHeaders(),
-        body: JSON.stringify({
-          uploadId,
-          caption: `SV_VIDEO:${file.name}`,
-        }),
-      });
-      const finData = (await finRes.json()) as { streamUrl?: string; error?: string; detail?: string };
-      if (!finRes.ok || !finData.streamUrl) {
-        throw new Error(finData.error || finData.detail || 'Finalize failed.');
-      }
-
-      onDone(finData.streamUrl);
-      toast.success(`Uploaded "${file.name}" to Telegram Storage`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Telegram video upload failed');
-    } finally {
-      setVideoUploadProgress((p) => {
-        const next = { ...p };
-        delete next[progressKey];
-        return next;
-      });
-    }
-  };
-
   const handleTgSendCode = async (e: React.FormEvent) => {
     e.preventDefault();
     setTgAuthBusy(true);
@@ -437,6 +357,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         toast.info('Enter your Telegram 2FA password');
         return;
       }
+      if (data.session_string) {
+        setTgGeneratedSession(data.session_string);
+      }
       setTgSetupOpen(false);
       await refreshTelegramStatus();
       toast.success('Telegram Storage linked & synced!');
@@ -460,9 +383,17 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           password: tgPassword2fa,
         }),
       });
-      const data = (await res.json()) as { success?: boolean; detail?: string; error?: string };
+      const data = (await res.json()) as {
+        success?: boolean;
+        session_string?: string;
+        detail?: string;
+        error?: string;
+      };
       if (!res.ok || !data.success) {
         throw new Error(data.error || data.detail || 'Wrong 2FA password');
+      }
+      if (data.session_string) {
+        setTgGeneratedSession(data.session_string);
       }
       setTgSetupOpen(false);
       await refreshTelegramStatus();
@@ -835,66 +766,88 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 pt-8 space-y-8">
         {/* Telegram Storage Backend Status Banner */}
         {telegramStatus?.connected ? (
-          <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 text-xs sm:text-sm text-emerald-200">
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>
-                Telegram Backend connected
-                {telegramStatus.user?.first_name ? ` (${telegramStatus.user.first_name})` : ''} — catalog, users, thumbnails, and videos store in Telegram.
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {tgDialogs.length > 0 && (
-                <select
-                  value={telegramStatus.target_chat || 'me'}
-                  onChange={(e) => void handleTargetChatChange(e.target.value)}
-                  aria-label="Telegram storage channel"
-                  className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-emerald-500/30 text-xs text-emerald-100"
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs sm:text-sm text-emerald-200">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  Telegram Storage connected
+                  {telegramStatus.user?.first_name ? ` (${telegramStatus.user.first_name})` : ''} — catalog, users, and thumbnails sync directly to Telegram.
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {tgDialogs.length > 0 && (
+                  <select
+                    value={telegramStatus.target_chat || 'me'}
+                    onChange={(e) => void handleTargetChatChange(e.target.value)}
+                    aria-label="Telegram storage channel"
+                    className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-emerald-500/30 text-xs text-emerald-100"
+                  >
+                    {tgDialogs.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.title}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  disabled={tgSyncing}
+                  onClick={async () => {
+                    setTgSyncing(true);
+                    const ok = await syncCatalogToTelegram();
+                    setTgSyncing(false);
+                    toast[ok ? 'success' : 'error'](
+                      ok ? 'Synced catalog to Telegram Storage' : 'Telegram sync failed',
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
                 >
-                  {tgDialogs.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.title}
-                    </option>
-                  ))}
-                </select>
-              )}
-              <button
-                type="button"
-                disabled={tgSyncing}
-                onClick={async () => {
-                  setTgSyncing(true);
-                  const ok = await syncCatalogToTelegram();
-                  setTgSyncing(false);
-                  toast[ok ? 'success' : 'error'](
-                    ok ? 'Synced catalog to Telegram Storage' : 'Telegram sync failed',
-                  );
-                }}
-                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {tgSyncing ? 'Syncing...' : 'Sync Now'}
-              </button>
+                  {tgSyncing ? 'Syncing...' : 'Sync Now'}
+                </button>
+              </div>
             </div>
+
+            {tgGeneratedSession && !telegramStatus.sessionPersistedInEnv && (
+              <div className="rounded-lg border border-emerald-500/30 bg-zinc-950/80 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <span className="text-zinc-300">
+                  For permanent Vercel persistence, copy this <code className="text-emerald-300">TELEGRAM_SESSION_STRING</code> into Vercel Environment Variables:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(tgGeneratedSession);
+                    toast.success('Copied TELEGRAM_SESSION_STRING to clipboard');
+                  }}
+                  className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-white font-semibold shrink-0 cursor-pointer"
+                >
+                  Copy Session String
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-3 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <p className="text-xs sm:text-sm text-amber-200 leading-relaxed">
                 <strong>
-                  {telegramStatus && !telegramStatus.backendReachable
-                    ? 'Telegram Backend Unreachable:'
+                  {telegramStatus && telegramStatus.apiConfigured === false
+                    ? 'Telegram API Keys Missing:'
                     : 'Link Telegram Storage:'}
                 </strong>{' '}
-                {telegramStatus && !telegramStatus.backendReachable
-                  ? `Start your Python server at ${telegramStatus.telegramBackendUrl || 'http://127.0.0.1:8000'} to persist catalog & stream files via Telegram.`
-                  : 'Connect your admin Telegram account once so all movies, series, and user watchlists store permanently in Telegram.'}
+                {telegramStatus && telegramStatus.apiConfigured === false
+                  ? 'Add TELEGRAM_API_ID and TELEGRAM_API_HASH in your Vercel Environment Variables (and redeploy) to connect directly to Telegram.'
+                  : 'Connect your admin Telegram account once so all movies, series, thumbnails, and user watchlists store permanently in Telegram.'}
               </p>
-              <button
-                type="button"
-                onClick={() => setTgSetupOpen((v) => !v)}
-                className="px-3.5 py-2 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold shrink-0 cursor-pointer"
-              >
-                {tgSetupOpen ? 'Close Setup' : 'Link Telegram Account'}
-              </button>
+              {telegramStatus?.apiConfigured !== false && (
+                <button
+                  type="button"
+                  onClick={() => setTgSetupOpen((v) => !v)}
+                  className="px-3.5 py-2 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold shrink-0 cursor-pointer"
+                >
+                  {tgSetupOpen ? 'Close Setup' : 'Link Telegram Account'}
+                </button>
+              )}
             </div>
 
             {tgSetupOpen && (
@@ -1235,40 +1188,17 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               </div>
 
               {form.type === 'movie' ? (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <label htmlFor="stream-url-input" className="block text-xs font-medium text-zinc-300">
-                      Stream URL (.m3u8, .mp4, or upload to Telegram)
-                    </label>
-                    <label className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer">
-                      <Upload className="w-3 h-3 text-[#E50914]" />
-                      {videoUploadProgress.movie !== undefined
-                        ? `Uploading ${videoUploadProgress.movie}%`
-                        : 'Upload Video to Telegram'}
-                      <input
-                        type="file"
-                        accept="video/*,.mkv,.mp4,.webm,.m4v"
-                        className="sr-only"
-                        disabled={videoUploadProgress.movie !== undefined}
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            void uploadVideoToTelegram(file, 'movie', (url) =>
-                              setForm((p) => ({ ...p, streamUrl: url })),
-                            );
-                          }
-                          e.target.value = '';
-                        }}
-                      />
-                    </label>
-                  </div>
+                <div>
+                  <label htmlFor="stream-url-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    Stream URL (.m3u8, .mp4, or direct VLC stream)
+                  </label>
                   <input
                     id="stream-url-input"
-                    type="text"
+                    type="url"
                     required
                     value={form.streamUrl}
                     onChange={(e) => setForm((p) => ({ ...p, streamUrl: e.target.value }))}
-                    placeholder="https://example.com/streams/master.m3u8 or /api/tg/stream/123"
+                    placeholder="https://example.com/streams/master.m3u8"
                     className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                   />
                 </div>
@@ -1407,40 +1337,17 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                                 </div>
 
                                 <div>
-                                  <div className="flex items-center justify-between gap-2 mb-1">
-                                    <label className="block text-[11px] text-zinc-400">
-                                      Episode Stream URL (.m3u8, .mp4, or upload to Telegram)
-                                    </label>
-                                    <label className="px-2 py-0.5 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer">
-                                      <Upload className="w-3 h-3 text-[#E50914]" />
-                                      {videoUploadProgress[`ep-${ep.id}`] !== undefined
-                                        ? `${videoUploadProgress[`ep-${ep.id}`]}%`
-                                        : 'Upload Video'}
-                                      <input
-                                        type="file"
-                                        accept="video/*,.mkv,.mp4,.webm,.m4v"
-                                        className="sr-only"
-                                        disabled={videoUploadProgress[`ep-${ep.id}`] !== undefined}
-                                        onChange={(e) => {
-                                          const file = e.target.files?.[0];
-                                          if (file) {
-                                            void uploadVideoToTelegram(file, `ep-${ep.id}`, (url) =>
-                                              handleEpisodeChange(safeSeasonIdx, epIdx, { streamUrl: url }),
-                                            );
-                                          }
-                                          e.target.value = '';
-                                        }}
-                                      />
-                                    </label>
-                                  </div>
+                                  <label className="block text-[11px] text-zinc-400 mb-1">
+                                    Episode Stream URL (.m3u8, .mp4, or link)
+                                  </label>
                                   <input
-                                    type="text"
+                                    type="url"
                                     required
                                     value={ep.streamUrl}
                                     onChange={(e) =>
                                       handleEpisodeChange(safeSeasonIdx, epIdx, { streamUrl: e.target.value })
                                     }
-                                    placeholder="https://example.com/streams/s1e1.m3u8 or /api/tg/stream/123"
+                                    placeholder="https://example.com/streams/s1e1.m3u8"
                                     className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                                   />
                                 </div>

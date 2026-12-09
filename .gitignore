@@ -7,5 +7,8 @@ uploads/
 .DS_Store
 *.log
 *.session
+.tg_session
+.tg_target.json
 .env*
+.vercel
 firebase-applet-config.json

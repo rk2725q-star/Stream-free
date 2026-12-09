@@ -1,29 +1,24 @@
 # StreamVault
 
-StreamVault is a full-stack cinema and series streaming web application built with React, TypeScript, Tailwind CSS, Express, `hls.js`, and a Telegram-powered storage backend.
+StreamVault is a full-stack cinema and series streaming web application built with React, TypeScript, Tailwind CSS, Express, `hls.js`, and **100% Serverless Direct Telegram Storage (`gramjs`)** designed to deploy cleanly on **Vercel** with zero external database or Railway server needed.
 
 ## Features
 - **Cinema Home Experience**: Auto-rotating featured hero banner, horizontal scrollable rows (`Continue Watching`, `Latest Uploads`, `Top 10 Today`, `Weekly Top 10`, `IMDb Top Rated`, `By Year`, `By Genre`), and Netflix-style ranked overlays.
-- **Adaptive Streaming Player**: Supports `.m3u8` HLS streams via `hls.js`, direct Telegram media streams (`/api/tg/stream/:id` with HTTP `Range` seeking), `localStorage` + account watch history sync, and VLC deep-link playback.
-- **User Accounts & Watchlist**: Email/Password accounts with per-user saved watchlists and playback progress synced through the Telegram backend.
-- **Admin Console (`/admin-secret` -> `/admin/dashboard`)**: Rate-limited server-side passcode authentication (`ADMIN_SECRET` via `scrypt`), Telegram account/channel linking, direct chunked video & thumbnail uploads to Telegram, featured toggles, and live SSE catalog broadcasts.
+- **Adaptive URL Streaming**: Supports `.m3u8` HLS streams via `hls.js`, `.mp4` streams, embeds, `localStorage` + account watch history sync, and VLC deep-link playback.
+- **Direct Telegram Storage (Zero Railway)**: Catalog metadata, user profiles/watchlists/history, and uploaded thumbnails are stored directly in your Telegram Saved Messages or Private Channel using `gramjs` inside Vercel Serverless Functions (`api/index.ts`).
+- **Admin Console (`/admin-secret` -> `/admin/dashboard`)**: Rate-limited server-side passcode authentication (`ADMIN_SECRET` via `scrypt`), Telegram account linking, channel selector, thumbnail upload to Telegram, and URL-based movie & multi-season series publishing.
 
-## Environment Variables
-Copy `.env.example` to `.env` if running locally and configure:
-- `ADMIN_SECRET`: Server-side admin passcode for `/admin-secret`. If unset on first run, `/admin-secret` presents a one-time setup form.
-- `TELEGRAM_BACKEND_URL`: URL of the Python FastAPI + Telethon backend (`http://127.0.0.1:8000` by default).
-- `TELEGRAM_SERVICE_KEY`: Optional shared secret (`X-Service-Key`) matching the Python backend.
+## Vercel Environment Variables
+Add these in **Vercel → Project Settings → Environment Variables** (never commit them to git):
+- `TELEGRAM_API_ID`
+- `TELEGRAM_API_HASH`
+- `TELEGRAM_SESSION_STRING` (generated via Admin Dashboard Phone OTP login or any Telethon/GramJS `StringSession`)
+- `STORAGE_CHANNEL_ID` (`me` or your private channel ID `-100xxxxxxxxxx`)
+- `ADMIN_SECRET` (your Admin console password, min 8 chars)
+- `SESSION_SECRET` (random 32+ char signing secret)
 
-## Setup & Run
-1. Install dependencies:
-   ```bash
-   npm install --legacy-peer-deps
-   ```
-2. Start the development server (Express + Vite on port `3000`):
-   ```bash
-   npm run dev
-   ```
-3. Build for production:
-   ```bash
-   npm run build
-   ```
+## Local Development
+```bash
+npm install --legacy-peer-deps
+npm run dev
+```

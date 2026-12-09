@@ -24,8 +24,8 @@ export const VALIDATION_RULES = {
   IMDB_MAX: 10,
   URL_MAX: 1000,
   THUMBNAIL_MAX: 250000,
-  STREAM_URL_REGEX: /^(https?:\/\/.+|\/api\/tg\/stream\/\d+(?:\?.*)?)$/,
-  THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/stream\/\d+)$/,
+  STREAM_URL_REGEX: /^https?:\/\/.+$/,
+  THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+)$/,
   ID_REGEX: /^[a-zA-Z0-9_-]+$/,
 } as const;
 
@@ -124,7 +124,7 @@ export function validateContentInput(input: {
   }
   const stream = input.streamUrl.trim();
   if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
-    return 'Stream URL must start with http://, https://, or be uploaded to Telegram.';
+    return 'Stream URL must start with http:// or https://.';
   }
 
   if (input.type === 'series' && input.seasons !== undefined) {
@@ -156,7 +156,7 @@ export function validateContentInput(input: {
           return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} needs a duration (e.g. 42m).`;
         }
         if (!epUrl || epUrl.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(epUrl)) {
-          return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} needs a valid stream URL or Telegram video.`;
+          return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} needs a valid http/https stream URL.`;
         }
       }
     }

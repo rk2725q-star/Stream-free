@@ -1,0 +1,2193 @@
+import 'dotenv/config';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { telegramStorage } from './lib/telegramStorage';
+
+function isValidEmailFormat(email: unknown): email is string {
+  return (
+    typeof email === 'string' &&
+    email.trim().length >= 3 &&
+    email.trim().length <= 160 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+  );
+}
+
+// Ephemeral fallback signing key when SESSION_SECRET is unset (kept strictly in server memory)
+const SESSION_SIGNING_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const ADMIN_COOKIE_NAME = 'sv_admin_session';
+const USER_COOKIE_NAME = 'sv_user_session';
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+interface ClaimedAdminSecret {
+  salt: string;
+  hashHex: string;
+}
+let claimedAdminSecret: ClaimedAdminSecret | null = null;
+
+function hashPasswordScrypt(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+const ENV_ADMIN_SALT = crypto.randomBytes(16).toString('hex');
+const ENV_ADMIN_HASH =
+  process.env.ADMIN_SECRET && process.env.ADMIN_SECRET.trim().length > 0
+    ? hashPasswordScrypt(process.env.ADMIN_SECRET.trim(), ENV_ADMIN_SALT)
+    : null;
+
+function isEnvSecretConfigured(): boolean {
+  return Boolean(ENV_ADMIN_HASH);
+}
+
+function verifyAdminPassword(candidate: string): boolean {
+  if (!candidate || typeof candidate !== 'string') return false;
+  if (ENV_ADMIN_HASH) {
+    const candidateHash = Buffer.from(hashPasswordScrypt(candidate, ENV_ADMIN_SALT), 'hex');
+    const targetHash = Buffer.from(ENV_ADMIN_HASH, 'hex');
+    return candidateHash.length === targetHash.length && crypto.timingSafeEqual(candidateHash, targetHash);
+  }
+  if (claimedAdminSecret) {
+    const candidateHash = Buffer.from(hashPasswordScrypt(candidate, claimedAdminSecret.salt), 'hex');
+    const targetHash = Buffer.from(claimedAdminSecret.hashHex, 'hex');
+    return candidateHash.length === targetHash.length && crypto.timingSafeEqual(candidateHash, targetHash);
+  }
+  return false;
+}
+
+const RATE_WINDOW_MS = 15 * 60 * 1000;
+const RATE_MAX_ATTEMPTS = 5;
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkAdminRateLimit(req: Request, res: Response, next: NextFunction): void {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const entry = authAttempts.get(clientIp);
+
+  if (!entry || now > entry.resetAt) {
+    authAttempts.set(clientIp, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    next();
+    return;
+  }
+
+  if (entry.count >= RATE_MAX_ATTEMPTS) {
+    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      error: `Too many authentication attempts. Try again in ${Math.ceil(retryAfterSec / 60)} minute(s).`,
+    });
+    return;
+  }
+
+  entry.count += 1;
+  next();
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const val = decodeURIComponent(part.slice(eqIndex + 1).trim());
+    result[key] = val;
+  }
+  return result;
+}
+
+interface AdminTokenPayload {
+  role?: string;
+  email?: string;
+  exp?: number;
+}
+
+function createSignedAdminToken(adminEmail: string): string {
+  const payload = JSON.stringify({
+    role: 'admin',
+    email: adminEmail.trim().toLowerCase(),
+    exp: Date.now() + SESSION_TTL_MS,
+    nonce: crypto.randomBytes(12).toString('hex'),
+  });
+  const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function decodeSignedAdminToken(token: string | undefined): AdminTokenPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payloadB64).digest();
+  const actualSig = Buffer.from(sigB64, 'base64url');
+  if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as AdminTokenPayload;
+    if (parsed.role === 'admin' && typeof parsed.exp === 'number' && parsed.exp > Date.now()) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || xfProto.includes('https');
+}
+
+function setAdminSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = isHttpsRequest(req);
+  res.cookie(ADMIN_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    ...(secure ? { partitioned: true } : {}),
+    path: '/',
+    maxAge: SESSION_TTL_MS,
+  });
+}
+
+function clearAdminSessionCookie(req: Request, res: Response): void {
+  const secure = isHttpsRequest(req);
+  res.clearCookie(ADMIN_COOKIE_NAME, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    ...(secure ? { partitioned: true } : {}),
+    path: '/',
+  });
+}
+
+function createSignedUserToken(uid: string): string {
+  const payload = JSON.stringify({
+    role: 'user',
+    uid,
+    exp: Date.now() + USER_SESSION_TTL_MS,
+    nonce: crypto.randomBytes(10).toString('hex'),
+  });
+  const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function decodeSignedUserToken(token: string | undefined): { uid: string } | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(payloadB64).digest();
+  const actualSig = Buffer.from(sigB64, 'base64url');
+  if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      role?: string;
+      uid?: string;
+      exp?: number;
+    };
+    if (
+      parsed.role === 'user' &&
+      typeof parsed.uid === 'string' &&
+      typeof parsed.exp === 'number' &&
+      parsed.exp > Date.now()
+    ) {
+      return { uid: parsed.uid };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function setUserSessionCookie(req: Request, res: Response, token: string): void {
+  const secure = isHttpsRequest(req);
+  res.cookie(USER_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    ...(secure ? { partitioned: true } : {}),
+    path: '/',
+    maxAge: USER_SESSION_TTL_MS,
+  });
+}
+
+function clearUserSessionCookie(req: Request, res: Response): void {
+  const secure = isHttpsRequest(req);
+  res.clearCookie(USER_COOKIE_NAME, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    ...(secure ? { partitioned: true } : {}),
+    path: '/',
+  });
+}
+
+function verifyCsrfOrigin(req: Request, res: Response, next: NextFunction): void {
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  const customHeader = req.headers['x-requested-with'];
+
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost === host) {
+        next();
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+  }
+
+  if (customHeader === 'StreamVault') {
+    next();
+    return;
+  }
+
+  res.status(403).json({ error: 'Cross-site request rejected.' });
+}
+
+interface AuthenticatedRequest extends Request {
+  adminEmail?: string;
+}
+
+function requireAdminSession(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[ADMIN_COOKIE_NAME];
+  const bearerHeader = req.headers.authorization;
+  const bearerToken =
+    bearerHeader && bearerHeader.startsWith('Bearer ') ? bearerHeader.slice(7).trim() : undefined;
+
+  const decoded = decodeSignedAdminToken(cookieToken) ?? decodeSignedAdminToken(bearerToken);
+  if (decoded) {
+    req.adminEmail = decoded.email || 'admin';
+    next();
+    return;
+  }
+
+  res.status(401).json({ error: 'Admin session required.' });
+}
+
+function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: string } {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length < 8 || rawUrl.length > 1000) {
+    return { valid: false, reason: 'Stream URL must be between 8 and 1000 characters.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { valid: false, reason: 'Stream URL is not a valid URL.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { valid: false, reason: 'Stream URL must start with http:// or https://.' };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '0.0.0.0' ||
+    hostname === '::1' ||
+    hostname === '169.254.169.254' ||
+    hostname.startsWith('10.') ||
+    hostname.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname)
+  ) {
+    return { valid: false, reason: 'Private or loopback network addresses are not permitted.' };
+  }
+  return { valid: true };
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^::ffff:/, '');
+  const version = net.isIP(normalized);
+  if (version === 4) {
+    const parts = normalized.split('.').map(Number);
+    if (parts.length !== 4) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (version === 6) {
+    if (normalized === '::' || normalized === '::1') return true;
+    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
+    if (normalized.startsWith('fe80') || normalized.startsWith('ff')) return true;
+    return false;
+  }
+  return true;
+}
+
+async function resolveAndVerifyPublicUrl(rawUrl: string): Promise<{ ok: boolean; url?: URL; reason?: string }> {
+  const basic = validateStreamUrlSafety(rawUrl);
+  if (!basic.valid) return { ok: false, reason: basic.reason };
+  const parsed = new URL(rawUrl.trim());
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      return { ok: false, reason: 'Private or loopback network addresses are not permitted.' };
+    }
+    return { ok: true, url: parsed };
+  }
+  try {
+    const records = await dns.lookup(host, { all: true });
+    if (!records || records.length === 0) {
+      return { ok: false, reason: 'Could not resolve stream hostname.' };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return { ok: false, reason: 'Stream hostname resolves to a restricted network address.' };
+      }
+    }
+    return { ok: true, url: parsed };
+  } catch {
+    return { ok: false, reason: 'DNS lookup failed for stream hostname.' };
+  }
+}
+
+function inferIndustryFromLanguage(language?: string): string {
+  const lang = (language || '').trim().toLowerCase();
+  if (lang.includes('tamil')) return 'Tamil (Kollywood)';
+  if (lang.includes('telugu') || lang.includes('telegu')) return 'Telugu (Tollywood)';
+  if (lang.includes('kannada') || lang.includes('karnataka')) return 'Kannada (Karnataka)';
+  if (lang.includes('malayalam')) return 'Malayalam (Mollywood)';
+  if (lang.includes('hindi')) return 'Hindi (Bollywood)';
+  if (lang.includes('english')) return 'Hollywood';
+  return 'World Cinema';
+}
+
+function isValidThumbnailUrl(rawUrl: unknown): rawUrl is string {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (trimmed.length < 1 || trimmed.length > 250000) return false;
+  return /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+)$/.test(
+    trimmed,
+  );
+}
+
+interface ServerSeriesEpisode {
+  id: string;
+  episodeNumber: number;
+  title: string;
+  duration: string;
+  streamUrl: string;
+}
+
+interface ServerSeriesSeason {
+  seasonNumber: number;
+  title: string;
+  episodes: ServerSeriesEpisode[];
+}
+
+interface ServerContentItem {
+  id: string;
+  title: string;
+  type: 'movie' | 'series';
+  year: number;
+  imdb: number;
+  duration: string;
+  genre: string[];
+  language: string;
+  industry: string;
+  description: string;
+  thumbnailUrl: string;
+  streamUrl: string;
+  seasons?: ServerSeriesSeason[];
+  featured: boolean;
+  views: number;
+  weeklyViews: number;
+  dailyViews: number;
+  lastViewedAtMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  createdBy: string;
+}
+
+function sanitizeSlugId(title: string): string {
+  const base = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return `${base || 'title'}-${suffix}`;
+}
+
+function validateServerContentPayload(body: unknown): {
+  error?: string;
+  data?: Omit<
+    ServerContentItem,
+    'id' | 'views' | 'weeklyViews' | 'dailyViews' | 'lastViewedAtMs' | 'createdAtMs' | 'updatedAtMs' | 'createdBy'
+  >;
+} {
+  if (!body || typeof body !== 'object') {
+    return { error: 'Invalid request body.' };
+  }
+  const b = body as Record<string, unknown>;
+  const title = typeof b.title === 'string' ? b.title.trim() : '';
+  if (title.length < 1 || title.length > 160) {
+    return { error: 'Title must be between 1 and 160 characters.' };
+  }
+  const type = b.type === 'series' ? 'series' : b.type === 'movie' ? 'movie' : null;
+  if (!type) {
+    return { error: 'Type must be movie or series.' };
+  }
+  const year = Number(b.year);
+  if (!Number.isInteger(year) || year < 1900 || year > 2100) {
+    return { error: 'Year must be an integer between 1900 and 2100.' };
+  }
+  const imdb = Number(b.imdb);
+  if (Number.isNaN(imdb) || imdb < 0 || imdb > 10) {
+    return { error: 'IMDb rating must be between 0 and 10.' };
+  }
+  const duration = typeof b.duration === 'string' ? b.duration.trim() : '';
+  if (duration.length < 1 || duration.length > 60) {
+    return { error: 'Duration must be between 1 and 60 characters.' };
+  }
+  const genre = Array.isArray(b.genre)
+    ? b.genre
+        .filter((g): g is string => typeof g === 'string' && g.trim().length > 0 && g.trim().length <= 40)
+        .map((g) => g.trim())
+        .slice(0, 8)
+    : [];
+  if (genre.length === 0) {
+    return { error: 'Select between 1 and 8 genres.' };
+  }
+  const language = typeof b.language === 'string' ? b.language.trim() : '';
+  if (language.length < 1 || language.length > 40) {
+    return { error: 'Language must be between 1 and 40 characters.' };
+  }
+  const industry =
+    typeof b.industry === 'string' && b.industry.trim().length > 0
+      ? b.industry.trim()
+      : inferIndustryFromLanguage(language);
+  if (industry.length < 1 || industry.length > 60) {
+    return { error: 'Industry must be between 1 and 60 characters.' };
+  }
+  const description = typeof b.description === 'string' ? b.description.trim() : '';
+  if (description.length < 1 || description.length > 2000) {
+    return { error: 'Description must be between 1 and 2000 characters.' };
+  }
+  if (!isValidThumbnailUrl(b.thumbnailUrl)) {
+    return { error: 'Provide a valid thumbnail image URL or upload an image.' };
+  }
+  const streamUrl = typeof b.streamUrl === 'string' ? b.streamUrl.trim() : '';
+  const streamCheck = validateStreamUrlSafety(streamUrl);
+  if (!streamCheck.valid) {
+    return { error: streamCheck.reason || 'Invalid stream URL.' };
+  }
+
+  let seasons: ServerSeriesSeason[] | undefined;
+  if (type === 'series' && Array.isArray(b.seasons) && b.seasons.length > 0) {
+    if (b.seasons.length > 30) {
+      return { error: 'Maximum 30 seasons allowed per series.' };
+    }
+    const normalizedSeasons: ServerSeriesSeason[] = [];
+    for (let sIdx = 0; sIdx < b.seasons.length; sIdx += 1) {
+      const rawSeason = b.seasons[sIdx] as Record<string, unknown> | null;
+      if (!rawSeason || typeof rawSeason !== 'object') {
+        return { error: `Invalid season at position ${sIdx + 1}.` };
+      }
+      const seasonNumber = Number(rawSeason.seasonNumber ?? sIdx + 1);
+      if (!Number.isInteger(seasonNumber) || seasonNumber < 1 || seasonNumber > 50) {
+        return { error: 'Season number must be between 1 and 50.' };
+      }
+      const seasonTitle = typeof rawSeason.title === 'string' ? rawSeason.title.trim() : '';
+      if (seasonTitle.length < 1 || seasonTitle.length > 80) {
+        return { error: `Season ${seasonNumber} title must be 1–80 characters.` };
+      }
+      const rawEpisodes = Array.isArray(rawSeason.episodes) ? rawSeason.episodes : [];
+      if (rawEpisodes.length === 0 || rawEpisodes.length > 100) {
+        return { error: `Season ${seasonNumber} must have 1–100 episodes.` };
+      }
+      const normalizedEpisodes: ServerSeriesEpisode[] = [];
+      for (let eIdx = 0; eIdx < rawEpisodes.length; eIdx += 1) {
+        const rawEp = rawEpisodes[eIdx] as Record<string, unknown> | null;
+        if (!rawEp || typeof rawEp !== 'object') {
+          return { error: `Invalid episode in Season ${seasonNumber}.` };
+        }
+        const epId =
+          typeof rawEp.id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(rawEp.id)
+            ? rawEp.id
+            : `s${seasonNumber}-e${eIdx + 1}`;
+        const episodeNumber = Number(rawEp.episodeNumber ?? eIdx + 1);
+        const epTitle = typeof rawEp.title === 'string' ? rawEp.title.trim() : '';
+        const epDuration = typeof rawEp.duration === 'string' ? rawEp.duration.trim() : '';
+        const epStreamUrl = typeof rawEp.streamUrl === 'string' ? rawEp.streamUrl.trim() : '';
+        if (!Number.isInteger(episodeNumber) || episodeNumber < 1 || episodeNumber > 500) {
+          return { error: `Invalid episode number in Season ${seasonNumber}.` };
+        }
+        if (epTitle.length < 1 || epTitle.length > 160) {
+          return { error: `Season ${seasonNumber} Episode ${episodeNumber} needs a title (1–160 chars).` };
+        }
+        if (epDuration.length < 1 || epDuration.length > 40) {
+          return { error: `Season ${seasonNumber} Episode ${episodeNumber} needs a duration.` };
+        }
+        const epUrlCheck = validateStreamUrlSafety(epStreamUrl);
+        if (!epUrlCheck.valid) {
+          return {
+            error: `Season ${seasonNumber} Episode ${episodeNumber}: ${epUrlCheck.reason || 'Invalid stream URL.'}`,
+          };
+        }
+        normalizedEpisodes.push({
+          id: epId,
+          episodeNumber,
+          title: epTitle,
+          duration: epDuration,
+          streamUrl: epStreamUrl,
+        });
+      }
+      normalizedSeasons.push({
+        seasonNumber,
+        title: seasonTitle,
+        episodes: normalizedEpisodes,
+      });
+    }
+    seasons = normalizedSeasons;
+  }
+
+  return {
+    data: {
+      title,
+      type,
+      year,
+      imdb: Number(imdb.toFixed(1)),
+      duration,
+      genre,
+      language,
+      industry,
+      description,
+      thumbnailUrl: b.thumbnailUrl.trim(),
+      streamUrl,
+      ...(seasons ? { seasons } : {}),
+      featured: Boolean(b.featured),
+    },
+  };
+}
+
+class CatalogStore {
+  private readonly dataFile: string;
+  private items: ServerContentItem[] = [];
+  private version = 1;
+  private etag = '"v1-empty"';
+  private lastSyncedAt = 0;
+  private syncInFlight: Promise<boolean> | null = null;
+  private readonly sseClients = new Set<Response>();
+  public telegramSynced = false;
+  public lastTelegramError: string | null = null;
+
+  constructor(dataDir: string) {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    this.dataFile = path.resolve(dataDir, 'catalog.json');
+    this.loadFromDisk();
+    this.recomputeEtag();
+  }
+
+  private loadFromDisk(): void {
+    try {
+      if (!fs.existsSync(this.dataFile)) return;
+      const raw = fs.readFileSync(this.dataFile, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        this.items = (parsed as ServerContentItem[]).map((item) => ({
+          ...item,
+          industry: item.industry?.trim() || inferIndustryFromLanguage(item.language),
+        }));
+      }
+    } catch {
+      this.items = [];
+    }
+  }
+
+  private flushNow(): void {
+    try {
+      const tmpFile = `${this.dataFile}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(this.items), 'utf8');
+      fs.renameSync(tmpFile, this.dataFile);
+    } catch {
+      // Non-fatal on ephemeral environments
+    }
+  }
+
+  public async ensureFresh(maxAgeMs = 8000): Promise<void> {
+    if (!telegramStorage.getSessionString() || !telegramStorage.hasApiCredentials()) {
+      return;
+    }
+    if (Date.now() - this.lastSyncedAt < maxAgeMs && this.telegramSynced) {
+      return;
+    }
+    await this.syncFromTelegram();
+  }
+
+  public async syncFromTelegram(): Promise<boolean> {
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = (async () => {
+      try {
+        const res = await telegramStorage.kvGet<ServerContentItem[]>('streamvault_catalog');
+        if (res.found && Array.isArray(res.data)) {
+          const mergedMap = new Map<string, ServerContentItem>();
+          for (const item of res.data) {
+            mergedMap.set(item.id, {
+              ...item,
+              industry: item.industry?.trim() || inferIndustryFromLanguage(item.language),
+            });
+          }
+          let hadUnsynced = false;
+          for (const localItem of this.items) {
+            const existing = mergedMap.get(localItem.id);
+            if (!existing || localItem.updatedAtMs > existing.updatedAtMs) {
+              mergedMap.set(localItem.id, localItem);
+              hadUnsynced = true;
+            }
+          }
+          this.items = Array.from(mergedMap.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+          this.version += 1;
+          this.recomputeEtag();
+          this.flushNow();
+          this.broadcast();
+          if (hadUnsynced) {
+            await telegramStorage.kvPut('streamvault_catalog', this.items);
+          }
+        } else if (this.items.length > 0) {
+          await telegramStorage.kvPut('streamvault_catalog', this.items);
+        }
+        this.telegramSynced = true;
+        this.lastTelegramError = null;
+        this.lastSyncedAt = Date.now();
+        return true;
+      } catch (err) {
+        this.telegramSynced = false;
+        this.lastTelegramError = err instanceof Error ? err.message : 'Telegram sync failed';
+        return false;
+      } finally {
+        this.syncInFlight = null;
+      }
+    })();
+    return this.syncInFlight;
+  }
+
+  public async pushToTelegramNow(): Promise<boolean> {
+    try {
+      await telegramStorage.kvPut('streamvault_catalog', this.items);
+      this.telegramSynced = true;
+      this.lastTelegramError = null;
+      this.lastSyncedAt = Date.now();
+      return true;
+    } catch (err) {
+      this.telegramSynced = false;
+      this.lastTelegramError = err instanceof Error ? err.message : 'Telegram save failed';
+      return false;
+    }
+  }
+
+  private recomputeEtag(): void {
+    const hash = crypto
+      .createHash('sha1')
+      .update(`${this.version}:${this.items.length}:${this.items[0]?.updatedAtMs ?? 0}`)
+      .digest('hex')
+      .slice(0, 12);
+    this.etag = `W/"v${this.version}-${hash}"`;
+  }
+
+  private broadcast(): void {
+    const payload = `event: catalog\ndata: ${JSON.stringify({
+      version: this.version,
+      items: this.items,
+    })}\n\n`;
+    for (const client of this.sseClients) {
+      try {
+        client.write(payload);
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
+  }
+
+  public addSseClient(res: Response): void {
+    this.sseClients.add(res);
+    res.write(
+      `event: catalog\ndata: ${JSON.stringify({
+        version: this.version,
+        items: this.items,
+      })}\n\n`,
+    );
+  }
+
+  public removeSseClient(res: Response): void {
+    this.sseClients.delete(res);
+  }
+
+  public getSnapshot(): { version: number; etag: string; items: ServerContentItem[] } {
+    return { version: this.version, etag: this.etag, items: this.items };
+  }
+
+  public getById(id: string): ServerContentItem | null {
+    return this.items.find((item) => item.id === id) ?? null;
+  }
+
+  public async create(
+    payload: NonNullable<ReturnType<typeof validateServerContentPayload>['data']>,
+    createdBy: string,
+  ): Promise<{ item: ServerContentItem; persistedToCloud: boolean }> {
+    await this.ensureFresh(2000);
+    const now = Date.now();
+    const item: ServerContentItem = {
+      id: sanitizeSlugId(payload.title),
+      ...payload,
+      views: 0,
+      weeklyViews: 0,
+      dailyViews: 0,
+      lastViewedAtMs: now,
+      createdAtMs: now,
+      updatedAtMs: now,
+      createdBy,
+    };
+    this.items = [item, ...this.items];
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    const persistedToCloud = await this.pushToTelegramNow();
+    return { item, persistedToCloud };
+  }
+
+  public async update(
+    id: string,
+    payload: NonNullable<ReturnType<typeof validateServerContentPayload>['data']>,
+  ): Promise<{ item: ServerContentItem; persistedToCloud: boolean } | null> {
+    await this.ensureFresh(2000);
+    const idx = this.items.findIndex((i) => i.id === id);
+    if (idx === -1) return null;
+    const updated: ServerContentItem = {
+      ...this.items[idx],
+      ...payload,
+      updatedAtMs: Date.now(),
+    };
+    this.items[idx] = updated;
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    const persistedToCloud = await this.pushToTelegramNow();
+    return { item: updated, persistedToCloud };
+  }
+
+  public async toggleFeatured(id: string): Promise<ServerContentItem | null> {
+    await this.ensureFresh(2000);
+    const idx = this.items.findIndex((i) => i.id === id);
+    if (idx === -1) return null;
+    const updated: ServerContentItem = {
+      ...this.items[idx],
+      featured: !this.items[idx].featured,
+      updatedAtMs: Date.now(),
+    };
+    this.items[idx] = updated;
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    await this.pushToTelegramNow();
+    return updated;
+  }
+
+  public async remove(id: string): Promise<boolean> {
+    await this.ensureFresh(2000);
+    const next = this.items.filter((i) => i.id !== id);
+    if (next.length === this.items.length) return false;
+    this.items = next;
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    await this.pushToTelegramNow();
+    return true;
+  }
+
+  public async recordView(id: string): Promise<boolean> {
+    await this.ensureFresh(15000);
+    const idx = this.items.findIndex((i) => i.id === id);
+    if (idx === -1) return false;
+    const now = Date.now();
+    const current = this.items[idx];
+    const sameDay = now - current.lastViewedAtMs < 24 * 60 * 60 * 1000;
+    const sameWeek = now - current.lastViewedAtMs < 7 * 24 * 60 * 60 * 1000;
+    this.items[idx] = {
+      ...current,
+      views: current.views + 1,
+      dailyViews: (sameDay ? current.dailyViews : 0) + 1,
+      weeklyViews: (sameWeek ? current.weeklyViews : 0) + 1,
+      lastViewedAtMs: now,
+    };
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    // Persist view counts periodically on Telegram (always if serverless so views survive)
+    if (process.env.VERCEL || current.views % 5 === 0) {
+      await this.pushToTelegramNow();
+    }
+    return true;
+  }
+}
+
+interface ServerWatchProgress {
+  contentId: string;
+  title: string;
+  thumbnailUrl: string;
+  position: number;
+  durationSec: number;
+  watchedAtMs: number;
+}
+
+interface StoredUserRecord {
+  uid: string;
+  name: string;
+  email: string;
+  passwordSalt: string;
+  passwordHash: string;
+  photoUrl: string;
+  role: 'user' | 'admin';
+  watchlist: string[];
+  watchHistory: ServerWatchProgress[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+class UserStore {
+  private readonly dataFile: string;
+  private users: StoredUserRecord[] = [];
+  private lastSyncedAt = 0;
+  private syncInFlight: Promise<boolean> | null = null;
+
+  constructor(dataDir: string) {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    this.dataFile = path.resolve(dataDir, 'users.json');
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    try {
+      if (!fs.existsSync(this.dataFile)) return;
+      const raw = fs.readFileSync(this.dataFile, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        this.users = parsed as StoredUserRecord[];
+      }
+    } catch {
+      this.users = [];
+    }
+  }
+
+  private flushNow(): void {
+    try {
+      const tmp = `${this.dataFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.users), 'utf8');
+      fs.renameSync(tmp, this.dataFile);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  public async ensureFresh(maxAgeMs = 8000): Promise<void> {
+    if (!telegramStorage.getSessionString() || !telegramStorage.hasApiCredentials()) {
+      return;
+    }
+    if (Date.now() - this.lastSyncedAt < maxAgeMs && this.lastSyncedAt > 0) {
+      return;
+    }
+    await this.syncFromTelegram();
+  }
+
+  public async syncFromTelegram(): Promise<boolean> {
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = (async () => {
+      try {
+        const res = await telegramStorage.kvGet<StoredUserRecord[]>('streamvault_users');
+        if (res.found && Array.isArray(res.data)) {
+          const map = new Map<string, StoredUserRecord>();
+          for (const u of res.data) {
+            map.set(u.uid, u);
+          }
+          let hadUnsynced = false;
+          for (const local of this.users) {
+            const existing = map.get(local.uid);
+            if (!existing || local.updatedAtMs > existing.updatedAtMs) {
+              map.set(local.uid, local);
+              hadUnsynced = true;
+            }
+          }
+          this.users = Array.from(map.values());
+          this.flushNow();
+          if (hadUnsynced) {
+            await telegramStorage.kvPut('streamvault_users', this.users);
+          }
+        } else if (this.users.length > 0) {
+          await telegramStorage.kvPut('streamvault_users', this.users);
+        }
+        this.lastSyncedAt = Date.now();
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.syncInFlight = null;
+      }
+    })();
+    return this.syncInFlight;
+  }
+
+  public count(): number {
+    return this.users.length;
+  }
+
+  public findByEmail(email: string): StoredUserRecord | null {
+    const clean = email.trim().toLowerCase();
+    return this.users.find((u) => u.email.toLowerCase() === clean) ?? null;
+  }
+
+  public findByUid(uid: string): StoredUserRecord | null {
+    return this.users.find((u) => u.uid === uid) ?? null;
+  }
+
+  public sanitizePublic(user: StoredUserRecord) {
+    return {
+      user: {
+        uid: user.uid,
+        email: user.email,
+        displayName: user.name,
+        photoURL: user.photoUrl,
+        emailVerified: true,
+      },
+      profile: {
+        uid: user.uid,
+        name: user.name,
+        email: user.email,
+        photoUrl: user.photoUrl,
+        role: user.role,
+        watchlist: user.watchlist,
+        createdAtMs: user.createdAtMs,
+        updatedAtMs: user.updatedAtMs,
+      },
+      watchHistory: user.watchHistory,
+    };
+  }
+
+  public async register(name: string, email: string, password: string): Promise<StoredUserRecord> {
+    await this.ensureFresh(2000);
+    const cleanEmail = email.trim().toLowerCase();
+    if (this.findByEmail(cleanEmail)) {
+      throw new Error('An account with this email already exists.');
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPasswordScrypt(password, salt);
+    const now = Date.now();
+    const record: StoredUserRecord = {
+      uid: `u_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`,
+      name: name.trim().slice(0, 80) || cleanEmail.split('@')[0],
+      email: cleanEmail,
+      passwordSalt: salt,
+      passwordHash: hash,
+      photoUrl: '',
+      role: 'user',
+      watchlist: [],
+      watchHistory: [],
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    this.users.push(record);
+    this.flushNow();
+    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+      await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
+    }
+    return record;
+  }
+
+  public verifyLogin(email: string, password: string): StoredUserRecord | null {
+    const user = this.findByEmail(email);
+    if (!user) return null;
+    const candidate = Buffer.from(hashPasswordScrypt(password, user.passwordSalt), 'hex');
+    const target = Buffer.from(user.passwordHash, 'hex');
+    if (candidate.length !== target.length || !crypto.timingSafeEqual(candidate, target)) {
+      return null;
+    }
+    return user;
+  }
+
+  public async toggleWatchlist(uid: string, contentId: string): Promise<string[] | null> {
+    await this.ensureFresh(2000);
+    const user = this.findByUid(uid);
+    if (!user) return null;
+    const exists = user.watchlist.includes(contentId);
+    user.watchlist = exists
+      ? user.watchlist.filter((id) => id !== contentId)
+      : [contentId, ...user.watchlist].slice(0, 50);
+    user.updatedAtMs = Date.now();
+    this.flushNow();
+    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+      await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
+    }
+    return user.watchlist;
+  }
+
+  public async saveWatchProgress(uid: string, entry: ServerWatchProgress): Promise<ServerWatchProgress[] | null> {
+    await this.ensureFresh(5000);
+    const user = this.findByUid(uid);
+    if (!user) return null;
+    const next = [
+      entry,
+      ...user.watchHistory.filter((h) => h.contentId !== entry.contentId),
+    ].slice(0, 30);
+    user.watchHistory = next;
+    user.updatedAtMs = Date.now();
+    this.flushNow();
+    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+      await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
+    }
+    return user.watchHistory;
+  }
+}
+
+export async function createStreamVaultApp(): Promise<Express> {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '4mb' }));
+
+  const dataDir = process.env.VERCEL
+    ? '/tmp/streamvault-data'
+    : path.resolve(process.cwd(), 'data');
+  const uploadsDir = process.env.VERCEL
+    ? '/tmp/streamvault-uploads'
+    : path.resolve(process.cwd(), 'uploads');
+  try {
+    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+  } catch {
+    // Non-fatal
+  }
+  app.use('/uploads', express.static(uploadsDir, { dotfiles: 'deny', index: false }));
+
+  const catalogStore = new CatalogStore(dataDir);
+  const userStore = new UserStore(dataDir);
+
+  let adminConfigLoaded = false;
+  const loadClaimedAdminIfNeeded = async () => {
+    if (adminConfigLoaded || isEnvSecretConfigured() || claimedAdminSecret) return;
+    if (!telegramStorage.getSessionString() || !telegramStorage.hasApiCredentials()) return;
+    adminConfigLoaded = true;
+    try {
+      const admRes = await telegramStorage.kvGet<ClaimedAdminSecret>('streamvault_admin_config');
+      if (admRes.found && admRes.data?.salt && admRes.data?.hashHex) {
+        claimedAdminSecret = admRes.data;
+      }
+    } catch {
+      adminConfigLoaded = false;
+    }
+  };
+
+  const syncAllFromTelegram = async () => {
+    await loadClaimedAdminIfNeeded();
+    await catalogStore.syncFromTelegram();
+    await userStore.syncFromTelegram();
+  };
+
+  // Warm-start sync when running as a persistent server; serverless handlers also call ensureFresh()
+  if (!process.env.VERCEL) {
+    void syncAllFromTelegram();
+  }
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, mode: 'direct-telegram-serverless' });
+  });
+
+  // ── User Auth & Watchlist/History ───────────────────────────────────────────
+  async function getRequestUser(req: Request): Promise<StoredUserRecord | null> {
+    const cookies = parseCookies(req.headers.cookie);
+    const decoded = decodeSignedUserToken(cookies[USER_COOKIE_NAME]);
+    if (!decoded) return null;
+    await userStore.ensureFresh();
+    return userStore.findByUid(decoded.uid);
+  }
+
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.json({ user: null, profile: null, watchHistory: [] });
+      return;
+    }
+    res.json(userStore.sanitizePublic(user));
+  });
+
+  app.post('/api/auth/register', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const { name, email, password } = req.body as {
+      name?: unknown;
+      email?: unknown;
+      password?: unknown;
+    };
+    if (!isValidEmailFormat(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    try {
+      const displayName = typeof name === 'string' && name.trim() ? name.trim() : email.split('@')[0];
+      const record = await userStore.register(displayName, email, password);
+      const token = createSignedUserToken(record.uid);
+      setUserSessionCookie(req, res, token);
+      res.status(201).json(userStore.sanitizePublic(record));
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
+    }
+  });
+
+  app.post('/api/auth/login', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const { email, password } = req.body as { email?: unknown; password?: unknown };
+    if (!isValidEmailFormat(email) || typeof password !== 'string') {
+      res.status(400).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    await userStore.ensureFresh();
+    const record = userStore.verifyLogin(email, password);
+    if (!record) {
+      res.status(401).json({ error: 'Incorrect email or password.' });
+      return;
+    }
+    const token = createSignedUserToken(record.uid);
+    setUserSessionCookie(req, res, token);
+    res.json(userStore.sanitizePublic(record));
+  });
+
+  app.post('/api/auth/logout', verifyCsrfOrigin, (req: Request, res: Response) => {
+    clearUserSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/watchlist', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const { contentId } = req.body as { contentId?: unknown };
+    if (typeof contentId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(contentId)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const watchlist = await userStore.toggleWatchlist(user.uid, contentId);
+    res.json({ ok: true, watchlist: watchlist ?? [] });
+  });
+
+  app.post('/api/auth/history', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const { contentId, title, thumbnailUrl, position, durationSec } = req.body as {
+      contentId?: unknown;
+      title?: unknown;
+      thumbnailUrl?: unknown;
+      position?: unknown;
+      durationSec?: unknown;
+    };
+    if (typeof contentId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(contentId)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const entry: ServerWatchProgress = {
+      contentId,
+      title: typeof title === 'string' && title.trim() ? title.trim().slice(0, 160) : 'Untitled',
+      thumbnailUrl: typeof thumbnailUrl === 'string' ? thumbnailUrl.slice(0, 1000) : '',
+      position: Math.max(0, Math.floor(Number(position) || 0)),
+      durationSec: Math.max(0, Math.floor(Number(durationSec) || 0)),
+      watchedAtMs: Date.now(),
+    };
+    const watchHistory = await userStore.saveWatchProgress(user.uid, entry);
+    res.json({ ok: true, watchHistory: watchHistory ?? [] });
+  });
+
+  // ── Public Catalog Feed & Live SSE ──────────────────────────────────────────
+  app.get('/api/catalog', async (req: Request, res: Response) => {
+    await catalogStore.ensureFresh();
+    const snap = catalogStore.getSnapshot();
+    res.setHeader('ETag', snap.etag);
+    res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
+    if (req.headers['if-none-match'] === snap.etag) {
+      res.status(304).end();
+      return;
+    }
+    res.json({ version: snap.version, items: snap.items });
+  });
+
+  app.get('/api/catalog/stream', async (req: Request, res: Response) => {
+    await catalogStore.ensureFresh();
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    catalogStore.addSseClient(res);
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+        catalogStore.removeSseClient(res);
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      catalogStore.removeSseClient(res);
+    });
+  });
+
+  // ── Admin Auth ──────────────────────────────────────────────────────────────
+  app.get('/api/admin/status', async (req: Request, res: Response) => {
+    await loadClaimedAdminIfNeeded();
+    const cookies = parseCookies(req.headers.cookie);
+    const bearerHeader = req.headers.authorization;
+    const bearerToken =
+      bearerHeader && bearerHeader.startsWith('Bearer ') ? bearerHeader.slice(7).trim() : undefined;
+    const decoded =
+      decodeSignedAdminToken(cookies[ADMIN_COOKIE_NAME]) ?? decodeSignedAdminToken(bearerToken);
+    res.json({
+      configured: isEnvSecretConfigured(),
+      claimed: Boolean(claimedAdminSecret),
+      authenticated: Boolean(decoded),
+    });
+  });
+
+  app.post('/api/admin/setup', verifyCsrfOrigin, checkAdminRateLimit, async (req: Request, res: Response) => {
+    await loadClaimedAdminIfNeeded();
+    if (isEnvSecretConfigured() || claimedAdminSecret) {
+      res.status(409).json({ error: 'Admin password is already configured.' });
+      return;
+    }
+    const { email, password } = req.body as { email?: unknown; password?: unknown };
+    if (!isValidEmailFormat(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (typeof password !== 'string' || password.trim().length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Admin password must be between 8 and 128 characters.' });
+      return;
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hashHex = hashPasswordScrypt(password.trim(), salt);
+    claimedAdminSecret = { salt, hashHex };
+    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+      await telegramStorage.kvPut('streamvault_admin_config', claimedAdminSecret).catch(() => undefined);
+    }
+
+    const token = createSignedAdminToken(email);
+    setAdminSessionCookie(req, res, token);
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/admin/login', verifyCsrfOrigin, checkAdminRateLimit, async (req: Request, res: Response) => {
+    await loadClaimedAdminIfNeeded();
+    if (!isEnvSecretConfigured() && !claimedAdminSecret) {
+      res.status(412).json({ error: 'Admin password has not been set up yet.' });
+      return;
+    }
+    const { email, password } = req.body as { email?: unknown; password?: unknown };
+    if (!isValidEmailFormat(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (typeof password !== 'string' || !verifyAdminPassword(password.trim())) {
+      res.status(401).json({ error: 'Invalid admin password.' });
+      return;
+    }
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    authAttempts.delete(clientIp);
+
+    const token = createSignedAdminToken(email);
+    setAdminSessionCookie(req, res, token);
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/admin/logout', verifyCsrfOrigin, (req: Request, res: Response) => {
+    clearAdminSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/stats', requireAdminSession, async (_req: Request, res: Response) => {
+    await userStore.ensureFresh();
+    await catalogStore.ensureFresh();
+    res.json({
+      totalUsersCount: userStore.count(),
+      catalogCount: catalogStore.getSnapshot().items.length,
+      telegramSynced: catalogStore.telegramSynced,
+      lastTelegramError: catalogStore.lastTelegramError,
+    });
+  });
+
+  // ── Direct Telegram Linking & Management (Zero Railway / Python) ────────────
+  app.get('/api/admin/tg/status', requireAdminSession, async (_req: Request, res: Response) => {
+    const status = await telegramStorage.getStatus();
+    if (status.connected) {
+      await catalogStore.ensureFresh();
+      await userStore.ensureFresh();
+    }
+    res.json({
+      ...status,
+      backendReachable: status.apiConfigured,
+      catalogSynced: catalogStore.telegramSynced,
+      lastTelegramError: status.error || catalogStore.lastTelegramError,
+      totalUsersCount: userStore.count(),
+    });
+  });
+
+  app.post('/api/admin/tg/auth/send-code', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { phone } = req.body as { phone?: string };
+      if (!phone || typeof phone !== 'string') {
+        res.status(400).json({ error: 'Phone number is required.' });
+        return;
+      }
+      const result = await telegramStorage.sendCode(phone);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send code' });
+    }
+  });
+
+  app.post('/api/admin/tg/auth/verify-code', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { phone, phone_code_hash, code, session_string } = req.body as {
+        phone?: string;
+        phone_code_hash?: string;
+        code?: string;
+        session_string?: string;
+      };
+      const result = await telegramStorage.verifyCode({
+        phone: String(phone || ''),
+        phoneCodeHash: String(phone_code_hash || ''),
+        code: String(code || ''),
+        sessionString: String(session_string || ''),
+      });
+      if (!result.needs_password) {
+        await syncAllFromTelegram();
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Verification failed' });
+    }
+  });
+
+  app.post('/api/admin/tg/auth/verify-2fa', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { session_string, password } = req.body as {
+        session_string?: string;
+        password?: string;
+      };
+      const result = await telegramStorage.verify2fa({
+        sessionString: String(session_string || ''),
+        password: String(password || ''),
+      });
+      await syncAllFromTelegram();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : '2FA verification failed' });
+    }
+  });
+
+  app.post('/api/admin/tg/auth/set-session', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { session_string, target_chat } = req.body as {
+        session_string?: string;
+        target_chat?: string;
+      };
+      const user = await telegramStorage.setSession(String(session_string || ''), target_chat);
+      await syncAllFromTelegram();
+      res.json({ ok: true, user, target_chat: telegramStorage.getTargetChat() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid session string' });
+    }
+  });
+
+  app.get('/api/admin/tg/dialogs', requireAdminSession, async (_req: Request, res: Response) => {
+    try {
+      const dialogs = await telegramStorage.listDialogs();
+      res.json({ ok: true, target_chat: telegramStorage.getTargetChat(), dialogs });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to list dialogs' });
+    }
+  });
+
+  app.post('/api/admin/tg/target', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { target_chat } = req.body as { target_chat?: string };
+      const updated = await telegramStorage.setTargetChat(String(target_chat || 'me'));
+      await catalogStore.pushToTelegramNow();
+      await userStore.syncFromTelegram();
+      res.json({ ok: true, target_chat: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to switch channel' });
+    }
+  });
+
+  app.post('/api/admin/tg/sync', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
+    const ok = await catalogStore.pushToTelegramNow();
+    await userStore.syncFromTelegram();
+    if (!ok) {
+      res.status(502).json({ ok: false, error: catalogStore.lastTelegramError || 'Telegram sync failed.' });
+      return;
+    }
+    res.json({ ok: true, count: catalogStore.getSnapshot().items.length });
+  });
+
+  // ── Thumbnail Serving from Telegram (Globally Cached on Vercel Edge) ────────
+  const handleTelegramMediaGet = async (req: Request, res: Response) => {
+    const rawId = req.params.messageId;
+    if (!rawId || !/^\d{1,20}$/.test(rawId)) {
+      res.status(400).json({ error: 'Invalid Telegram message ID.' });
+      return;
+    }
+    try {
+      const media = await telegramStorage.downloadMediaById(Number(rawId));
+      if (!media) {
+        res.status(404).json({ error: 'Thumbnail not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', media.mimeType);
+      res.setHeader('Content-Length', String(media.buffer.length));
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.send(media.buffer);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch thumbnail from Telegram.',
+      });
+    }
+  };
+  app.get('/api/tg/media/:messageId', handleTelegramMediaGet);
+  app.get('/api/tg/stream/:messageId', handleTelegramMediaGet);
+
+  // ── Admin Content CRUD (Direct to Telegram) ─────────────────────────────────
+  app.post('/api/admin/contents', verifyCsrfOrigin, requireAdminSession, async (req: AuthenticatedRequest, res: Response) => {
+    const validated = validateServerContentPayload(req.body);
+    if (validated.error || !validated.data) {
+      res.status(400).json({ error: validated.error || 'Invalid content payload.' });
+      return;
+    }
+    const result = await catalogStore.create(validated.data, req.adminEmail || 'admin');
+    res.status(201).json(result);
+  });
+
+  app.put('/api/admin/contents/:id', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const validated = validateServerContentPayload(req.body);
+    if (validated.error || !validated.data) {
+      res.status(400).json({ error: validated.error || 'Invalid content payload.' });
+      return;
+    }
+    const result = await catalogStore.update(id, validated.data);
+    if (!result) {
+      res.status(404).json({ error: 'Title not found.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.patch('/api/admin/contents/:id/featured', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const item = await catalogStore.toggleFeatured(id);
+    if (!item) {
+      res.status(404).json({ error: 'Title not found.' });
+      return;
+    }
+    res.json({ item });
+  });
+
+  app.delete('/api/admin/contents/:id', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const removed = await catalogStore.remove(id);
+    if (!removed) {
+      res.status(404).json({ error: 'Title not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/validate-stream', verifyCsrfOrigin, requireAdminSession, (req: Request, res: Response) => {
+    const { streamUrl } = req.body as { streamUrl?: unknown };
+    const check = validateStreamUrlSafety(typeof streamUrl === 'string' ? streamUrl : '');
+    if (!check.valid) {
+      res.status(400).json({ valid: false, error: check.reason });
+      return;
+    }
+    res.json({ valid: true });
+  });
+
+  app.post('/api/admin/upload-thumbnail', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const { dataUrl } = req.body as { dataUrl?: unknown };
+    if (typeof dataUrl !== 'string') {
+      res.status(400).json({ error: 'Missing image payload.' });
+      return;
+    }
+
+    const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ error: 'Only PNG, JPEG, and WebP images are supported.' });
+      return;
+    }
+
+    const mime = match[1];
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length === 0 || buffer.length > 3 * 1024 * 1024) {
+      res.status(400).json({ error: 'Thumbnail image must be smaller than 3 MB.' });
+      return;
+    }
+
+    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+    const fileName = `thumb_${crypto.randomUUID()}.${ext}`;
+
+    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+      try {
+        const { messageId } = await telegramStorage.uploadMedia(buffer, fileName, mime);
+        res.json({ thumbnailUrl: `/api/tg/media/${messageId}`, storedIn: 'telegram' });
+        return;
+      } catch {
+        // Fall through to inline/local fallback
+      }
+    }
+
+    if (process.env.VERCEL) {
+      // On serverless without Telegram linked yet, return compressed inline dataUrl
+      res.json({ thumbnailUrl: dataUrl, storedIn: 'inline' });
+      return;
+    }
+
+    const targetPath = path.resolve(uploadsDir, fileName);
+    if (!targetPath.startsWith(uploadsDir + path.sep)) {
+      res.status(400).json({ error: 'Invalid file destination.' });
+      return;
+    }
+    fs.writeFileSync(targetPath, buffer);
+    res.json({ thumbnailUrl: `/uploads/${fileName}`, storedIn: 'local' });
+  });
+
+  app.post('/api/view/:id', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    await catalogStore.recordView(id);
+    res.json({ ok: true, id });
+  });
+
+  // ── External URL Stream Probe & SSRF-Safe Range Proxy ───────────────────────
+  const streamProbeCache = new Map<
+    string,
+    { payload: Record<string, unknown>; expiresAt: number }
+  >();
+
+  async function resolveContentStreamUrl(contentId: string, episodeId?: string): Promise<string | null> {
+    await catalogStore.ensureFresh();
+    const cleanEp = episodeId && /^[a-zA-Z0-9_-]{1,128}$/.test(episodeId) ? episodeId : undefined;
+    const fromStore = catalogStore.getById(contentId);
+    if (!fromStore) return null;
+    if (cleanEp && fromStore.seasons) {
+      for (const s of fromStore.seasons) {
+        const found = s.episodes.find((e) => e.id === cleanEp);
+        if (found?.streamUrl) return found.streamUrl;
+      }
+    }
+    return fromStore.streamUrl || null;
+  }
+
+  function signProxyTarget(contentId: string, targetUrl: string): string {
+    return crypto
+      .createHmac('sha256', SESSION_SIGNING_KEY)
+      .update(`${contentId}:${targetUrl}`)
+      .digest('base64url');
+  }
+
+  function verifyProxyTarget(contentId: string, targetUrl: string, sig: string | undefined): boolean {
+    if (!sig) return false;
+    const expected = signProxyTarget(contentId, targetUrl);
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(sig, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  function buildSignedProxyUrl(contentId: string, targetUrl: string): string {
+    const sig = signProxyTarget(contentId, targetUrl);
+    return `/api/stream-proxy/${encodeURIComponent(contentId)}?seg=${encodeURIComponent(targetUrl)}&sig=${encodeURIComponent(
+      sig,
+    )}`;
+  }
+
+  function detectKnownEmbedUrl(rawUrl: string): string | null {
+    try {
+      const u = new URL(rawUrl);
+      const host = u.hostname.toLowerCase();
+
+      if (host === 'youtu.be' || host.endsWith('youtube.com')) {
+        let videoId = '';
+        if (host === 'youtu.be') {
+          videoId = u.pathname.split('/').filter(Boolean)[0] || '';
+        } else if (u.pathname.startsWith('/shorts/')) {
+          videoId = u.pathname.split('/')[2] || '';
+        } else if (u.pathname.startsWith('/embed/')) {
+          return rawUrl;
+        } else {
+          videoId = u.searchParams.get('v') || '';
+        }
+        if (videoId && /^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) {
+          return `https://www.youtube.com/embed/${videoId}?autoplay=1&rel=0`;
+        }
+      }
+
+      if (host.endsWith('vimeo.com')) {
+        const match = /^\/(?:video\/)?(\d+)/.exec(u.pathname);
+        if (match) return `https://player.vimeo.com/video/${match[1]}?autoplay=1`;
+      }
+
+      if (host === 'dai.ly' || host.endsWith('dailymotion.com')) {
+        const videoId =
+          host === 'dai.ly'
+            ? u.pathname.slice(1)
+            : u.pathname.replace(/^\/embed\/video\//, '').replace(/^\/video\//, '').split('_')[0];
+        if (videoId && /^[a-zA-Z0-9]+$/.test(videoId)) {
+          return `https://www.dailymotion.com/embed/video/${videoId}?autoplay=1`;
+        }
+      }
+
+      if (host === 'drive.google.com') {
+        const fileMatch = /\/file\/d\/([a-zA-Z0-9_-]+)/.exec(u.pathname);
+        const fileId = fileMatch?.[1] || u.searchParams.get('id');
+        if (fileId && /^[a-zA-Z0-9_-]+$/.test(fileId)) {
+          return `https://drive.google.com/file/d/${fileId}/preview`;
+        }
+      }
+
+      if (host.endsWith('streamable.com')) {
+        const id = u.pathname.replace(/^\/e\//, '').replace(/^\//, '').split('/')[0];
+        if (id && /^[a-zA-Z0-9]+$/.test(id)) {
+          return `https://streamable.com/e/${id}`;
+        }
+      }
+
+      if (host.endsWith('archive.org') && u.pathname.startsWith('/details/')) {
+        const id = u.pathname.replace('/details/', '').split('/')[0];
+        if (id) return `https://archive.org/embed/${id}`;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async function fetchWithSafeRedirects(
+    startUrl: string,
+    options: { method?: string; headers?: Record<string, string>; signal?: AbortSignal },
+    maxRedirects = 5,
+  ): Promise<{ response: globalThis.Response; finalUrl: string }> {
+    let currentUrl = startUrl;
+    for (let i = 0; i <= maxRedirects; i++) {
+      const check = await resolveAndVerifyPublicUrl(currentUrl);
+      if (!check.ok || !check.url) {
+        throw new Error(check.reason || 'Blocked unsafe stream destination');
+      }
+      const upstreamHeaders: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+        Accept: '*/*',
+        Referer: `${check.url.origin}/`,
+        ...options.headers,
+      };
+      const resp = await fetch(check.url.toString(), {
+        method: options.method || 'GET',
+        headers: upstreamHeaders,
+        redirect: 'manual',
+        signal: options.signal,
+      });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        await resp.body?.cancel().catch(() => undefined);
+        if (!loc) {
+          return { response: resp, finalUrl: currentUrl };
+        }
+        currentUrl = new URL(loc, check.url).toString();
+        continue;
+      }
+
+      return { response: resp, finalUrl: currentUrl };
+    }
+    throw new Error('Too many upstream redirects');
+  }
+
+  function extractDirectMediaFromHtml(html: string, baseUrl: string): string | null {
+    const candidates: string[] = [];
+    const patterns = [
+      /<meta[^>]+property=["']og:video(?::secure_url|:url)?["'][^>]+content=["']([^"']+)["']/gi,
+      /<(?:video|source)[^>]+src=["']([^"']+)["']/gi,
+      /(?:file|src|source|url)\s*:\s*["'](https?:\/\/[^"'\s<>]+?(?:\.(?:m3u8|mp4|webm|mkv)|stream=1)[^"'\s<>]*)["']/gi,
+      /["'](https?:\/\/[^"'\s<>]+?\.(?:m3u8|mp4|webm|mkv)(?:\?[^"'\s<>]*)?)["']/gi,
+    ];
+    for (const regex of patterns) {
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(html)) !== null) {
+        if (match[1]) candidates.push(match[1]);
+      }
+    }
+    for (const raw of candidates) {
+      try {
+        const cleaned = raw.replace(/\\\//g, '/').replace(/&amp;/g, '&').trim();
+        if (/\.(?:js|css|png|jpe?g|webp|gif|svg|woff2?)(\?|$)/i.test(cleaned)) continue;
+        const resolved = new URL(cleaned, baseUrl).toString();
+        if (validateStreamUrlSafety(resolved).valid) {
+          return resolved;
+        }
+      } catch {
+        // Ignore malformed URL
+      }
+    }
+    return null;
+  }
+
+  function extractNestedIframeFromHtml(html: string, baseUrl: string): string | null {
+    const regex = /<iframe[^>]+src=["']([^"']+)["']/gi;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(html)) !== null) {
+      const raw = match[1];
+      if (!raw || raw.startsWith('javascript:') || raw.startsWith('about:')) continue;
+      if (/googlesyndication|doubleclick|googletagmanager|acscdn|facebook\.com/i.test(raw)) continue;
+      try {
+        const resolved = new URL(raw.replace(/&amp;/g, '&').trim(), baseUrl).toString();
+        if (validateStreamUrlSafety(resolved).valid) {
+          return resolved;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return null;
+  }
+
+  async function resolveFinalMediaUrl(
+    candidateUrl: string,
+  ): Promise<{ finalUrl: string; kind: 'hls' | 'video' | 'html'; contentType: string }> {
+    const { response, finalUrl } = await fetchWithSafeRedirects(candidateUrl, {
+      method: 'GET',
+      headers: { Range: 'bytes=0-2047' },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    let firstChunk = '';
+    if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        const { value } = await reader.read();
+        if (value) {
+          firstChunk = new TextDecoder().decode(value.slice(0, 512));
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+    }
+
+    const isHls =
+      contentType.includes('mpegurl') ||
+      contentType.includes('x-mpegurl') ||
+      /\.m3u8(\?.*)?$/i.test(finalUrl) ||
+      firstChunk.trimStart().startsWith('#EXTM3U');
+
+    if (isHls) return { finalUrl, kind: 'hls', contentType };
+    if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
+      return { finalUrl, kind: 'html', contentType };
+    }
+    return { finalUrl, kind: 'video', contentType };
+  }
+
+  function rewriteHlsManifest(manifestText: string, manifestUrl: string, contentId: string): string {
+    const lines = manifestText.split(/\r?\n/);
+    return lines
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#')) {
+          return line.replace(/URI=(["'])([^"']+)\1/g, (_full, quote: string, uriVal: string) => {
+            try {
+              const abs = new URL(uriVal, manifestUrl).toString();
+              if (!validateStreamUrlSafety(abs).valid) return `URI=${quote}${uriVal}${quote}`;
+              return `URI=${quote}${buildSignedProxyUrl(contentId, abs)}${quote}`;
+            } catch {
+              return `URI=${quote}${uriVal}${quote}`;
+            }
+          });
+        }
+        try {
+          const abs = new URL(trimmed, manifestUrl).toString();
+          if (!validateStreamUrlSafety(abs).valid) return line;
+          return buildSignedProxyUrl(contentId, abs);
+        } catch {
+          return line;
+        }
+      })
+      .join('\n');
+  }
+
+  app.get('/api/stream-probe/:id', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const epId =
+      typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
+        ? req.query.ep
+        : undefined;
+    const epSuffix = epId ? `?ep=${encodeURIComponent(epId)}` : '';
+
+    const streamUrl = await resolveContentStreamUrl(id, epId);
+    if (!streamUrl) {
+      res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+
+    const probeCacheKey = `${id}:${epId || 'main'}:${streamUrl}`;
+    const cachedProbe = streamProbeCache.get(probeCacheKey);
+    if (cachedProbe && cachedProbe.expiresAt > Date.now()) {
+      res.json(cachedProbe.payload);
+      return;
+    }
+
+    const sendProbeResult = (payload: Record<string, unknown>, ttlMs = 5 * 60_000) => {
+      if (ttlMs > 0) {
+        if (streamProbeCache.size > 500) {
+          streamProbeCache.clear();
+        }
+        streamProbeCache.set(probeCacheKey, { payload, expiresAt: Date.now() + ttlMs });
+      }
+      res.json(payload);
+    };
+
+    const knownEmbed = detectKnownEmbedUrl(streamUrl);
+    if (knownEmbed) {
+      sendProbeResult({ kind: 'embed', embedUrl: knownEmbed, directUrl: streamUrl });
+      return;
+    }
+
+    const lower = streamUrl.toLowerCase();
+    if (/\.m3u8(\?.*)?$/i.test(lower)) {
+      sendProbeResult({
+        kind: 'hls',
+        directUrl: streamUrl,
+        proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
+      });
+      return;
+    }
+
+    const readHtmlBody = async (resp: globalThis.Response): Promise<string> => {
+      const reader = resp.body?.getReader();
+      let text = '';
+      if (reader) {
+        const decoder = new TextDecoder();
+        let bytes = 0;
+        while (bytes < 262_144) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          text += decoder.decode(value, { stream: true });
+        }
+        await reader.cancel().catch(() => undefined);
+      }
+      return text;
+    };
+
+    try {
+      const { response, finalUrl } = await fetchWithSafeRedirects(streamUrl, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-16383' },
+        signal: AbortSignal.timeout(8000),
+      });
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const xFrame = (response.headers.get('x-frame-options') || '').toLowerCase();
+      const csp = (response.headers.get('content-security-policy') || '').toLowerCase();
+
+      if (
+        contentType.includes('mpegurl') ||
+        contentType.includes('x-mpegurl') ||
+        /\.m3u8(\?.*)?$/i.test(finalUrl)
+      ) {
+        await response.body?.cancel().catch(() => undefined);
+        res.json({
+          kind: 'hls',
+          directUrl: finalUrl,
+          proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}`,
+        });
+        return;
+      }
+
+      if (contentType.includes('text/html') || contentType.includes('application/xhtml+xml')) {
+        const text = await readHtmlBody(response);
+        let extractedMedia = extractDirectMediaFromHtml(text, finalUrl);
+
+        if (!extractedMedia) {
+          const nestedIframe = extractNestedIframeFromHtml(text, finalUrl);
+          if (nestedIframe) {
+            const nestedEmbed = detectKnownEmbedUrl(nestedIframe);
+            if (nestedEmbed) {
+              res.json({ kind: 'embed', embedUrl: nestedEmbed, directUrl: nestedIframe });
+              return;
+            }
+            try {
+              const nestedFetch = await fetchWithSafeRedirects(nestedIframe, {
+                method: 'GET',
+                headers: { Range: 'bytes=0-16383' },
+                signal: AbortSignal.timeout(6000),
+              });
+              const nestedCt = (nestedFetch.response.headers.get('content-type') || '').toLowerCase();
+              if (nestedCt.includes('text/html')) {
+                const nestedHtml = await readHtmlBody(nestedFetch.response);
+                extractedMedia = extractDirectMediaFromHtml(nestedHtml, nestedFetch.finalUrl);
+              } else {
+                await nestedFetch.response.body?.cancel().catch(() => undefined);
+                extractedMedia = nestedFetch.finalUrl;
+              }
+            } catch {
+              // Ignore nested probe error
+            }
+          }
+        }
+
+        if (extractedMedia) {
+          let resolvedUrl = extractedMedia;
+          let resolvedKind: 'hls' | 'video' = /\.m3u8(\?.*)?$/i.test(extractedMedia) ? 'hls' : 'video';
+          try {
+            const resolved = await resolveFinalMediaUrl(extractedMedia);
+            if (resolved.kind !== 'html') {
+              resolvedUrl = resolved.finalUrl;
+              resolvedKind = resolved.kind;
+            }
+          } catch {
+            // Keep extractedMedia
+          }
+
+          sendProbeResult({
+            kind: resolvedKind,
+            directUrl: resolvedUrl,
+            proxyUrl: buildSignedProxyUrl(id, resolvedUrl),
+            extractedFromHtml: true,
+          });
+          return;
+        }
+
+        const driveEmbed = detectKnownEmbedUrl(finalUrl);
+        if (driveEmbed) {
+          sendProbeResult({ kind: 'embed', embedUrl: driveEmbed, directUrl: finalUrl });
+          return;
+        }
+
+        const blocksIframe =
+          xFrame.includes('deny') ||
+          xFrame.includes('sameorigin') ||
+          /frame-ancestors\s+'none'|frame-ancestors\s+'self'/i.test(csp);
+
+        if (!blocksIframe && finalUrl.startsWith('https://')) {
+          sendProbeResult({ kind: 'embed', embedUrl: finalUrl, directUrl: finalUrl }, 60_000);
+          return;
+        }
+
+        res.json({ kind: 'webpage', pageUrl: finalUrl, directUrl: finalUrl });
+        return;
+      }
+
+      let firstChunk = '';
+      if (response.body) {
+        const reader = response.body.getReader();
+        const { value } = await reader.read();
+        if (value) {
+          firstChunk = new TextDecoder().decode(value.slice(0, 256));
+        }
+        await reader.cancel().catch(() => undefined);
+      }
+
+      if (firstChunk.trimStart().startsWith('#EXTM3U')) {
+        sendProbeResult({
+          kind: 'hls',
+          directUrl: finalUrl,
+          proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
+        });
+        return;
+      }
+
+      sendProbeResult({
+        kind: 'video',
+        directUrl: finalUrl,
+        proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
+      });
+    } catch {
+      res.json({
+        kind: 'video',
+        directUrl: streamUrl,
+        proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
+      });
+    }
+  });
+
+  app.get('/api/stream-proxy/:id', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const epId =
+      typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
+        ? req.query.ep
+        : undefined;
+
+    let targetUrl: string | null = null;
+    const segParam = typeof req.query.seg === 'string' ? req.query.seg : undefined;
+    const sigParam = typeof req.query.sig === 'string' ? req.query.sig : undefined;
+
+    if (segParam) {
+      if (!verifyProxyTarget(id, segParam, sigParam)) {
+        res.status(403).json({ error: 'Invalid or expired stream segment signature.' });
+        return;
+      }
+      targetUrl = segParam;
+    } else {
+      targetUrl = await resolveContentStreamUrl(id, epId);
+    }
+
+    if (!targetUrl) {
+      res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const forwardHeaders: Record<string, string> = {};
+      const MAX_PROXY_CHUNK_BYTES = process.env.VERCEL ? 3 * 1024 * 1024 : 12 * 1024 * 1024;
+      if (typeof req.headers.range === 'string') {
+        const rangeMatch = /^bytes=(\d+)-(\d*)$/i.exec(req.headers.range.trim());
+        if (rangeMatch) {
+          const start = Number(rangeMatch[1]);
+          const rawEnd = rangeMatch[2] ? Number(rangeMatch[2]) : null;
+          if (Number.isFinite(start)) {
+            const cappedEnd =
+              rawEnd !== null && Number.isFinite(rawEnd) && rawEnd >= start
+                ? Math.min(rawEnd, start + MAX_PROXY_CHUNK_BYTES - 1)
+                : start + MAX_PROXY_CHUNK_BYTES - 1;
+            forwardHeaders.Range = `bytes=${start}-${cappedEnd}`;
+          }
+        }
+      }
+
+      const { response, finalUrl } = await fetchWithSafeRedirects(targetUrl, {
+        method: 'GET',
+        headers: forwardHeaders,
+        signal: controller.signal,
+      });
+
+      if (!response.ok && response.status !== 206) {
+        await response.body?.cancel().catch(() => undefined);
+        res.status(response.status).json({ error: `Upstream returned HTTP ${response.status}` });
+        return;
+      }
+
+      const rawContentType = (response.headers.get('content-type') || '').toLowerCase();
+      const isManifest =
+        rawContentType.includes('mpegurl') ||
+        rawContentType.includes('x-mpegurl') ||
+        /\.m3u8(\?.*)?$/i.test(finalUrl);
+
+      if (isManifest) {
+        const text = await response.text();
+        if (text.trimStart().startsWith('#EXTM3U')) {
+          const rewritten = rewriteHlsManifest(text, finalUrl, id);
+          res.status(200);
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+          res.send(rewritten);
+          return;
+        }
+        res.status(200).send(text);
+        return;
+      }
+
+      res.status(response.status);
+      let outType = response.headers.get('content-type') || 'video/mp4';
+      if (outType.includes('application/octet-stream')) {
+        if (/\.webm(\?.*)?$/i.test(finalUrl)) outType = 'video/webm';
+        else if (/\.mkv(\?.*)?$/i.test(finalUrl)) outType = 'video/x-matroska';
+        else if (/\.ts(\?.*)?$/i.test(finalUrl)) outType = 'video/mp2t';
+        else outType = 'video/mp4';
+      }
+      res.setHeader('Content-Type', outType);
+
+      const contentLength = response.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const contentRange = response.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      res.setHeader('Accept-Ranges', response.headers.get('accept-ranges') || 'bytes');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+
+      if (!response.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (!controller.signal.aborted && !res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to stream from upstream source.',
+        });
+      }
+    }
+  });
+
+  return app;
+}

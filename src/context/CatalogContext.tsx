@@ -38,7 +38,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
 
-    const loadInitial = async () => {
+    const loadCatalog = async () => {
       try {
         const res = await fetch('/api/catalog');
         if (res.ok) {
@@ -48,13 +48,26 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } catch {
-        // Non-fatal; SSE will populate when available
+        // Non-fatal; SSE or next poll will populate
       } finally {
         if (active) setLoading(false);
       }
     };
 
-    void loadInitial();
+    void loadCatalog();
+
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadCatalog();
+      }
+    }, 30000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadCatalog();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const eventSource = new EventSource('/api/catalog/stream');
     eventSource.addEventListener('catalog', (event: MessageEvent) => {
@@ -71,6 +84,8 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       active = false;
+      window.clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       eventSource.close();
     };
   }, []);
