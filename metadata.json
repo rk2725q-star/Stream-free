@@ -1,0 +1,5 @@
+{
+  "name": "StreamVault",
+  "description": "Cinema-grade video streaming platform with adaptive HLS playback, curated collections, and Telegram-backed catalog & media storage.",
+  "requestFramePermissions": []
+}

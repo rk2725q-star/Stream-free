@@ -1,0 +1,1782 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Edit3,
+  ExternalLink,
+  Film,
+  ImagePlus,
+  Layers,
+  LogOut,
+  Plus,
+  Search,
+  Sparkles,
+  Star,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { MediaThumbnail } from '../components/MediaThumbnail';
+import { useCatalog } from '../context/CatalogContext';
+import { getAdminBearerToken, getAdminRequestHeaders, setAdminBearerToken } from '../lib/adminSession';
+import {
+  GENRE_OPTIONS,
+  INDUSTRY_OPTIONS,
+  inferIndustryFromLanguage,
+  summarizeSeriesDuration,
+  validateContentInput,
+} from '../lib/validation';
+import type { ContentFormInput, ContentItem, SeriesEpisode, SeriesSeason } from '../types/streamvault';
+
+interface AdminDashboardPageProps {
+  onNavigate: (path: string) => void;
+}
+
+const createEpisodeId = (seasonNumber: number, episodeNumber: number) =>
+  `s${seasonNumber}-e${episodeNumber}-${Math.random().toString(36).slice(2, 6)}`;
+
+const createDefaultSeasons = (seedStreamUrl = '', seedDuration = '45m'): SeriesSeason[] => [
+  {
+    seasonNumber: 1,
+    title: 'Season 1',
+    episodes: [
+      {
+        id: 's1-e1',
+        episodeNumber: 1,
+        title: 'Episode 1',
+        duration: seedDuration.trim() && !/season/i.test(seedDuration) ? seedDuration.trim() : '45m',
+        streamUrl: seedStreamUrl.trim(),
+      },
+    ],
+  },
+];
+
+const EMPTY_FORM: ContentFormInput = {
+  title: '',
+  type: 'movie',
+  year: 2025,
+  imdb: 8.2,
+  duration: '',
+  genre: ['Thriller'],
+  language: 'Tamil',
+  industry: 'Tamil (Kollywood)',
+  description: '',
+  thumbnailUrl: '',
+  streamUrl: '',
+  seasons: undefined,
+  featured: false,
+};
+
+export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
+  const {
+    items,
+    totalUsersCount,
+    telegramStatus,
+    refreshAdminStats,
+    refreshTelegramStatus,
+    syncCatalogToTelegram,
+    createContent,
+    updateContent,
+    deleteContent,
+    toggleFeatured,
+  } = useCatalog();
+
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const [authorized, setAuthorized] = useState(false);
+
+  // Telegram setup & video upload state
+  const [tgSetupOpen, setTgSetupOpen] = useState(false);
+  const [tgAuthStep, setTgAuthStep] = useState<'phone' | 'code' | '2fa' | 'session'>('phone');
+  const [tgPhone, setTgPhone] = useState('');
+  const [tgPhoneCodeHash, setTgPhoneCodeHash] = useState('');
+  const [tgSessionTmp, setTgSessionTmp] = useState('');
+  const [tgCode, setTgCode] = useState('');
+  const [tgPassword2fa, setTgPassword2fa] = useState('');
+  const [tgPasteSession, setTgPasteSession] = useState('');
+  const [tgAuthBusy, setTgAuthBusy] = useState(false);
+  const [tgDialogs, setTgDialogs] = useState<Array<{ id: string; title: string; type: string }>>([]);
+  const [tgSyncing, setTgSyncing] = useState(false);
+  const [videoUploadProgress, setVideoUploadProgress] = useState<Record<string, number>>({});
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState<ContentFormInput>(EMPTY_FORM);
+  const [activeSeasonIdx, setActiveSeasonIdx] = useState(0);
+  const [uploadingThumb, setUploadingThumb] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Table filters
+  const [tableSearch, setTableSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'movie' | 'series'>('all');
+  const [yearFilter, setYearFilter] = useState<string>('all');
+  const [genreFilter, setGenreFilter] = useState<string>('all');
+  const [industryFilter, setIndustryFilter] = useState<string>('all');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const verifySession = async () => {
+      try {
+        const hasMemoryToken = Boolean(getAdminBearerToken());
+        const res = await fetch('/api/admin/status', {
+          credentials: 'include',
+          headers: getAdminRequestHeaders(),
+        });
+        const data = (await res.json()) as { authenticated?: boolean };
+        if (!active) return;
+        if (!data.authenticated && !hasMemoryToken) {
+          onNavigate('/admin-secret');
+          return;
+        }
+        setAuthorized(true);
+      } catch {
+        if (active) onNavigate('/admin-secret');
+      } finally {
+        if (active) setSessionChecked(true);
+      }
+    };
+    void verifySession();
+    return () => {
+      active = false;
+    };
+  }, [onNavigate]);
+
+  useEffect(() => {
+    if (authorized) {
+      void refreshAdminStats();
+    }
+  }, [authorized, refreshAdminStats]);
+
+  useEffect(() => {
+    if (!authorized || !telegramStatus?.connected) return;
+    let active = true;
+    const loadDialogs = async () => {
+      try {
+        const res = await fetch('/api/admin/tg/dialogs', {
+          credentials: 'include',
+          headers: getAdminRequestHeaders(),
+        });
+        if (res.ok && active) {
+          const data = (await res.json()) as {
+            dialogs?: Array<{ id: string; title: string; type: string }>;
+          };
+          if (Array.isArray(data.dialogs)) {
+            setTgDialogs(data.dialogs);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+    void loadDialogs();
+    return () => {
+      active = false;
+    };
+  }, [authorized, telegramStatus?.connected]);
+
+  const availableYears = useMemo(() => {
+    return Array.from(new Set(items.map((i) => i.year))).sort((a, b) => b - a);
+  }, [items]);
+
+  const availableIndustries = useMemo(() => {
+    const set = new Set<string>(INDUSTRY_OPTIONS);
+    for (const item of items) {
+      if (item.industry) set.add(item.industry);
+    }
+    return Array.from(set);
+  }, [items]);
+
+  const filteredRows = useMemo(() => {
+    const q = tableSearch.trim().toLowerCase();
+    return items.filter((item) => {
+      if (typeFilter !== 'all' && item.type !== typeFilter) return false;
+      if (yearFilter !== 'all' && String(item.year) !== yearFilter) return false;
+      if (genreFilter !== 'all' && !item.genre.includes(genreFilter)) return false;
+      if (industryFilter !== 'all' && item.industry !== industryFilter) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.language.toLowerCase().includes(q) ||
+        item.industry.toLowerCase().includes(q) ||
+        item.genre.some((g) => g.toLowerCase().includes(q))
+      );
+    });
+  }, [genreFilter, industryFilter, items, tableSearch, typeFilter, yearFilter]);
+
+  const totalViewsToday = useMemo(
+    () => items.reduce((acc, item) => acc + item.dailyViews, 0),
+    [items],
+  );
+  const featuredCount = useMemo(() => items.filter((i) => i.featured).length, [items]);
+
+  const compressThumbnailToDataUrl = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const objectUrl = URL.createObjectURL(file);
+      img.onload = () => {
+        try {
+          const maxWidth = 640;
+          const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+          const width = Math.max(1, Math.round(img.width * scale));
+          const height = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Canvas unavailable');
+          ctx.drawImage(img, 0, 0, width, height);
+
+          let out = canvas.toDataURL('image/webp', 0.82);
+          if (!out.startsWith('data:image/webp') || out.length > 220000) {
+            out = canvas.toDataURL('image/jpeg', 0.78);
+          }
+          if (out.length > 220000) {
+            out = canvas.toDataURL('image/jpeg', 0.58);
+          }
+          if (out.length > 245000) {
+            reject(new Error('Image is still too large after compression. Choose a smaller image or paste an image URL.'));
+            return;
+          }
+          resolve(out);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Failed to process image'));
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Failed to read image file'));
+      };
+      img.src = objectUrl;
+    });
+  };
+
+  const handleFileUpload = async (file: File) => {
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      toast.error('Please upload a PNG, JPEG, or WebP thumbnail image.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error('Image must be smaller than 10 MB.');
+      return;
+    }
+
+    setUploadingThumb(true);
+    try {
+      const compressedDataUrl = await compressThumbnailToDataUrl(file);
+      try {
+        const res = await fetch('/api/admin/upload-thumbnail', {
+          method: 'POST',
+          credentials: 'include',
+          headers: getAdminRequestHeaders(),
+          body: JSON.stringify({ dataUrl: compressedDataUrl }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { thumbnailUrl?: string; storedIn?: string };
+          if (data.thumbnailUrl) {
+            setForm((prev) => ({ ...prev, thumbnailUrl: data.thumbnailUrl! }));
+            toast.success(
+              data.storedIn === 'telegram'
+                ? 'Thumbnail uploaded to Telegram Storage'
+                : 'Thumbnail uploaded',
+            );
+            return;
+          }
+        }
+      } catch {
+        // Fall back to compressed inline dataUrl
+      }
+      setForm((prev) => ({ ...prev, thumbnailUrl: compressedDataUrl }));
+      toast.success('Thumbnail prepared');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to process thumbnail');
+    } finally {
+      setUploadingThumb(false);
+    }
+  };
+
+  const uploadVideoToTelegram = async (
+    file: File,
+    progressKey: string,
+    onDone: (streamUrl: string) => void,
+  ) => {
+    const CHUNK_SIZE = 4 * 1024 * 1024;
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    setVideoUploadProgress((p) => ({ ...p, [progressKey]: 1 }));
+
+    try {
+      const initRes = await fetch('/api/admin/tg/upload/init', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({
+          filename: file.name,
+          totalSize: file.size,
+          totalChunks,
+          mimeType: file.type || 'video/mp4',
+        }),
+      });
+      const initData = (await initRes.json()) as { upload_id?: string; detail?: string; error?: string };
+      if (!initRes.ok || !initData.upload_id) {
+        throw new Error(initData.error || initData.detail || 'Could not start Telegram upload.');
+      }
+
+      const uploadId = initData.upload_id;
+      for (let i = 0; i < totalChunks; i += 1) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const slice = file.slice(start, end);
+        const chunkRes = await fetch(
+          `/api/admin/tg/upload/chunk?upload_id=${encodeURIComponent(uploadId)}&chunk_index=${i}`,
+          {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Requested-With': 'StreamVault',
+              ...(getAdminBearerToken() ? { Authorization: `Bearer ${getAdminBearerToken()}` } : {}),
+            },
+            body: slice,
+          },
+        );
+        if (!chunkRes.ok) {
+          const errData = (await chunkRes.json().catch(() => ({}))) as { detail?: string; error?: string };
+          throw new Error(errData.error || errData.detail || `Chunk ${i + 1} upload failed.`);
+        }
+        const pct = Math.min(95, Math.round(((i + 1) / totalChunks) * 92));
+        setVideoUploadProgress((p) => ({ ...p, [progressKey]: pct }));
+      }
+
+      setVideoUploadProgress((p) => ({ ...p, [progressKey]: 97 }));
+      const finRes = await fetch('/api/admin/tg/upload/finalize', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({
+          uploadId,
+          caption: `SV_VIDEO:${file.name}`,
+        }),
+      });
+      const finData = (await finRes.json()) as { streamUrl?: string; error?: string; detail?: string };
+      if (!finRes.ok || !finData.streamUrl) {
+        throw new Error(finData.error || finData.detail || 'Finalize failed.');
+      }
+
+      onDone(finData.streamUrl);
+      toast.success(`Uploaded "${file.name}" to Telegram Storage`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Telegram video upload failed');
+    } finally {
+      setVideoUploadProgress((p) => {
+        const next = { ...p };
+        delete next[progressKey];
+        return next;
+      });
+    }
+  };
+
+  const handleTgSendCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTgAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/tg/auth/send-code', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({ phone: tgPhone.trim() }),
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        phone_code_hash?: string;
+        session_string?: string;
+        detail?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.phone_code_hash) {
+        throw new Error(data.error || data.detail || 'Failed to send Telegram code');
+      }
+      setTgPhoneCodeHash(data.phone_code_hash);
+      setTgSessionTmp(data.session_string || '');
+      setTgAuthStep('code');
+      toast.success('OTP sent to your Telegram app');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to send OTP');
+    } finally {
+      setTgAuthBusy(false);
+    }
+  };
+
+  const handleTgVerifyCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTgAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/tg/auth/verify-code', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({
+          phone: tgPhone.trim(),
+          phone_code_hash: tgPhoneCodeHash,
+          code: tgCode.trim(),
+          session_string: tgSessionTmp,
+        }),
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        needs_password?: boolean;
+        session_string?: string;
+        detail?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || data.detail || 'Code verification failed');
+      }
+      if (data.needs_password) {
+        setTgSessionTmp(data.session_string || tgSessionTmp);
+        setTgAuthStep('2fa');
+        toast.info('Enter your Telegram 2FA password');
+        return;
+      }
+      setTgSetupOpen(false);
+      await refreshTelegramStatus();
+      toast.success('Telegram Storage linked & synced!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Verification failed');
+    } finally {
+      setTgAuthBusy(false);
+    }
+  };
+
+  const handleTgVerify2fa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTgAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/tg/auth/verify-2fa', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({
+          session_string: tgSessionTmp,
+          password: tgPassword2fa,
+        }),
+      });
+      const data = (await res.json()) as { success?: boolean; detail?: string; error?: string };
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || data.detail || 'Wrong 2FA password');
+      }
+      setTgSetupOpen(false);
+      await refreshTelegramStatus();
+      toast.success('Telegram Storage linked & synced!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '2FA verification failed');
+    } finally {
+      setTgAuthBusy(false);
+    }
+  };
+
+  const handleTgSetSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTgAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/tg/auth/set-session', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({ session_string: tgPasteSession.trim() }),
+      });
+      const data = (await res.json()) as { ok?: boolean; detail?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || data.detail || 'Invalid session string');
+      }
+      setTgSetupOpen(false);
+      await refreshTelegramStatus();
+      toast.success('Telegram session linked!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to link session');
+    } finally {
+      setTgAuthBusy(false);
+    }
+  };
+
+  const handleTargetChatChange = async (nextTarget: string) => {
+    try {
+      const res = await fetch('/api/admin/tg/target', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({ target_chat: nextTarget }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+        throw new Error(data.error || data.detail || 'Could not switch storage channel');
+      }
+      await refreshTelegramStatus();
+      toast.success('Updated Telegram storage channel');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to update target chat');
+    }
+  };
+
+  const toggleGenreChip = (genre: string) => {
+    setForm((prev) => {
+      const exists = prev.genre.includes(genre);
+      if (exists) {
+        if (prev.genre.length === 1) return prev;
+        return { ...prev, genre: prev.genre.filter((g) => g !== genre) };
+      }
+      if (prev.genre.length >= 8) {
+        toast.info('Maximum 8 genres per title');
+        return prev;
+      }
+      return { ...prev, genre: [...prev.genre, genre] };
+    });
+  };
+
+  const syncSeasonsIntoForm = (nextSeasons: SeriesSeason[]) => {
+    const firstStreamUrl =
+      nextSeasons.find((s) => s.episodes.some((ep) => ep.streamUrl.trim()))
+        ?.episodes.find((ep) => ep.streamUrl.trim())
+        ?.streamUrl.trim() ?? '';
+    setForm((prev) => ({
+      ...prev,
+      seasons: nextSeasons,
+      duration: summarizeSeriesDuration(nextSeasons),
+      streamUrl: firstStreamUrl,
+    }));
+  };
+
+  const handleContentTypeChange = (nextType: 'movie' | 'series') => {
+    if (nextType === form.type) return;
+    if (nextType === 'series') {
+      const nextSeasons =
+        form.seasons && form.seasons.length > 0
+          ? form.seasons
+          : createDefaultSeasons(form.streamUrl, form.duration);
+      setActiveSeasonIdx(0);
+      setForm((prev) => ({
+        ...prev,
+        type: 'series',
+        seasons: nextSeasons,
+        duration: summarizeSeriesDuration(nextSeasons),
+        streamUrl: nextSeasons[0]?.episodes[0]?.streamUrl ?? prev.streamUrl,
+      }));
+      return;
+    }
+
+    const firstEpUrl = form.seasons?.[0]?.episodes?.[0]?.streamUrl || form.streamUrl;
+    setForm((prev) => ({
+      ...prev,
+      type: 'movie',
+      seasons: undefined,
+      duration: /season|ep/i.test(prev.duration) ? '' : prev.duration,
+      streamUrl: firstEpUrl,
+    }));
+  };
+
+  const handleAddSeason = () => {
+    const current = form.seasons && form.seasons.length > 0 ? form.seasons : createDefaultSeasons();
+    if (current.length >= 30) {
+      toast.info('Maximum 30 seasons per series');
+      return;
+    }
+    const nextNum = current.length + 1;
+    const nextSeasons: SeriesSeason[] = [
+      ...current,
+      {
+        seasonNumber: nextNum,
+        title: `Season ${nextNum}`,
+        episodes: [
+          {
+            id: createEpisodeId(nextNum, 1),
+            episodeNumber: 1,
+            title: 'Episode 1',
+            duration: '45m',
+            streamUrl: '',
+          },
+        ],
+      },
+    ];
+    syncSeasonsIntoForm(nextSeasons);
+    setActiveSeasonIdx(nextSeasons.length - 1);
+  };
+
+  const handleRemoveSeason = (seasonIdx: number) => {
+    const current = form.seasons ?? [];
+    if (current.length <= 1) return;
+    const nextSeasons = current
+      .filter((_, idx) => idx !== seasonIdx)
+      .map((s, idx) => ({
+        ...s,
+        seasonNumber: idx + 1,
+        title: s.title === `Season ${s.seasonNumber}` ? `Season ${idx + 1}` : s.title,
+      }));
+    syncSeasonsIntoForm(nextSeasons);
+    setActiveSeasonIdx((prev) => Math.max(0, Math.min(prev, nextSeasons.length - 1)));
+  };
+
+  const handleSeasonTitleChange = (seasonIdx: number, title: string) => {
+    const current = form.seasons ?? [];
+    const nextSeasons = current.map((s, idx) => (idx === seasonIdx ? { ...s, title } : s));
+    syncSeasonsIntoForm(nextSeasons);
+  };
+
+  const handleAddEpisode = (seasonIdx: number) => {
+    const current = form.seasons ?? [];
+    const target = current[seasonIdx];
+    if (!target) return;
+    if (target.episodes.length >= 100) {
+      toast.info('Maximum 100 episodes per season');
+      return;
+    }
+    const nextEpNum = target.episodes.length + 1;
+    const prevDuration = target.episodes[target.episodes.length - 1]?.duration || '45m';
+    const nextSeasons = current.map((s, idx) =>
+      idx === seasonIdx
+        ? {
+            ...s,
+            episodes: [
+              ...s.episodes,
+              {
+                id: createEpisodeId(s.seasonNumber, nextEpNum),
+                episodeNumber: nextEpNum,
+                title: `Episode ${nextEpNum}`,
+                duration: prevDuration,
+                streamUrl: '',
+              },
+            ],
+          }
+        : s,
+    );
+    syncSeasonsIntoForm(nextSeasons);
+  };
+
+  const handleRemoveEpisode = (seasonIdx: number, epIdx: number) => {
+    const current = form.seasons ?? [];
+    const target = current[seasonIdx];
+    if (!target || target.episodes.length <= 1) return;
+    const nextSeasons = current.map((s, idx) => {
+      if (idx !== seasonIdx) return s;
+      const renumbered = s.episodes
+        .filter((_, i) => i !== epIdx)
+        .map((ep, i) => ({
+          ...ep,
+          episodeNumber: i + 1,
+        }));
+      return { ...s, episodes: renumbered };
+    });
+    syncSeasonsIntoForm(nextSeasons);
+  };
+
+  const handleEpisodeChange = (
+    seasonIdx: number,
+    epIdx: number,
+    patch: Partial<SeriesEpisode>,
+  ) => {
+    const current = form.seasons ?? [];
+    const nextSeasons = current.map((s, idx) => {
+      if (idx !== seasonIdx) return s;
+      return {
+        ...s,
+        episodes: s.episodes.map((ep, i) => (i === epIdx ? { ...ep, ...patch } : ep)),
+      };
+    });
+    syncSeasonsIntoForm(nextSeasons);
+  };
+
+  const handleSubmitForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload: ContentFormInput =
+      form.type === 'series'
+        ? (() => {
+            const seasons =
+              form.seasons && form.seasons.length > 0
+                ? form.seasons
+                : createDefaultSeasons(form.streamUrl, form.duration);
+            return {
+              ...form,
+              seasons,
+              duration: summarizeSeriesDuration(seasons),
+              streamUrl:
+                seasons
+                  .find((s) => s.episodes.some((ep) => ep.streamUrl.trim()))
+                  ?.episodes.find((ep) => ep.streamUrl.trim())
+                  ?.streamUrl.trim() || form.streamUrl,
+            };
+          })()
+        : { ...form, seasons: undefined };
+
+    const localErr = validateContentInput(payload);
+    if (localErr) {
+      toast.error(localErr);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      if (editingId) {
+        const result = await updateContent(editingId, payload);
+        toast.success(
+          result.persistedToCloud
+            ? `Updated "${payload.title}" in Telegram Storage & live catalog`
+            : `Updated "${payload.title}" in local server cache`,
+        );
+        setEditingId(null);
+      } else {
+        const result = await createContent(payload);
+        toast.success(
+          result.persistedToCloud
+            ? `Published "${payload.title}" to Telegram Storage & all StreamVault users`
+            : `Published "${payload.title}" locally (link Telegram Storage above for cloud persistence)`,
+        );
+      }
+      setForm(EMPTY_FORM);
+      setActiveSeasonIdx(0);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save title');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const startEdit = (item: ContentItem) => {
+    setEditingId(item.id);
+    const editSeasons =
+      item.type === 'series'
+        ? item.seasons && item.seasons.length > 0
+          ? item.seasons.map((s) => ({
+              ...s,
+              episodes: s.episodes.map((ep) => ({ ...ep })),
+            }))
+          : createDefaultSeasons(item.streamUrl, item.duration)
+        : undefined;
+    setActiveSeasonIdx(0);
+    setForm({
+      title: item.title,
+      type: item.type,
+      year: item.year,
+      imdb: item.imdb,
+      duration:
+        item.type === 'series' && editSeasons ? summarizeSeriesDuration(editSeasons) : item.duration,
+      genre: item.genre,
+      language: item.language,
+      industry: item.industry || inferIndustryFromLanguage(item.language),
+      description: item.description,
+      thumbnailUrl: item.thumbnailUrl,
+      streamUrl: item.streamUrl,
+      seasons: editSeasons,
+      featured: item.featured,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleDelete = async (item: ContentItem) => {
+    try {
+      await deleteContent(item.id);
+      toast.success(`Deleted "${item.title}"`);
+      setConfirmDeleteId(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Delete failed');
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    setAdminBearerToken(null);
+    await fetch('/api/admin/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAdminRequestHeaders(),
+    });
+    toast.success('Admin session locked');
+    onNavigate('/');
+  };
+
+  if (!sessionChecked || !authorized) {
+    return (
+      <main className="min-h-screen bg-[#09090b] flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-[#E50914] border-t-transparent animate-spin" />
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen bg-[#09090b] text-zinc-100 pb-20">
+      <header className="sticky top-0 z-30 border-b border-zinc-800 bg-[#09090b]/95 backdrop-blur-md">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="inline-block w-2 h-5 rounded-sm bg-[#E50914] shrink-0" aria-hidden="true" />
+            <h1 className="font-display text-base sm:text-xl font-bold text-white whitespace-nowrap">
+              StreamVault <span className="hidden sm:inline text-zinc-400 font-medium">Admin</span>
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('/')}
+              className="px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">View Catalog</span>
+              <span className="sm:hidden">Catalog</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleAdminLogout()}
+              className="px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-300 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Lock Session</span>
+              <span className="sm:hidden">Lock</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 pt-8 space-y-8">
+        {/* Telegram Storage Backend Status Banner */}
+        {telegramStatus?.connected ? (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm text-emerald-200">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                Telegram Backend connected
+                {telegramStatus.user?.first_name ? ` (${telegramStatus.user.first_name})` : ''} — catalog, users, thumbnails, and videos store in Telegram.
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {tgDialogs.length > 0 && (
+                <select
+                  value={telegramStatus.target_chat || 'me'}
+                  onChange={(e) => void handleTargetChatChange(e.target.value)}
+                  aria-label="Telegram storage channel"
+                  className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-emerald-500/30 text-xs text-emerald-100"
+                >
+                  {tgDialogs.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                disabled={tgSyncing}
+                onClick={async () => {
+                  setTgSyncing(true);
+                  const ok = await syncCatalogToTelegram();
+                  setTgSyncing(false);
+                  toast[ok ? 'success' : 'error'](
+                    ok ? 'Synced catalog to Telegram Storage' : 'Telegram sync failed',
+                  );
+                }}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {tgSyncing ? 'Syncing...' : 'Sync Now'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-3 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs sm:text-sm text-amber-200 leading-relaxed">
+                <strong>
+                  {telegramStatus && !telegramStatus.backendReachable
+                    ? 'Telegram Backend Unreachable:'
+                    : 'Link Telegram Storage:'}
+                </strong>{' '}
+                {telegramStatus && !telegramStatus.backendReachable
+                  ? `Start your Python server at ${telegramStatus.telegramBackendUrl || 'http://127.0.0.1:8000'} to persist catalog & stream files via Telegram.`
+                  : 'Connect your admin Telegram account once so all movies, series, and user watchlists store permanently in Telegram.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setTgSetupOpen((v) => !v)}
+                className="px-3.5 py-2 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold shrink-0 cursor-pointer"
+              >
+                {tgSetupOpen ? 'Close Setup' : 'Link Telegram Account'}
+              </button>
+            </div>
+
+            {tgSetupOpen && (
+              <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-4 space-y-4">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTgAuthStep('phone')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                      tgAuthStep !== 'session'
+                        ? 'bg-[#E50914] text-white'
+                        : 'bg-zinc-900 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Phone OTP Login
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTgAuthStep('session')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                      tgAuthStep === 'session'
+                        ? 'bg-[#E50914] text-white'
+                        : 'bg-zinc-900 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Paste StringSession
+                  </button>
+                </div>
+
+                {tgAuthStep === 'phone' && (
+                  <form onSubmit={handleTgSendCode} className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="tel"
+                      required
+                      value={tgPhone}
+                      onChange={(e) => setTgPhone(e.target.value)}
+                      placeholder="+919876543210"
+                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={tgAuthBusy}
+                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {tgAuthBusy ? 'Sending...' : 'Send Telegram Code'}
+                    </button>
+                  </form>
+                )}
+
+                {tgAuthStep === 'code' && (
+                  <form onSubmit={handleTgVerifyCode} className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={tgCode}
+                      onChange={(e) => setTgCode(e.target.value)}
+                      placeholder="Enter OTP code from Telegram"
+                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={tgAuthBusy}
+                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {tgAuthBusy ? 'Verifying...' : 'Verify Code'}
+                    </button>
+                  </form>
+                )}
+
+                {tgAuthStep === '2fa' && (
+                  <form onSubmit={handleTgVerify2fa} className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="password"
+                      required
+                      value={tgPassword2fa}
+                      onChange={(e) => setTgPassword2fa(e.target.value)}
+                      placeholder="Telegram 2FA Password"
+                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={tgAuthBusy}
+                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {tgAuthBusy ? 'Verifying...' : 'Unlock 2FA'}
+                    </button>
+                  </form>
+                )}
+
+                {tgAuthStep === 'session' && (
+                  <form onSubmit={handleTgSetSession} className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={tgPasteSession}
+                      onChange={(e) => setTgPasteSession(e.target.value)}
+                      placeholder="Paste Telethon StringSession"
+                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={tgAuthBusy}
+                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {tgAuthBusy ? 'Linking...' : 'Save Session'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* KPI Stats Row */}
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-4" aria-label="Platform metrics">
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-1">
+            <p className="text-xs text-zinc-400">Total Titles</p>
+            <p className="font-display text-2xl sm:text-3xl font-bold text-white font-mono-tabular">
+              {items.length}
+            </p>
+          </div>
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-1">
+            <p className="text-xs text-zinc-400">Registered Users</p>
+            <p className="font-display text-2xl sm:text-3xl font-bold text-white font-mono-tabular">
+              {totalUsersCount}
+            </p>
+          </div>
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-1">
+            <p className="text-xs text-zinc-400">Total Views Today</p>
+            <p className="font-display text-2xl sm:text-3xl font-bold text-white font-mono-tabular">
+              {totalViewsToday.toLocaleString()}
+            </p>
+          </div>
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-1">
+            <p className="text-xs text-zinc-400">Featured in Hero</p>
+            <p className="font-display text-2xl sm:text-3xl font-bold text-white font-mono-tabular">
+              {featuredCount}
+            </p>
+          </div>
+        </section>
+
+        {/* Add / Edit Content Form */}
+        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 sm:p-8 space-y-6">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h2 className="font-display text-xl font-bold text-white">
+                {editingId ? 'Edit Catalog Title' : 'Publish New Content'}
+              </h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Uploads immediately go live for all viewers and auto-organize into Industry, Latest, Release Year, Top Rated, and Genre rows.
+              </p>
+            </div>
+            {editingId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingId(null);
+                  setForm(EMPTY_FORM);
+                }}
+                className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:text-white cursor-pointer shrink-0"
+              >
+                Cancel Edit
+              </button>
+            )}
+          </div>
+
+          <form onSubmit={handleSubmitForm} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="lg:col-span-2 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label htmlFor="title-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    Title
+                  </label>
+                  <input
+                    id="title-input"
+                    type="text"
+                    required
+                    value={form.title}
+                    onChange={(e) => setForm((p) => ({ ...p, title: e.target.value }))}
+                    placeholder="Enter movie or series title"
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                  />
+                </div>
+
+                <div>
+                  <span className="block text-xs font-medium text-zinc-300 mb-1.5">Content Type</span>
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-zinc-950 border border-zinc-800">
+                    {(['movie', 'series'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => handleContentTypeChange(t)}
+                        className={`py-2 rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
+                          form.type === t ? 'bg-[#E50914] text-white' : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <div>
+                  <label htmlFor="year-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    Year
+                  </label>
+                  <input
+                    id="year-input"
+                    type="number"
+                    min={1900}
+                    max={2100}
+                    required
+                    value={form.year}
+                    onChange={(e) => setForm((p) => ({ ...p, year: Number(e.target.value) }))}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-zinc-600"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="imdb-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    IMDb Rating
+                  </label>
+                  <input
+                    id="imdb-input"
+                    type="number"
+                    min={0}
+                    max={10}
+                    step={0.1}
+                    required
+                    value={form.imdb}
+                    onChange={(e) => setForm((p) => ({ ...p, imdb: Number(e.target.value) }))}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-zinc-600"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="duration-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    {form.type === 'series' ? 'Series Summary' : 'Duration'}
+                  </label>
+                  <input
+                    id="duration-input"
+                    type="text"
+                    required
+                    readOnly={form.type === 'series'}
+                    value={form.duration}
+                    onChange={(e) => setForm((p) => ({ ...p, duration: e.target.value }))}
+                    placeholder={form.type === 'movie' ? '2h 15m' : '1 Season · 1 Ep'}
+                    className={`w-full px-3.5 py-2.5 rounded-lg border border-zinc-800 text-sm focus:outline-none ${
+                      form.type === 'series'
+                        ? 'bg-zinc-900/70 text-amber-300 font-medium cursor-default'
+                        : 'bg-zinc-950 text-white placeholder-zinc-500 focus:border-zinc-600'
+                    }`}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="language-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    Language
+                  </label>
+                  <input
+                    id="language-input"
+                    type="text"
+                    required
+                    value={form.language}
+                    onChange={(e) => {
+                      const nextLang = e.target.value;
+                      setForm((p) => ({
+                        ...p,
+                        language: nextLang,
+                      }));
+                    }}
+                    placeholder="Tamil, Telugu, English..."
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="block text-xs font-medium text-zinc-300">
+                    Film Industry (Auto-organized on Home)
+                  </span>
+                  <input
+                    type="text"
+                    value={form.industry}
+                    onChange={(e) => setForm((p) => ({ ...p, industry: e.target.value }))}
+                    placeholder="Or enter custom industry"
+                    aria-label="Custom industry"
+                    className="w-44 px-2.5 py-1 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {INDUSTRY_OPTIONS.map((ind) => {
+                    const selected = form.industry === ind;
+                    return (
+                      <button
+                        key={ind}
+                        type="button"
+                        onClick={() => setForm((p) => ({ ...p, industry: ind }))}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-[#E50914] border-[#E50914] text-white'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {ind}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-zinc-300 mb-2">
+                  Genres (Select 1–8)
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {GENRE_OPTIONS.map((g) => {
+                    const selected = form.genre.includes(g);
+                    return (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => toggleGenreChip(g)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-[#E50914] border-[#E50914] text-white'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {g}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {form.type === 'movie' ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="stream-url-input" className="block text-xs font-medium text-zinc-300">
+                      Stream URL (.m3u8, .mp4, or upload to Telegram)
+                    </label>
+                    <label className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer">
+                      <Upload className="w-3 h-3 text-[#E50914]" />
+                      {videoUploadProgress.movie !== undefined
+                        ? `Uploading ${videoUploadProgress.movie}%`
+                        : 'Upload Video to Telegram'}
+                      <input
+                        type="file"
+                        accept="video/*,.mkv,.mp4,.webm,.m4v"
+                        className="sr-only"
+                        disabled={videoUploadProgress.movie !== undefined}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            void uploadVideoToTelegram(file, 'movie', (url) =>
+                              setForm((p) => ({ ...p, streamUrl: url })),
+                            );
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <input
+                    id="stream-url-input"
+                    type="text"
+                    required
+                    value={form.streamUrl}
+                    onChange={(e) => setForm((p) => ({ ...p, streamUrl: e.target.value }))}
+                    placeholder="https://example.com/streams/master.m3u8 or /api/tg/stream/123"
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                  />
+                </div>
+              ) : (
+                (() => {
+                  const seasons =
+                    form.seasons && form.seasons.length > 0 ? form.seasons : createDefaultSeasons();
+                  const safeSeasonIdx = Math.min(activeSeasonIdx, seasons.length - 1);
+                  const activeSeason = seasons[safeSeasonIdx];
+                  return (
+                    <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-4 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Layers className="w-4 h-4 text-amber-400 shrink-0" />
+                          <span className="text-xs sm:text-sm font-semibold text-white">
+                            Seasons &amp; Episodes
+                          </span>
+                          <span className="text-xs text-zinc-400 font-mono-tabular">
+                            ({summarizeSeriesDuration(seasons)})
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleAddSeason}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5 text-[#E50914]" />
+                          Add Season
+                        </button>
+                      </div>
+
+                      {/* Season Tabs */}
+                      <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                        {seasons.map((season, sIdx) => (
+                          <button
+                            key={season.seasonNumber}
+                            type="button"
+                            onClick={() => setActiveSeasonIdx(sIdx)}
+                            className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                              sIdx === safeSeasonIdx
+                                ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
+                                : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                            }`}
+                          >
+                            {season.title.trim() || `Season ${season.seasonNumber}`} ({season.episodes.length})
+                          </button>
+                        ))}
+                      </div>
+
+                      {activeSeason && (
+                        <div className="space-y-3 pt-1">
+                          <div className="flex items-center gap-2">
+                            <div className="flex-1">
+                              <label
+                                htmlFor={`season-title-${safeSeasonIdx}`}
+                                className="block text-[11px] font-medium text-zinc-400 mb-1"
+                              >
+                                Season {activeSeason.seasonNumber} Name
+                              </label>
+                              <input
+                                id={`season-title-${safeSeasonIdx}`}
+                                type="text"
+                                required
+                                value={activeSeason.title}
+                                onChange={(e) => handleSeasonTitleChange(safeSeasonIdx, e.target.value)}
+                                placeholder={`Season ${activeSeason.seasonNumber}`}
+                                className="w-full px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                              />
+                            </div>
+                            {seasons.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveSeason(safeSeasonIdx)}
+                                aria-label={`Delete ${activeSeason.title}`}
+                                className="mt-5 min-h-[38px] px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-red-950/50 hover:border-red-800/70 text-xs text-zinc-300 hover:text-red-300 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">Remove Season</span>
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="space-y-2.5">
+                            {activeSeason.episodes.map((ep, epIdx) => (
+                              <div
+                                key={ep.id}
+                                className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 p-3 space-y-2.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-amber-400 font-mono-tabular">
+                                    Season {activeSeason.seasonNumber} · Episode {ep.episodeNumber}
+                                  </span>
+                                  {activeSeason.episodes.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveEpisode(safeSeasonIdx, epIdx)}
+                                      aria-label={`Delete Episode ${ep.episodeNumber}`}
+                                      className="p-1.5 rounded-md text-zinc-400 hover:text-red-400 hover:bg-zinc-800 cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                                  <div className="sm:col-span-2">
+                                    <label className="block text-[11px] text-zinc-400 mb-1">
+                                      Episode Title
+                                    </label>
+                                    <input
+                                      type="text"
+                                      required
+                                      value={ep.title}
+                                      onChange={(e) =>
+                                        handleEpisodeChange(safeSeasonIdx, epIdx, { title: e.target.value })
+                                      }
+                                      placeholder={`Episode ${ep.episodeNumber}`}
+                                      className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[11px] text-zinc-400 mb-1">
+                                      Episode Duration
+                                    </label>
+                                    <input
+                                      type="text"
+                                      required
+                                      value={ep.duration}
+                                      onChange={(e) =>
+                                        handleEpisodeChange(safeSeasonIdx, epIdx, { duration: e.target.value })
+                                      }
+                                      placeholder="42m"
+                                      className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <div className="flex items-center justify-between gap-2 mb-1">
+                                    <label className="block text-[11px] text-zinc-400">
+                                      Episode Stream URL (.m3u8, .mp4, or upload to Telegram)
+                                    </label>
+                                    <label className="px-2 py-0.5 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer">
+                                      <Upload className="w-3 h-3 text-[#E50914]" />
+                                      {videoUploadProgress[`ep-${ep.id}`] !== undefined
+                                        ? `${videoUploadProgress[`ep-${ep.id}`]}%`
+                                        : 'Upload Video'}
+                                      <input
+                                        type="file"
+                                        accept="video/*,.mkv,.mp4,.webm,.m4v"
+                                        className="sr-only"
+                                        disabled={videoUploadProgress[`ep-${ep.id}`] !== undefined}
+                                        onChange={(e) => {
+                                          const file = e.target.files?.[0];
+                                          if (file) {
+                                            void uploadVideoToTelegram(file, `ep-${ep.id}`, (url) =>
+                                              handleEpisodeChange(safeSeasonIdx, epIdx, { streamUrl: url }),
+                                            );
+                                          }
+                                          e.target.value = '';
+                                        }}
+                                      />
+                                    </label>
+                                  </div>
+                                  <input
+                                    type="text"
+                                    required
+                                    value={ep.streamUrl}
+                                    onChange={(e) =>
+                                      handleEpisodeChange(safeSeasonIdx, epIdx, { streamUrl: e.target.value })
+                                    }
+                                    placeholder="https://example.com/streams/s1e1.m3u8 or /api/tg/stream/123"
+                                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleAddEpisode(safeSeasonIdx)}
+                            className="w-full min-h-[42px] py-2 px-3 rounded-lg border border-dashed border-zinc-700 hover:border-zinc-500 bg-zinc-900/40 hover:bg-zinc-900 text-xs font-medium text-zinc-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5 text-[#E50914]" />
+                            Add Episode to {activeSeason.title.trim() || `Season ${activeSeason.seasonNumber}`}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              )}
+
+              <div>
+                <label htmlFor="description-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Synopsis
+                </label>
+                <textarea
+                  id="description-input"
+                  required
+                  rows={3}
+                  value={form.description}
+                  onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
+                  placeholder="Write a concise editorial synopsis..."
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <span className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  Thumbnail (16:9)
+                </span>
+                <label
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragActive(false);
+                    const file = e.dataTransfer.files?.[0];
+                    if (file) void handleFileUpload(file);
+                  }}
+                  className={`block aspect-video rounded-xl border-2 border-dashed overflow-hidden cursor-pointer transition-colors relative ${
+                    dragActive
+                      ? 'border-[#E50914] bg-[#E50914]/10'
+                      : 'border-zinc-700 bg-zinc-950 hover:border-zinc-500'
+                  }`}
+                >
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void handleFileUpload(file);
+                    }}
+                  />
+                  {form.thumbnailUrl ? (
+                    <MediaThumbnail
+                      src={form.thumbnailUrl}
+                      alt="Thumbnail preview"
+                      title={form.title || 'Preview'}
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center space-y-2">
+                      <ImagePlus className="w-7 h-7 text-zinc-500" />
+                      <p className="text-xs font-medium text-zinc-300">
+                        {uploadingThumb ? 'Uploading image...' : 'Drag & drop PNG/JPG/WebP or tap to upload'}
+                      </p>
+                    </div>
+                  )}
+                </label>
+              </div>
+
+              <div>
+                <label htmlFor="thumb-url-input" className="block text-xs font-medium text-zinc-400 mb-1">
+                  Or paste Thumbnail URL
+                </label>
+                <input
+                  id="thumb-url-input"
+                  type="text"
+                  value={form.thumbnailUrl}
+                  onChange={(e) => setForm((p) => ({ ...p, thumbnailUrl: e.target.value }))}
+                  placeholder="/uploads/... or https://..."
+                  className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                />
+              </div>
+
+              <label className="flex items-center gap-2.5 p-3 rounded-lg border border-zinc-800 bg-zinc-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.featured}
+                  onChange={(e) => setForm((p) => ({ ...p, featured: e.target.checked }))}
+                  className="w-4 h-4 accent-[#E50914]"
+                />
+                <span className="text-xs font-medium text-zinc-200">
+                  Feature in rotating Hero Banner
+                </span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={submitting || uploadingThumb}
+                className="w-full py-3 px-4 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Upload className="w-4 h-4" />
+                {submitting ? 'Publishing...' : editingId ? 'Save Changes' : 'Upload to Catalog'}
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Content Catalog Management Table */}
+        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 overflow-hidden">
+          <div className="p-5 sm:p-6 border-b border-zinc-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <h2 className="font-display text-lg font-bold text-white">Catalog Library</h2>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={tableSearch}
+                  onChange={(e) => setTableSearch(e.target.value)}
+                  placeholder="Search catalog..."
+                  className="pl-9 pr-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                />
+              </div>
+
+              <select
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value as 'all' | 'movie' | 'series')}
+                aria-label="Filter by type"
+                className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
+              >
+                <option value="all">All Types</option>
+                <option value="movie">Movies</option>
+                <option value="series">Series</option>
+              </select>
+
+              <select
+                value={yearFilter}
+                onChange={(e) => setYearFilter(e.target.value)}
+                aria-label="Filter by year"
+                className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
+              >
+                <option value="all">All Years</option>
+                {availableYears.map((y) => (
+                  <option key={y} value={String(y)}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={genreFilter}
+                onChange={(e) => setGenreFilter(e.target.value)}
+                aria-label="Filter by genre"
+                className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
+              >
+                <option value="all">All Genres</option>
+                {GENRE_OPTIONS.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={industryFilter}
+                onChange={(e) => setIndustryFilter(e.target.value)}
+                aria-label="Filter by industry"
+                className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
+              >
+                <option value="all">All Industries</option>
+                {availableIndustries.map((ind) => (
+                  <option key={ind} value={ind}>
+                    {ind}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-zinc-800 text-xs font-medium text-zinc-400">
+                  <th className="py-3.5 px-5">Title</th>
+                  <th className="py-3.5 px-3">Type</th>
+                  <th className="py-3.5 px-3 text-right">Year</th>
+                  <th className="py-3.5 px-3 text-right">IMDb</th>
+                  <th className="py-3.5 px-3 text-right">Views</th>
+                  <th className="py-3.5 px-3 text-right">Today</th>
+                  <th className="py-3.5 px-3 text-center">Hero</th>
+                  <th className="py-3.5 px-5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/70 text-sm">
+                {filteredRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-12 text-center text-sm text-zinc-400">
+                      <Film className="w-6 h-6 text-zinc-600 mx-auto mb-2" />
+                      {items.length === 0
+                        ? 'No titles published yet. Upload your first movie or series above.'
+                        : 'No titles match the current filters.'}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRows.map((item) => (
+                    <tr key={item.id} className="hover:bg-zinc-900/70 transition-colors">
+                      <td className="py-3 px-5">
+                        <div className="flex items-center gap-3 min-w-[200px]">
+                          <div className="w-16 aspect-video rounded overflow-hidden bg-zinc-950 border border-zinc-800 shrink-0">
+                            <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-medium text-zinc-100 truncate">{item.title}</p>
+                            <p className="text-xs text-zinc-400 truncate">
+                              {item.industry} · {item.genre.slice(0, 2).join(' · ')}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-xs">
+                        <span
+                          className={`font-semibold ${
+                            item.type === 'series' ? 'text-amber-400' : 'text-zinc-200'
+                          }`}
+                        >
+                          {item.type === 'series' ? 'Series' : 'Movie'}
+                        </span>
+                        <span className="block text-[11px] text-zinc-400 whitespace-nowrap">
+                          {item.type === 'series'
+                            ? summarizeSeriesDuration(item.seasons)
+                            : item.duration}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-xs text-right font-mono-tabular text-zinc-300">
+                        {item.year}
+                      </td>
+                      <td className="py-3 px-3 text-xs text-right font-mono-tabular text-amber-400">
+                        <span className="inline-flex items-center gap-1">
+                          <Star className="w-3 h-3 fill-amber-400" />
+                          {item.imdb.toFixed(1)}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3 text-xs text-right font-mono-tabular text-zinc-300">
+                        {item.views.toLocaleString()}
+                      </td>
+                      <td className="py-3 px-3 text-xs text-right font-mono-tabular text-zinc-300">
+                        {item.dailyViews.toLocaleString()}
+                      </td>
+                      <td className="py-3 px-3 text-center">
+                        <button
+                          type="button"
+                          onClick={() => void toggleFeatured(item)}
+                          title={item.featured ? 'Remove from Hero Banner' : 'Feature in Hero Banner'}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
+                            item.featured
+                              ? 'bg-[#E50914]/15 border-[#E50914]/40 text-[#E50914]'
+                              : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {item.featured ? (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Featured
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="w-3.5 h-3.5" />
+                              Feature
+                            </>
+                          )}
+                        </button>
+                      </td>
+                      <td className="py-3 px-5 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onNavigate(`/watch/${item.id}`)}
+                            aria-label={`Preview ${item.title}`}
+                            className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            <ExternalLink className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEdit(item)}
+                            aria-label={`Edit ${item.title}`}
+                            className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                          {confirmDeleteId === item.id ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleDelete(item)}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold cursor-pointer"
+                            >
+                              Confirm
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(item.id)}
+                              aria-label={`Delete ${item.title}`}
+                              className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-red-400 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+  );
+}

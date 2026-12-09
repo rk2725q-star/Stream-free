@@ -1,0 +1,176 @@
+import type { SeriesSeason } from '../types/streamvault';
+
+// Validation constants synchronized across frontend and Telegram-backed server
+export const VALIDATION_RULES = {
+  TITLE_MIN: 1,
+  TITLE_MAX: 160,
+  DURATION_MIN: 1,
+  DURATION_MAX: 60,
+  LANGUAGE_MIN: 1,
+  LANGUAGE_MAX: 40,
+  INDUSTRY_MIN: 1,
+  INDUSTRY_MAX: 60,
+  DESCRIPTION_MIN: 1,
+  DESCRIPTION_MAX: 2000,
+  GENRE_MAX_ITEMS: 8,
+  GENRE_ITEM_MAX: 40,
+  SEASONS_MAX: 30,
+  SEASON_TITLE_MAX: 80,
+  EPISODES_PER_SEASON_MAX: 100,
+  EPISODE_DURATION_MAX: 40,
+  YEAR_MIN: 1900,
+  YEAR_MAX: 2100,
+  IMDB_MIN: 0,
+  IMDB_MAX: 10,
+  URL_MAX: 1000,
+  THUMBNAIL_MAX: 250000,
+  STREAM_URL_REGEX: /^(https?:\/\/.+|\/api\/tg\/stream\/\d+(?:\?.*)?)$/,
+  THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/stream\/\d+)$/,
+  ID_REGEX: /^[a-zA-Z0-9_-]+$/,
+} as const;
+
+export const INDUSTRY_OPTIONS = [
+  'Tamil (Kollywood)',
+  'Telugu (Tollywood)',
+  'Kannada (Karnataka)',
+  'Malayalam (Mollywood)',
+  'Hindi (Bollywood)',
+  'Hollywood',
+  'Pan-Indian',
+  'World Cinema',
+] as const;
+
+export function inferIndustryFromLanguage(language?: string): string {
+  const lang = (language || '').trim().toLowerCase();
+  if (lang.includes('tamil')) return 'Tamil (Kollywood)';
+  if (lang.includes('telugu') || lang.includes('telegu')) return 'Telugu (Tollywood)';
+  if (lang.includes('kannada') || lang.includes('karnataka')) return 'Kannada (Karnataka)';
+  if (lang.includes('malayalam')) return 'Malayalam (Mollywood)';
+  if (lang.includes('hindi')) return 'Hindi (Bollywood)';
+  if (lang.includes('english')) return 'Hollywood';
+  return 'World Cinema';
+}
+
+export const GENRE_OPTIONS = [
+  'Action',
+  'Thriller',
+  'Sci-Fi',
+  'Drama',
+  'Crime',
+  'Mystery',
+  'Comedy',
+  'Historical',
+  'Adventure',
+  'Documentary',
+] as const;
+
+export function summarizeSeriesDuration(seasons?: SeriesSeason[]): string {
+  if (!seasons || seasons.length === 0) return 'Series';
+  const totalEpisodes = seasons.reduce((acc, s) => acc + s.episodes.length, 0);
+  const seasonLabel = `${seasons.length} ${seasons.length === 1 ? 'Season' : 'Seasons'}`;
+  const epLabel = `${totalEpisodes} ${totalEpisodes === 1 ? 'Ep' : 'Eps'}`;
+  return `${seasonLabel} · ${epLabel}`;
+}
+
+export function validateContentInput(input: {
+  title: string;
+  type: string;
+  year: number;
+  imdb: number;
+  duration: string;
+  genre: string[];
+  language: string;
+  industry?: string;
+  description: string;
+  thumbnailUrl: string;
+  streamUrl: string;
+  seasons?: SeriesSeason[];
+}): string | null {
+  const title = input.title.trim();
+  if (title.length < VALIDATION_RULES.TITLE_MIN || title.length > VALIDATION_RULES.TITLE_MAX) {
+    return `Title must be between ${VALIDATION_RULES.TITLE_MIN} and ${VALIDATION_RULES.TITLE_MAX} characters.`;
+  }
+  if (input.type !== 'movie' && input.type !== 'series') {
+    return 'Type must be either movie or series.';
+  }
+  if (!Number.isInteger(input.year) || input.year < VALIDATION_RULES.YEAR_MIN || input.year > VALIDATION_RULES.YEAR_MAX) {
+    return `Year must be an integer between ${VALIDATION_RULES.YEAR_MIN} and ${VALIDATION_RULES.YEAR_MAX}.`;
+  }
+  if (Number.isNaN(input.imdb) || input.imdb < VALIDATION_RULES.IMDB_MIN || input.imdb > VALIDATION_RULES.IMDB_MAX) {
+    return 'IMDb rating must be between 0 and 10.';
+  }
+  const duration = input.duration.trim();
+  if (duration.length < VALIDATION_RULES.DURATION_MIN || duration.length > VALIDATION_RULES.DURATION_MAX) {
+    return `Duration must be between 1 and ${VALIDATION_RULES.DURATION_MAX} characters.`;
+  }
+  if (!Array.isArray(input.genre) || input.genre.length === 0 || input.genre.length > VALIDATION_RULES.GENRE_MAX_ITEMS) {
+    return `Select between 1 and ${VALIDATION_RULES.GENRE_MAX_ITEMS} genres.`;
+  }
+  const language = input.language.trim();
+  if (language.length < VALIDATION_RULES.LANGUAGE_MIN || language.length > VALIDATION_RULES.LANGUAGE_MAX) {
+    return `Language must be between 1 and ${VALIDATION_RULES.LANGUAGE_MAX} characters.`;
+  }
+  const industry = (input.industry || '').trim();
+  if (industry.length < VALIDATION_RULES.INDUSTRY_MIN || industry.length > VALIDATION_RULES.INDUSTRY_MAX) {
+    return `Industry must be between 1 and ${VALIDATION_RULES.INDUSTRY_MAX} characters.`;
+  }
+  const description = input.description.trim();
+  if (description.length < VALIDATION_RULES.DESCRIPTION_MIN || description.length > VALIDATION_RULES.DESCRIPTION_MAX) {
+    return `Description must be between 1 and ${VALIDATION_RULES.DESCRIPTION_MAX} characters.`;
+  }
+  const thumb = input.thumbnailUrl.trim();
+  if (!thumb || thumb.length > VALIDATION_RULES.THUMBNAIL_MAX || !VALIDATION_RULES.THUMBNAIL_URL_REGEX.test(thumb)) {
+    return 'Please upload a thumbnail or provide a valid image URL (under 250 KB).';
+  }
+  const stream = input.streamUrl.trim();
+  if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
+    return 'Stream URL must start with http://, https://, or be uploaded to Telegram.';
+  }
+
+  if (input.type === 'series' && input.seasons !== undefined) {
+    if (!Array.isArray(input.seasons) || input.seasons.length === 0 || input.seasons.length > VALIDATION_RULES.SEASONS_MAX) {
+      return `Add between 1 and ${VALIDATION_RULES.SEASONS_MAX} seasons for a series.`;
+    }
+    for (const season of input.seasons) {
+      if (!Number.isInteger(season.seasonNumber) || season.seasonNumber < 1 || season.seasonNumber > 50) {
+        return 'Each season number must be between 1 and 50.';
+      }
+      const sTitle = (season.title || '').trim();
+      if (!sTitle || sTitle.length > VALIDATION_RULES.SEASON_TITLE_MAX) {
+        return `Season ${season.seasonNumber} title must be between 1 and ${VALIDATION_RULES.SEASON_TITLE_MAX} characters.`;
+      }
+      if (!Array.isArray(season.episodes) || season.episodes.length === 0 || season.episodes.length > VALIDATION_RULES.EPISODES_PER_SEASON_MAX) {
+        return `Season ${season.seasonNumber} must have at least 1 episode (max ${VALIDATION_RULES.EPISODES_PER_SEASON_MAX}).`;
+      }
+      for (const ep of season.episodes) {
+        const epTitle = (ep.title || '').trim();
+        const epDur = (ep.duration || '').trim();
+        const epUrl = (ep.streamUrl || '').trim();
+        if (!ep.id || !VALIDATION_RULES.ID_REGEX.test(ep.id)) {
+          return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} has an invalid ID.`;
+        }
+        if (!epTitle || epTitle.length > VALIDATION_RULES.TITLE_MAX) {
+          return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} needs a title.`;
+        }
+        if (!epDur || epDur.length > VALIDATION_RULES.EPISODE_DURATION_MAX) {
+          return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} needs a duration (e.g. 42m).`;
+        }
+        if (!epUrl || epUrl.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(epUrl)) {
+          return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} needs a valid stream URL or Telegram video.`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function sanitizeSlugId(title: string): string {
+  const base = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  const suffix = Math.random().toString(36).slice(2, 7);
+  return `${base || 'title'}-${suffix}`;
+}

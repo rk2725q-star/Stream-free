@@ -1,0 +1,397 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Clock, Copy, ExternalLink, Info, Loader2, MonitorPlay, Play, X } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import { toast } from 'sonner';
+import { buildVlcLaunchUri, resolveDefaultEpisode, usePlayback } from '../context/PlaybackContext';
+import { summarizeSeriesDuration } from '../lib/validation';
+import type { PlaybackMode, SeriesEpisode } from '../types/streamvault';
+import { MediaThumbnail } from './MediaThumbnail';
+
+export function PlayerChoiceModal() {
+  const {
+    playbackMode,
+    setPlaybackMode,
+    choiceRequest,
+    closeChoiceModal,
+    pendingVlcPrompt,
+    dismissVlcPrompt,
+    getCachedProbe,
+    prefetchProbe,
+    launchVlc,
+  } = usePlayback();
+
+  const [preparingVlc, setPreparingVlc] = useState(false);
+  const [selectedSeasonIdx, setSelectedSeasonIdx] = useState(0);
+  const [selectedEpisodeId, setSelectedEpisodeId] = useState<string>('');
+
+  const seasons = useMemo(() => {
+    if (!choiceRequest || choiceRequest.content.type !== 'series') return [];
+    return choiceRequest.content.seasons ?? [];
+  }, [choiceRequest]);
+
+  // Initialize selected season and episode when modal opens
+  useEffect(() => {
+    if (!choiceRequest) return;
+    if (choiceRequest.content.type === 'series' && seasons.length > 0) {
+      const targetEp = resolveDefaultEpisode(choiceRequest.content, choiceRequest.episode);
+      if (targetEp) {
+        const sIdx = seasons.findIndex((s) => s.episodes.some((e) => e.id === targetEp.id));
+        setSelectedSeasonIdx(sIdx >= 0 ? sIdx : 0);
+        setSelectedEpisodeId(targetEp.id);
+        return;
+      }
+      setSelectedSeasonIdx(0);
+      setSelectedEpisodeId(seasons[0]?.episodes[0]?.id ?? '');
+    } else {
+      setSelectedSeasonIdx(0);
+      setSelectedEpisodeId('');
+    }
+  }, [choiceRequest, seasons]);
+
+  const activeSeason = seasons[selectedSeasonIdx] ?? seasons[0];
+
+  const selectedEpisode: SeriesEpisode | undefined = useMemo(() => {
+    if (!choiceRequest || seasons.length === 0) return choiceRequest?.episode;
+    for (const season of seasons) {
+      const match = season.episodes.find((ep) => ep.id === selectedEpisodeId);
+      if (match) return match;
+    }
+    return seasons[0]?.episodes[0];
+  }, [choiceRequest, seasons, selectedEpisodeId]);
+
+  useEffect(() => {
+    if (!choiceRequest) return;
+    let active = true;
+    const cached = getCachedProbe(choiceRequest.content, selectedEpisode);
+    if (cached) {
+      setPreparingVlc(false);
+      return;
+    }
+    setPreparingVlc(true);
+    void prefetchProbe(choiceRequest.content, selectedEpisode).finally(() => {
+      if (active) setPreparingVlc(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [choiceRequest, getCachedProbe, prefetchProbe, selectedEpisode]);
+
+  useEffect(() => {
+    if (!choiceRequest && !pendingVlcPrompt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (choiceRequest) closeChoiceModal();
+        if (pendingVlcPrompt) dismissVlcPrompt();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [choiceRequest, closeChoiceModal, dismissVlcPrompt, pendingVlcPrompt]);
+
+  const modeOptions: Array<{ value: PlaybackMode; label: string }> = [
+    { value: 'ask', label: 'Always Ask' },
+    { value: 'browser', label: 'Always Browser' },
+    { value: 'vlc', label: 'Always VLC' },
+  ];
+
+  const handleChooseBrowser = () => {
+    if (!choiceRequest) return;
+    const req = choiceRequest;
+    const ep = selectedEpisode;
+    closeChoiceModal();
+    req.onOpenBrowser(req.content, ep);
+  };
+
+  const handleChooseVlc = () => {
+    if (!choiceRequest) return;
+    const item = choiceRequest.content;
+    const ep = selectedEpisode;
+    closeChoiceModal();
+    void launchVlc(item, ep);
+  };
+
+  const handleViewDetails = () => {
+    if (!choiceRequest?.onViewDetails) return;
+    const req = choiceRequest;
+    const ep = selectedEpisode;
+    closeChoiceModal();
+    req.onViewDetails?.(req.content, ep);
+  };
+
+  return (
+    <>
+      <AnimatePresence>
+        {choiceRequest && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={closeChoiceModal}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 24, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 20, scale: 0.98 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="player-choice-title"
+              className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl border border-zinc-800 bg-zinc-950 p-5 sm:p-6 shadow-2xl space-y-5 max-h-[90dvh] overflow-y-auto"
+            >
+              <div className="w-10 h-1 rounded-full bg-zinc-700 mx-auto sm:hidden" aria-hidden="true" />
+
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="w-20 aspect-video rounded-lg overflow-hidden border border-zinc-800 bg-zinc-900 shrink-0">
+                    <MediaThumbnail
+                      src={choiceRequest.content.thumbnailUrl}
+                      alt={choiceRequest.content.title}
+                      title={choiceRequest.content.title}
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-zinc-400">
+                      {choiceRequest.content.type === 'series' ? (
+                        <>
+                          <span className="text-amber-400 font-semibold">Series</span>
+                          {' · '}
+                          {summarizeSeriesDuration(seasons)}
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-zinc-200 font-semibold">Movie</span>
+                          {' · '}
+                          {choiceRequest.content.duration}
+                        </>
+                      )}
+                    </p>
+                    <h2
+                      id="player-choice-title"
+                      className="font-display text-lg sm:text-xl font-bold text-white truncate"
+                    >
+                      {choiceRequest.content.title}
+                    </h2>
+                    <p className="text-xs text-zinc-400 truncate mt-0.5">
+                      {choiceRequest.content.year} · {choiceRequest.content.industry}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={closeChoiceModal}
+                  aria-label="Close player selector"
+                  className="min-w-[40px] min-h-[40px] rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-900 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Season & Episode Picker for Series */}
+              {choiceRequest.content.type === 'series' && seasons.length > 0 && activeSeason && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-zinc-200">
+                      Select Episode to Watch
+                    </span>
+                    {selectedEpisode && (
+                      <span className="text-xs font-mono-tabular text-amber-400">
+                        S{activeSeason.seasonNumber} · E{selectedEpisode.episodeNumber} ({selectedEpisode.duration})
+                      </span>
+                    )}
+                  </div>
+
+                  {seasons.length > 1 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                      {seasons.map((season, sIdx) => (
+                        <button
+                          key={season.seasonNumber}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSeasonIdx(sIdx);
+                            const firstEp = season.episodes[0];
+                            if (firstEp) setSelectedEpisodeId(firstEp.id);
+                          }}
+                          className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 cursor-pointer ${
+                            sIdx === selectedSeasonIdx
+                              ? 'bg-[#E50914] border-[#E50914] text-white'
+                              : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:text-white'
+                          }`}
+                        >
+                          {season.title || `Season ${season.seasonNumber}`}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="max-h-40 overflow-y-auto space-y-1.5 pr-0.5">
+                    {activeSeason.episodes.map((ep) => {
+                      const active = selectedEpisode?.id === ep.id;
+                      return (
+                        <button
+                          key={ep.id}
+                          type="button"
+                          onClick={() => setSelectedEpisodeId(ep.id)}
+                          className={`w-full min-h-[42px] px-3 py-2 rounded-lg border text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-zinc-800 border-[#E50914] text-white'
+                              : 'bg-zinc-950/70 border-zinc-800/80 text-zinc-300 hover:bg-zinc-900'
+                          }`}
+                        >
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span className="text-xs font-mono-tabular font-semibold text-amber-400 shrink-0">
+                              E{ep.episodeNumber}
+                            </span>
+                            <span className="text-xs font-medium truncate">{ep.title}</span>
+                          </div>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-mono-tabular text-zinc-400 shrink-0">
+                            <Clock className="w-3 h-3" />
+                            {ep.duration}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={handleChooseBrowser}
+                  className="min-h-[64px] px-4 py-3.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-left flex items-center gap-3.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  <div className="w-10 h-10 rounded-lg bg-black/25 flex items-center justify-center shrink-0">
+                    <MonitorPlay className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block text-sm font-semibold whitespace-nowrap">
+                      {selectedEpisode ? `Play Ep ${selectedEpisode.episodeNumber} in Browser` : 'Play in Browser'}
+                    </span>
+                    <span className="block text-xs text-red-100/90 truncate">
+                      Landscape full-screen cover
+                    </span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleChooseVlc}
+                  className="min-h-[64px] px-4 py-3.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-left flex items-center gap-3.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  <div className="w-10 h-10 rounded-lg bg-zinc-800 border border-zinc-700 flex items-center justify-center shrink-0">
+                    {preparingVlc ? (
+                      <Loader2 className="w-5 h-5 text-amber-400 animate-spin" />
+                    ) : (
+                      <ExternalLink className="w-5 h-5 text-amber-400" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <span className="block text-sm font-semibold whitespace-nowrap">
+                      {selectedEpisode ? `Play Ep ${selectedEpisode.episodeNumber} in VLC` : 'Play in VLC'}
+                    </span>
+                    <span className="block text-xs text-zinc-400 truncate">
+                      {preparingVlc ? 'Resolving direct stream...' : 'Direct stream in VLC app'}
+                    </span>
+                  </div>
+                </button>
+              </div>
+
+              <div className="pt-2 border-t border-zinc-800/80 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-zinc-400">
+                    Default Player Setting
+                  </span>
+                  {choiceRequest.onViewDetails && (
+                    <button
+                      type="button"
+                      onClick={handleViewDetails}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
+                    >
+                      <Info className="w-3.5 h-3.5" />
+                      {choiceRequest.content.type === 'series' ? 'All Episodes & Info' : 'Title Info'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-zinc-900 border border-zinc-800">
+                  {modeOptions.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setPlaybackMode(opt.value, true)}
+                      className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        playbackMode === opt.value
+                          ? 'bg-zinc-100 text-zinc-950 font-semibold'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Reliable mobile synchronous-tap fallback if browser deferred redirect after stream probe */}
+      <AnimatePresence>
+        {pendingVlcPrompt && (
+          <motion.div
+            initial={{ opacity: 0, y: 20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 20 }}
+            className="fixed bottom-4 inset-x-4 sm:left-auto sm:right-6 sm:w-96 z-50 rounded-2xl border border-zinc-700 bg-zinc-950/95 backdrop-blur-xl p-4 shadow-2xl space-y-3"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-amber-400">VLC Stream Ready</p>
+                <p className="text-sm font-semibold text-white truncate">
+                  {pendingVlcPrompt.title}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={dismissVlcPrompt}
+                aria-label="Dismiss VLC launch prompt"
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-900 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <a
+                href={buildVlcLaunchUri(pendingVlcPrompt.directUrl).uri}
+                onClick={() => window.setTimeout(dismissVlcPrompt, 300)}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2"
+              >
+                <Play className="w-4 h-4 fill-white" />
+                Open VLC Now
+              </a>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(pendingVlcPrompt.directUrl);
+                    toast.success('Direct stream URL copied');
+                  } catch {
+                    toast.error('Unable to copy link');
+                  }
+                }}
+                className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copy
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </>
+  );
+}

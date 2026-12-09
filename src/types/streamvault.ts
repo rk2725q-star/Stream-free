@@ -1,0 +1,120 @@
+export type ContentType = 'movie' | 'series';
+
+export type PlaybackMode = 'ask' | 'browser' | 'vlc';
+
+export interface SeriesEpisode {
+  id: string;
+  episodeNumber: number;
+  title: string;
+  duration: string;
+  streamUrl: string;
+}
+
+export interface SeriesSeason {
+  seasonNumber: number;
+  title: string;
+  episodes: SeriesEpisode[];
+}
+
+export type StreamProbeResult =
+  | { kind: 'hls'; directUrl?: string; proxyUrl: string; extractedFromHtml?: boolean }
+  | { kind: 'video'; directUrl?: string; proxyUrl: string; extractedFromHtml?: boolean }
+  | { kind: 'embed'; embedUrl: string; directUrl?: string }
+  | { kind: 'webpage'; pageUrl: string; directUrl?: string };
+
+export interface ContentItem {
+  id: string;
+  title: string;
+  type: ContentType;
+  year: number;
+  imdb: number;
+  duration: string;
+  genre: string[];
+  language: string;
+  industry: string;
+  description: string;
+  thumbnailUrl: string;
+  streamUrl: string;
+  seasons?: SeriesSeason[];
+  featured: boolean;
+  views: number;
+  weeklyViews: number;
+  dailyViews: number;
+  lastViewedAtMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  createdBy: string;
+}
+
+export interface ContentFormInput {
+  title: string;
+  type: ContentType;
+  year: number;
+  imdb: number;
+  duration: string;
+  genre: string[];
+  language: string;
+  industry: string;
+  description: string;
+  thumbnailUrl: string;
+  streamUrl: string;
+  seasons?: SeriesSeason[];
+  featured: boolean;
+}
+
+export interface UserProfile {
+  uid: string;
+  name: string;
+  email: string;
+  photoUrl: string;
+  role: 'user' | 'admin';
+  watchlist: string[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface WatchProgress {
+  contentId: string;
+  title: string;
+  thumbnailUrl: string;
+  position: number;
+  durationSec: number;
+  watchedAtMs: number;
+}
+
+export interface OrganizedCatalog {
+  featured: ContentItem[];
+  latestUploads: ContentItem[];
+  top10Today: ContentItem[];
+  weeklyTop10: ContentItem[];
+  imdbTopRated: ContentItem[];
+  byIndustry: Array<{ industry: string; items: ContentItem[] }>;
+  byYear: Array<{ year: number; label: string; items: ContentItem[] }>;
+  byGenre: Array<{ genre: string; items: ContentItem[] }>;
+}
+
+export interface AuthUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string;
+  emailVerified: boolean;
+}
+
+export interface TelegramStorageStatus {
+  backendReachable: boolean;
+  configured: boolean;
+  connected: boolean;
+  target_chat?: string;
+  telegramBackendUrl?: string;
+  catalogSynced?: boolean;
+  lastTelegramError?: string | null;
+  totalUsersCount?: number;
+  user?: {
+    id: number;
+    first_name: string;
+    last_name?: string;
+    phone?: string;
+    username?: string;
+  } | null;
+}
