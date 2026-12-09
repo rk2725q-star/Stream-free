@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Api, TelegramClient, password as tgPassword } from 'telegram';
-import { CustomFile } from 'telegram/client/uploads';
-import { StringSession } from 'telegram/sessions';
+import { Api, TelegramClient, client as tgClient, password as tgPassword, sessions as tgSessions } from 'telegram';
+import type { StringSession } from 'telegram/sessions/index.js';
+
+const { CustomFile } = tgClient.uploads;
+const { StringSession: StringSessionCtor } = tgSessions;
 
 export interface TelegramAccountUser {
   id: number;
@@ -134,7 +136,7 @@ class DirectTelegramStorage {
     if (!creds) {
       throw new Error('TELEGRAM_API_ID and TELEGRAM_API_HASH must be configured in environment variables.');
     }
-    const client = new TelegramClient(new StringSession(sessionStr), creds.apiId, creds.apiHash, {
+    const client = new TelegramClient(new StringSessionCtor(sessionStr), creds.apiId, creds.apiHash, {
       connectionRetries: 2,
       useWSS: false,
     });

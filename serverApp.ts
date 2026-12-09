@@ -591,8 +591,12 @@ class CatalogStore {
   public lastTelegramError: string | null = null;
 
   constructor(dataDir: string) {
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+    try {
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+    } catch {
+      // Non-fatal
     }
     this.dataFile = path.resolve(dataDir, 'catalog.json');
     this.loadFromDisk();
@@ -876,8 +880,12 @@ class UserStore {
   private syncInFlight: Promise<boolean> | null = null;
 
   constructor(dataDir: string) {
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+    try {
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+    } catch {
+      // Non-fatal
     }
     this.dataFile = path.resolve(dataDir, 'users.json');
     this.loadFromDisk();
