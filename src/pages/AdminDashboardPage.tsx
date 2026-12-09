@@ -730,7 +730,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   }
 
   return (
-    <main className="min-h-screen bg-[#09090b] text-zinc-100 pb-20">
+    <main className="min-h-screen bg-[#09090b] text-zinc-100 pb-20 overflow-x-hidden">
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-[#09090b]/95 backdrop-blur-md">
         <div className="max-w-360 mx-auto px-4 sm:px-6 lg:px-10 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -766,22 +766,22 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       <div className="max-w-360 mx-auto px-4 sm:px-6 lg:px-10 pt-8 space-y-8">
         {/* Telegram Storage Backend Status Banner */}
         {telegramStatus?.connected ? (
-          <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 space-y-3">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-xs sm:text-sm text-emerald-200">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-3.5 space-y-3 overflow-hidden">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 min-w-0">
+              <div className="flex items-start sm:items-center gap-2.5 text-xs sm:text-sm text-emerald-200 min-w-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
+                <span className="wrap-break-word">
                   Telegram Storage connected
                   {telegramStatus.user?.first_name ? ` (${telegramStatus.user.first_name})` : ''} — catalog, users, and thumbnails sync directly to Telegram.
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto min-w-0">
                 {tgDialogs.length > 0 && (
                   <select
                     value={telegramStatus.target_chat || 'auto'}
                     onChange={(e) => void handleTargetChatChange(e.target.value)}
                     aria-label="Telegram storage channel"
-                    className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-emerald-500/30 text-xs text-emerald-100"
+                    className="w-full sm:w-auto max-w-full lg:max-w-xs min-w-0 min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-emerald-500/30 text-xs text-emerald-100 truncate"
                   >
                     {tgDialogs.map((d) => (
                       <option key={d.id} value={d.id}>
@@ -807,7 +807,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         toast.error('Could not create private Telegram channel');
                       }
                     }}
-                    className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-emerald-500/30 text-xs text-emerald-200 cursor-pointer"
+                    className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-emerald-500/30 text-xs text-emerald-200 cursor-pointer whitespace-nowrap"
                   >
                     Use Auto Private Channel
                   </button>
@@ -819,7 +819,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       void navigator.clipboard.writeText(telegramStatus.target_chat || 'auto');
                       toast.success(`Copied STORAGE_CHANNEL_ID: ${telegramStatus.target_chat}`);
                     }}
-                    className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 font-mono cursor-pointer"
+                    className="min-h-9 max-w-full truncate px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 font-mono cursor-pointer whitespace-nowrap"
                     title="Copy Channel ID for Vercel STORAGE_CHANNEL_ID"
                   >
                     ID: {telegramStatus.target_chat}
@@ -836,7 +836,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       ok ? 'Synced catalog to Telegram Storage' : 'Telegram sync failed',
                     );
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                  className="min-h-9 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
                   {tgSyncing ? 'Syncing...' : 'Sync Now'}
                 </button>
@@ -1523,15 +1523,15 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           <div className="p-5 sm:p-6 border-b border-zinc-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <h2 className="font-display text-lg font-bold text-white">Catalog Library</h2>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="relative">
+            <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto min-w-0">
+              <div className="relative w-full sm:w-auto min-w-0">
                 <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="search"
                   value={tableSearch}
                   onChange={(e) => setTableSearch(e.target.value)}
                   placeholder="Search catalog..."
-                  className="pl-9 pr-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                  className="w-full sm:w-48 pl-9 pr-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                 />
               </div>
 
