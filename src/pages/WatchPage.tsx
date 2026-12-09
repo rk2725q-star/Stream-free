@@ -175,8 +175,8 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
 
   if (loading) {
     return (
-      <main className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 pt-24 pb-20 space-y-6">
-        <div className="aspect-video max-h-[600px] w-full rounded-2xl bg-zinc-900 animate-pulse" />
+      <main className="max-w-360 mx-auto px-4 sm:px-6 lg:px-10 pt-24 pb-20 space-y-6">
+        <div className="aspect-video max-h-150 w-full rounded-2xl bg-zinc-900 animate-pulse" />
         <div className="h-8 w-72 rounded bg-zinc-900 animate-pulse" />
       </main>
     );
@@ -236,7 +236,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
 
   return (
     <main className="min-h-screen pt-20 pb-20">
-      <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-10 space-y-8">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-10 space-y-8">
         <button
           type="button"
           onClick={() => onNavigate('/')}
@@ -269,7 +269,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
         ) : (
           <div className="relative aspect-video max-h-[78dvh] rounded-2xl overflow-hidden border border-zinc-800 bg-zinc-950 shadow-2xl">
             <MediaThumbnail src={content.thumbnailUrl} alt={content.title} title={content.title} />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-black/25 flex flex-col items-center justify-center gap-3 p-4">
+            <div className="absolute inset-0 bg-linear-to-t from-black/90 via-black/40 to-black/25 flex flex-col items-center justify-center gap-3 p-4">
               <button
                 type="button"
                 onClick={handlePosterPlay}
@@ -320,7 +320,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               </span>
             </div>
 
-            <h1 className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight [text-wrap:balance]">
+            <h1 className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight text-balance">
               {content.title}
             </h1>
 
@@ -354,7 +354,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
             <button
               type="button"
               onClick={() => startBrowserLandscape(content, activeEpisode)}
-              className="w-full min-h-[46px] py-3 px-4 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-11.5 py-3 px-4 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <Play className="w-4 h-4 fill-white" />
               {activeEpisode
@@ -368,7 +368,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               <button
                 type="button"
                 onClick={() => handleOpenVlc(activeEpisode)}
-                className="col-span-2 min-h-[44px] py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="col-span-2 min-h-11 py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <ExternalLink className="w-4 h-4" />
                 {probingStream
@@ -381,7 +381,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 type="button"
                 onClick={() => void handleCopyStreamUrl()}
                 aria-label="Copy stream URL"
-                className="min-h-[44px] py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="min-h-11 py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Copy className="w-3.5 h-3.5" />
                 Copy
@@ -391,7 +391,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
             <button
               type="button"
               onClick={() => void toggleWatchlist(content.id)}
-              className="w-full min-h-[44px] py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-11 py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               {inWatchlist ? (
                 <>
@@ -418,7 +418,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                     key={mode.value}
                     type="button"
                     onClick={() => setPlaybackMode(mode.value, true)}
-                    className={`min-h-[36px] px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`min-h-9 px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                       playbackMode === mode.value
                         ? 'bg-zinc-100 text-zinc-950 font-semibold'
                         : 'text-zinc-400 hover:text-white'
@@ -460,7 +460,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                     key={season.seasonNumber}
                     type="button"
                     onClick={() => setBrowseSeasonIdx(sIdx)}
-                    className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    className={`min-h-10 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                       sIdx === browseSeasonIdx
                         ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
                         : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white hover:border-zinc-700'
@@ -521,7 +521,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                         <button
                           type="button"
                           onClick={() => startBrowserLandscape(content, ep)}
-                          className="flex-1 sm:flex-none min-h-[42px] px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          className="flex-1 sm:flex-none min-h-10.5 px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                         >
                           <Play className="w-3.5 h-3.5 fill-white" />
                           Play Browser
@@ -532,7 +532,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                             setSelectedEpId(ep.id);
                             handleOpenVlc(ep);
                           }}
-                          className="min-h-[42px] px-3.5 py-2 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          className="min-h-10.5 px-3.5 py-2 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                         >
                           <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
                           VLC

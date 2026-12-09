@@ -910,7 +910,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
   const renderExpandedBackdrop = (children: React.ReactNode) =>
     isExpanded ? (
-      <div className="fixed inset-0 z-[95] bg-black">{children}</div>
+      <div className="fixed inset-0 z-95 bg-black">{children}</div>
     ) : (
       <>{children}</>
     );
@@ -950,7 +950,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   void exitLandscapeFullscreen(false);
                   onOpenVlc();
                 }}
-                className="pointer-events-auto min-h-[40px] px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+                className="pointer-events-auto min-h-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 VLC
@@ -960,7 +960,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               type="button"
               onClick={() => void exitLandscapeFullscreen(false)}
               aria-label="Exit landscape fullscreen"
-              className="pointer-events-auto min-h-[40px] min-w-[40px] px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+              className="pointer-events-auto min-h-10 min-w-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
             >
               <X className="w-4 h-4" />
               Exit
@@ -997,7 +997,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               <button
                 type="button"
                 onClick={onOpenVlc}
-                className="min-h-[44px] px-4 py-2.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-11 px-4 py-2.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="w-4 h-4" />
                 Open in VLC
@@ -1006,7 +1006,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             <button
               type="button"
               onClick={() => void copyDirectUrl()}
-              className="min-h-[44px] px-4 py-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-11 px-4 py-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5" />
               Copy URL
@@ -1204,7 +1204,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       {!isLocked && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className={`sv-safe-top absolute inset-x-0 top-0 bg-gradient-to-b from-black/85 via-black/45 to-transparent pb-6 flex items-center justify-between gap-2 transition-opacity duration-200 z-20 ${
+          className={`sv-safe-top absolute inset-x-0 top-0 bg-linear-to-b from-black/85 via-black/45 to-transparent pb-6 flex items-center justify-between gap-2 transition-opacity duration-200 z-20 ${
             controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -1214,7 +1214,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 type="button"
                 onClick={() => void exitLandscapeFullscreen(false)}
                 aria-label="Exit landscape fullscreen"
-                className="min-h-[40px] min-w-[40px] p-2 rounded-full bg-black/55 hover:bg-black/80 border border-white/15 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                className="min-h-10 min-w-10 p-2 rounded-full bg-black/55 hover:bg-black/80 border border-white/15 text-white flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1242,7 +1242,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               <button
                 type="button"
                 onClick={() => onSelectEpisode(nextEpisode.episode)}
-                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="min-h-9 px-2.5 py-1 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Play className="w-3 h-3 fill-white" />
                 Next: S{nextEpisode.seasonNumber}E{nextEpisode.episode.episodeNumber}
@@ -1257,7 +1257,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   showStatusHud('Screen Locked');
                 }}
                 aria-label="Lock screen controls"
-                className="min-h-[36px] min-w-[36px] px-2.5 py-1 rounded-lg bg-black/65 hover:bg-black/85 border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center justify-center cursor-pointer"
+                className="min-h-9 min-w-9 px-2.5 py-1 rounded-lg bg-black/65 hover:bg-black/85 border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center justify-center cursor-pointer"
               >
                 <Lock className="w-3.5 h-3.5" />
               </button>
@@ -1266,7 +1266,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               <button
                 type="button"
                 onClick={() => void enterLandscapeFullscreen()}
-                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="min-h-9 px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <Smartphone className="w-3.5 h-3.5 rotate-90 text-[#E50914]" />
                 Full Screen
@@ -1279,7 +1279,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   if (isExpanded) void exitLandscapeFullscreen(false);
                   onOpenVlc();
                 }}
-                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="min-h-9 px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
                 VLC
@@ -1385,7 +1385,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               e.stopPropagation();
               handleTapStartLandscape();
             }}
-            className="min-h-[52px] px-6 py-3 rounded-full bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold inline-flex items-center gap-2.5 shadow-2xl cursor-pointer"
+            className="min-h-13 px-6 py-3 rounded-full bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold inline-flex items-center gap-2.5 shadow-2xl cursor-pointer"
           >
             <Play className="w-5 h-5 fill-white" />
             Tap to Play Fullscreen
@@ -1407,7 +1407,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 setStreamError(null);
                 setRetryNonce((n) => n + 1);
               }}
-              className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer"
+              className="min-h-10 px-3.5 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer"
             >
               Retry Stream
             </button>
@@ -1418,7 +1418,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   if (isExpanded) void exitLandscapeFullscreen(false);
                   onOpenVlc();
                 }}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-10 px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Open in VLC
@@ -1427,7 +1427,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             <button
               type="button"
               onClick={() => void copyDirectUrl()}
-              className="min-h-[40px] px-3.5 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-10 px-3.5 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5" />
               Copy Direct URL
@@ -1442,7 +1442,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           onClick={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
-          className={`sv-safe-bottom absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-8 space-y-2 transition-opacity duration-200 z-20 ${
+          className={`sv-safe-bottom absolute inset-x-0 bottom-0 bg-linear-to-t from-black/95 via-black/75 to-transparent pt-8 space-y-2 transition-opacity duration-200 z-20 ${
             controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -1519,7 +1519,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 type="button"
                 onClick={togglePlay}
                 aria-label={playing ? 'Pause' : 'Play'}
-                className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
+                className="min-w-10 min-h-10 p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
               >
                 {playing ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 fill-white" />}
               </button>
@@ -1529,7 +1529,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   type="button"
                   onClick={toggleMute}
                   aria-label={muted ? 'Unmute' : 'Mute'}
-                  className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
+                  className="min-w-10 min-h-10 p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
                 >
                   {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                 </button>
@@ -1558,7 +1558,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                     type="button"
                     onClick={() => setActivePopover((p) => (p === 'quality' ? 'none' : 'quality'))}
                     aria-label="Stream quality"
-                    className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    className="min-h-9 px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   >
                     <Settings className="w-3.5 h-3.5 text-zinc-300" />
                     <span>{activeQualityLabel}</span>
@@ -1595,7 +1595,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 onClick={cycleFitMode}
                 aria-label="Cycle screen fit mode"
                 title="Cycle Fit / Fill Notch / Zoom"
-                className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="min-h-9 px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 {fitMode === 'contain' ? (
                   <>
@@ -1616,7 +1616,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   type="button"
                   onClick={() => setActivePopover((p) => (p === 'speed' ? 'none' : 'speed'))}
                   aria-label="Playback speed"
-                  className="min-h-[36px] px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-mono-tabular text-zinc-200 hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
+                  className="min-h-9 px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-mono-tabular text-zinc-200 hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
                 >
                   {playbackRate}x
                 </button>
@@ -1641,7 +1641,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 type="button"
                 onClick={() => void toggleFullscreen()}
                 aria-label={isExpanded ? 'Exit landscape fullscreen' : 'Landscape fullscreen'}
-                className="min-w-[40px] min-h-[40px] p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
+                className="min-w-10 min-h-10 p-2 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center cursor-pointer"
               >
                 {isExpanded ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
               </button>
