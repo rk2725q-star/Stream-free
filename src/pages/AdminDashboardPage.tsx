@@ -785,10 +785,23 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   >
                     {tgDialogs.map((d) => (
                       <option key={d.id} value={d.id}>
-                        {d.title}
+                        {d.title} ({d.id})
                       </option>
                     ))}
                   </select>
+                )}
+                {telegramStatus.target_chat && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(telegramStatus.target_chat || 'me');
+                      toast.success(`Copied STORAGE_CHANNEL_ID: ${telegramStatus.target_chat}`);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 font-mono cursor-pointer"
+                    title="Copy Channel ID for Vercel STORAGE_CHANNEL_ID"
+                  >
+                    ID: {telegramStatus.target_chat}
+                  </button>
                 )}
                 <button
                   type="button"
@@ -807,24 +820,6 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 </button>
               </div>
             </div>
-
-            {tgGeneratedSession && !telegramStatus.sessionPersistedInEnv && (
-              <div className="rounded-lg border border-emerald-500/30 bg-zinc-950/80 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <span className="text-zinc-300">
-                  For permanent Vercel persistence, copy this <code className="text-emerald-300">TELEGRAM_SESSION_STRING</code> into Vercel Environment Variables:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(tgGeneratedSession);
-                    toast.success('Copied TELEGRAM_SESSION_STRING to clipboard');
-                  }}
-                  className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-white font-semibold shrink-0 cursor-pointer"
-                >
-                  Copy Session String
-                </button>
-              </div>
-            )}
           </div>
         ) : (
           <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-3 space-y-4">
@@ -958,6 +953,34 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 )}
               </div>
             )}
+          </div>
+        )}
+
+        {tgGeneratedSession && !telegramStatus?.sessionPersistedInEnv && (
+          <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/25 p-4 space-y-2 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span className="text-emerald-200 font-medium">
+                Telegram Session Ready! Paste this as <code className="text-white font-mono">TELEGRAM_SESSION_STRING</code> in Vercel → Settings → Environment Variables, then Redeploy:
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(tgGeneratedSession);
+                  toast.success('Copied TELEGRAM_SESSION_STRING to clipboard');
+                }}
+                className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold shrink-0 cursor-pointer"
+              >
+                Copy Session String
+              </button>
+            </div>
+            <input
+              type="text"
+              readOnly
+              value={tgGeneratedSession}
+              onClick={(e) => e.currentTarget.select()}
+              aria-label="Generated Telegram session string"
+              className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-emerald-500/30 text-[11px] font-mono text-emerald-200"
+            />
           </div>
         )}
 
