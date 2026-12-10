@@ -80,7 +80,7 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
   }, [genreFilter, industryFilter, items, term, typeFilter, yearFilter]);
 
   return (
-    <main className="min-h-screen pt-24 pb-20 max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-10 space-y-8">
+    <main className="min-h-screen pt-24 pb-20 max-w-360 mx-auto px-4 sm:px-6 lg:px-10 space-y-8">
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-3">
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
