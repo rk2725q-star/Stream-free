@@ -85,12 +85,15 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
   // Telegram setup state
   const [tgSetupOpen, setTgSetupOpen] = useState(false);
-  const [tgAuthStep, setTgAuthStep] = useState<'bot' | 'phone' | 'code' | '2fa' | 'session'>('bot');
+  const [tgAuthStep, setTgAuthStep] = useState<'phone' | 'code' | '2fa' | 'qr' | 'session' | 'bot'>('phone');
   const [tgBotToken, setTgBotToken] = useState('');
   const [tgBotChannel, setTgBotChannel] = useState('');
   const [tgPhone, setTgPhone] = useState('');
   const [tgPhoneCodeHash, setTgPhoneCodeHash] = useState('');
   const [tgSessionTmp, setTgSessionTmp] = useState('');
+  const [tgDeliveryHint, setTgDeliveryHint] = useState('');
+  const [tgQrLoginUrl, setTgQrLoginUrl] = useState('');
+  const [tgQrImageUrl, setTgQrImageUrl] = useState('');
   const [tgCode, setTgCode] = useState('');
   const [tgPassword2fa, setTgPassword2fa] = useState('');
   const [tgPasteSession, setTgPasteSession] = useState('');
@@ -306,6 +309,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const handleTgSendCode = async (e: React.FormEvent) => {
     e.preventDefault();
     setTgAuthBusy(true);
+    setTgDeliveryHint('');
     try {
       const res = await fetch('/api/admin/tg/auth/send-code', {
         method: 'POST',
@@ -315,24 +319,147 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       });
       const data = (await res.json()) as {
         success?: boolean;
+        phone?: string;
         phone_code_hash?: string;
         session_string?: string;
+        delivery_method?: string;
+        delivery_hint?: string;
         detail?: string;
         error?: string;
       };
-      if (!res.ok || !data.phone_code_hash) {
+      if (!res.ok) {
         throw new Error(data.error || data.detail || 'Failed to send Telegram code');
+      }
+      if (data.phone) setTgPhone(data.phone);
+      if (data.delivery_method === 'direct' && data.session_string) {
+        setTgGeneratedSession(data.session_string);
+        setTgSetupOpen(false);
+        await refreshTelegramStatus();
+        toast.success('Telegram Storage linked & synced!');
+        return;
+      }
+      if (!data.phone_code_hash) {
+        throw new Error(data.error || data.detail || 'Failed to retrieve Telegram verification hash');
       }
       setTgPhoneCodeHash(data.phone_code_hash);
       setTgSessionTmp(data.session_string || '');
+      const hint = data.delivery_hint || 'OTP requested. Check your Telegram app chat or SMS.';
+      setTgDeliveryHint(hint);
       setTgAuthStep('code');
-      toast.success('OTP sent to your Telegram app');
+      toast.success(hint);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to send OTP');
     } finally {
       setTgAuthBusy(false);
     }
   };
+
+  const handleTgResendCode = async () => {
+    if (!tgPhone.trim() || !tgPhoneCodeHash) return;
+    setTgAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/tg/auth/resend-code', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({
+          phone: tgPhone.trim(),
+          phone_code_hash: tgPhoneCodeHash,
+          session_string: tgSessionTmp,
+        }),
+      });
+      const data = (await res.json()) as {
+        phone_code_hash?: string;
+        session_string?: string;
+        delivery_hint?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not resend Telegram OTP');
+      }
+      if (data.phone_code_hash) setTgPhoneCodeHash(data.phone_code_hash);
+      if (data.session_string) setTgSessionTmp(data.session_string);
+      const hint = data.delivery_hint || 'Code resent! Check SMS / Telegram app.';
+      setTgDeliveryHint(hint);
+      toast.success(hint);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Resend failed');
+    } finally {
+      setTgAuthBusy(false);
+    }
+  };
+
+  const handleTgQrStart = async () => {
+    setTgAuthStep('qr');
+    setTgAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/tg/auth/qr-start', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+      });
+      const data = (await res.json()) as {
+        login_url?: string;
+        qr_data_url?: string;
+        session_string?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.login_url || !data.session_string) {
+        throw new Error(data.error || 'Failed to start QR login');
+      }
+      setTgQrLoginUrl(data.login_url);
+      setTgQrImageUrl(data.qr_data_url || '');
+      setTgSessionTmp(data.session_string);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to generate Telegram QR');
+    } finally {
+      setTgAuthBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!tgSetupOpen || tgAuthStep !== 'qr' || !tgSessionTmp) return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch('/api/admin/tg/auth/qr-poll', {
+          method: 'POST',
+          credentials: 'include',
+          headers: getAdminRequestHeaders(),
+          body: JSON.stringify({ session_string: tgSessionTmp }),
+        });
+        const data = (await res.json()) as {
+          status?: 'pending' | 'authorized' | 'needs_password';
+          login_url?: string;
+          qr_data_url?: string;
+          session_string?: string;
+        };
+        if (!active || !res.ok) return;
+        if (data.status === 'authorized') {
+          if (data.session_string) setTgGeneratedSession(data.session_string);
+          setTgSetupOpen(false);
+          setTgQrLoginUrl('');
+          setTgQrImageUrl('');
+          await refreshTelegramStatus();
+          toast.success('Telegram logged in via QR & synced!');
+        } else if (data.status === 'needs_password') {
+          if (data.session_string) setTgSessionTmp(data.session_string);
+          setTgAuthStep('2fa');
+          toast.info('QR approved! Enter your Telegram 2FA password.');
+        } else if (data.login_url && data.qr_data_url) {
+          setTgQrLoginUrl(data.login_url);
+          setTgQrImageUrl(data.qr_data_url);
+          if (data.session_string) setTgSessionTmp(data.session_string);
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 2500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [refreshTelegramStatus, tgAuthStep, tgSessionTmp, tgSetupOpen]);
 
   const handleTgVerifyCode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -884,39 +1011,28 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               <p className="text-xs sm:text-sm text-amber-200 leading-relaxed">
                 <strong>
                   {telegramStatus?.sessionRevoked
-                    ? 'Telegram Session Collision (AUTH_KEY_DUPLICATED):'
+                    ? 'Telegram Session Re-Login Needed:'
                     : telegramStatus && telegramStatus.apiConfigured === false
-                      ? 'Configure Telegram Storage:'
+                      ? 'Telegram API Keys Missing:'
                       : 'Link Telegram Storage:'}
                 </strong>{' '}
                 {telegramStatus?.sessionRevoked
-                  ? 'User sessions cannot run simultaneously across serverless instances. Add TELEGRAM_BOT_TOKEN + STORAGE_CHANNEL_ID in Vercel Env (add your @BotFather bot as Admin in your private channel) so all users load movies 24/7.'
+                  ? 'Your previous Telegram session was disconnected (AUTH_KEY_DUPLICATED). Sign in again with Phone OTP or 1-Tap QR below, then update TELEGRAM_SESSION_STRING in Vercel Env so it stays permanent.'
                   : telegramStatus?.lastTelegramError ||
-                    'Connect a @BotFather Bot Token + Private Channel ID (recommended for 24/7 multi-user Vercel stability) or link via Telegram OTP.'}
+                    'Connect your admin Telegram account via Phone OTP or 1-Tap QR so all movies, series, thumbnails, and users stay synced.'}
               </p>
               <button
                 type="button"
                 onClick={() => setTgSetupOpen((v) => !v)}
                 className="px-3.5 py-2 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold shrink-0 cursor-pointer"
               >
-                {tgSetupOpen ? 'Close Setup' : 'Configure Storage'}
+                {tgSetupOpen ? 'Close Setup' : 'Link Telegram Account'}
               </button>
             </div>
 
             {tgSetupOpen && (
               <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-4 space-y-4">
                 <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setTgAuthStep('bot')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                      tgAuthStep === 'bot'
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-zinc-900 text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    Bot Storage (24/7 Stable)
-                  </button>
                   <button
                     type="button"
                     onClick={() => setTgAuthStep('phone')}
@@ -930,6 +1046,17 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   </button>
                   <button
                     type="button"
+                    onClick={() => void handleTgQrStart()}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                      tgAuthStep === 'qr'
+                        ? 'bg-[#E50914] text-white'
+                        : 'bg-zinc-900 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    QR / 1-Tap Login (No OTP)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setTgAuthStep('session')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
                       tgAuthStep === 'session'
@@ -939,14 +1066,23 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   >
                     Paste StringSession
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setTgAuthStep('bot')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                      tgAuthStep === 'bot'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-zinc-900 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Bot Token (Optional)
+                  </button>
                 </div>
 
                 {tgAuthStep === 'bot' && (
                   <form onSubmit={handleTgSetBot} className="space-y-3">
                     <p className="text-xs text-zinc-400 leading-relaxed">
-                      1. Create a bot via <strong className="text-zinc-200">@BotFather</strong> and add it as <strong className="text-zinc-200">Administrator</strong> in your private channel.
-                      <br />
-                      2. Paste the Bot Token &amp; Channel ID below (also add <code className="text-zinc-200">TELEGRAM_BOT_TOKEN</code> &amp; <code className="text-zinc-200">STORAGE_CHANNEL_ID</code> in Vercel Env).
+                      Optional: Create a bot via <strong className="text-zinc-200">@BotFather</strong>, make it Admin of your private channel, and paste Token + Channel ID.
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <input
@@ -976,44 +1112,119 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   </form>
                 )}
 
+                {tgAuthStep === 'qr' && (
+                  <div className="space-y-3">
+                    <p className="text-xs text-zinc-300 leading-relaxed">
+                      If OTP is delayed, open Telegram on your phone (<strong className="text-white">Settings → Devices → Link Desktop Device</strong>) and scan below, or tap <strong className="text-white">Open Telegram to Approve</strong> on the same phone:
+                    </p>
+                    <div className="flex flex-col sm:flex-row items-center gap-4">
+                      {tgQrImageUrl ? (
+                        <img
+                          src={tgQrImageUrl}
+                          alt="Telegram Login QR Code"
+                          className="w-40 h-40 rounded-xl bg-white p-2 border border-zinc-700"
+                        />
+                      ) : (
+                        <div className="w-40 h-40 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-center text-xs text-zinc-400">
+                          Generating QR...
+                        </div>
+                      )}
+                      <div className="flex flex-col gap-2 w-full sm:w-auto">
+                        {tgQrLoginUrl && (
+                          <a
+                            href={tgQrLoginUrl}
+                            className="px-4 py-2.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold text-center"
+                          >
+                            Open Telegram to Approve
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleTgQrStart()}
+                          disabled={tgAuthBusy}
+                          className="px-4 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium cursor-pointer"
+                        >
+                          Refresh QR Token
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {tgAuthStep === 'phone' && (
-                  <form onSubmit={handleTgSendCode} className="flex flex-col sm:flex-row gap-2.5">
-                    <input
-                      type="tel"
-                      required
-                      value={tgPhone}
-                      onChange={(e) => setTgPhone(e.target.value)}
-                      placeholder="+919876543210"
-                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
-                    />
-                    <button
-                      type="submit"
-                      disabled={tgAuthBusy}
-                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-                    >
-                      {tgAuthBusy ? 'Sending...' : 'Send Telegram Code'}
-                    </button>
+                  <form onSubmit={handleTgSendCode} className="space-y-2">
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <input
+                        type="tel"
+                        required
+                        value={tgPhone}
+                        onChange={(e) => setTgPhone(e.target.value)}
+                        placeholder="+919876543210"
+                        className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={tgAuthBusy}
+                        className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        {tgAuthBusy ? 'Sending...' : 'Send Telegram Code'}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Include country code (10-digit Indian numbers automatically add +91). Telegram sends the code inside your Telegram app chat &quot;Telegram&quot; or via SMS.
+                    </p>
                   </form>
                 )}
 
                 {tgAuthStep === 'code' && (
-                  <form onSubmit={handleTgVerifyCode} className="flex flex-col sm:flex-row gap-2.5">
-                    <input
-                      type="text"
-                      required
-                      value={tgCode}
-                      onChange={(e) => setTgCode(e.target.value)}
-                      placeholder="Enter OTP code from Telegram"
-                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
-                    />
-                    <button
-                      type="submit"
-                      disabled={tgAuthBusy}
-                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-                    >
-                      {tgAuthBusy ? 'Verifying...' : 'Verify Code'}
-                    </button>
-                  </form>
+                  <div className="space-y-2.5">
+                    {tgDeliveryHint && (
+                      <p className="text-xs text-emerald-300 bg-emerald-950/30 border border-emerald-500/30 rounded-lg px-3 py-2">
+                        {tgDeliveryHint}
+                      </p>
+                    )}
+                    <form onSubmit={handleTgVerifyCode} className="flex flex-col sm:flex-row gap-2.5">
+                      <input
+                        type="text"
+                        required
+                        value={tgCode}
+                        onChange={(e) => setTgCode(e.target.value)}
+                        placeholder="Enter 5-digit OTP code"
+                        className="flex-1 px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={tgAuthBusy}
+                        className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        {tgAuthBusy ? 'Verifying...' : 'Verify Code'}
+                      </button>
+                    </form>
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => void handleTgResendCode()}
+                        disabled={tgAuthBusy}
+                        className="text-amber-300 hover:text-amber-200 underline underline-offset-4 cursor-pointer"
+                      >
+                        Resend OTP (Try SMS)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleTgQrStart()}
+                        className="text-zinc-300 hover:text-white underline underline-offset-4 cursor-pointer"
+                      >
+                        Not receiving? Use 1-Tap QR Login
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTgAuthStep('phone')}
+                        className="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                      >
+                        Change Phone
+                      </button>
+                    </div>
+                  </div>
                 )}
 
                 {tgAuthStep === '2fa' && (
@@ -1060,22 +1271,31 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           </div>
         )}
 
-        {tgGeneratedSession && !telegramStatus?.sessionPersistedInEnv && (
+        {tgGeneratedSession && (
           <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/25 p-4 space-y-2 text-xs">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <span className="text-emerald-200 font-medium">
-                Telegram Session Ready! Paste this as <code className="text-white font-mono">TELEGRAM_SESSION_STRING</code> in Vercel → Settings → Environment Variables, then Redeploy:
+                New Telegram Session Ready! Save/update this as <code className="text-white font-mono">TELEGRAM_SESSION_STRING</code> in Vercel → Settings → Environment Variables, then Redeploy:
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(tgGeneratedSession);
-                  toast.success('Copied TELEGRAM_SESSION_STRING to clipboard');
-                }}
-                className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold shrink-0 cursor-pointer"
-              >
-                Copy Session String
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(tgGeneratedSession);
+                    toast.success('Copied TELEGRAM_SESSION_STRING to clipboard');
+                  }}
+                  className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                >
+                  Copy Session String
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTgGeneratedSession('')}
+                  className="px-2.5 py-1.5 rounded-md bg-zinc-900 border border-zinc-700 text-zinc-300 hover:text-white cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
             <input
               type="text"

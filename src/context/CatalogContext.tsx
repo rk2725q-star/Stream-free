@@ -90,17 +90,20 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     return Array.from(map.values());
   }, []);
 
-  // Poll fresh catalog cleanly (avoids serverless SSE 30s disconnect storms & stale wipes)
+  // Fetch public catalog cleanly & let Edge CDN prevent concurrent MTProto collisions
   useEffect(() => {
     let active = true;
     let inFlight = false;
+    let lastFetchedAt = 0;
 
-    const loadCatalog = async () => {
+    const loadCatalog = async (force = false) => {
       if (inFlight) return;
+      if (!force && Date.now() - lastFetchedAt < 15_000) return;
       inFlight = true;
       try {
-        const res = await fetch('/api/catalog', { cache: 'no-store' });
+        const res = await fetch('/api/catalog');
         if (res.ok) {
+          lastFetchedAt = Date.now();
           const data = (await res.json()) as { items?: ContentItem[]; synced?: boolean };
           if (active && Array.isArray(data.items)) {
             setServerItems((prev) => {
@@ -122,17 +125,17 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    void loadCatalog();
+    void loadCatalog(true);
 
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void loadCatalog();
+        void loadCatalog(true);
       }
-    }, 12000);
+    }, 45000);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void loadCatalog();
+        void loadCatalog(false);
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -175,21 +178,32 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAdminStats = useCallback(async () => {
     try {
-      const res = await fetch('/api/admin/stats', {
-        credentials: 'include',
-        headers: getAdminRequestHeaders(),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { totalUsersCount?: number };
+      const [statsRes, catRes] = await Promise.all([
+        fetch('/api/admin/stats', {
+          credentials: 'include',
+          headers: getAdminRequestHeaders(),
+        }),
+        fetch('/api/catalog?fresh=1', { cache: 'no-store' }),
+      ]);
+      if (statsRes.ok) {
+        const data = (await statsRes.json()) as { totalUsersCount?: number };
         if (typeof data.totalUsersCount === 'number') {
           setTotalUsersCount(data.totalUsersCount);
+        }
+      }
+      if (catRes.ok) {
+        const catData = (await catRes.json()) as { items?: ContentItem[]; synced?: boolean };
+        if (Array.isArray(catData.items) && (catData.synced !== false || catData.items.length > 0)) {
+          const merged = reconcileWithRecentWrites(catData.items);
+          setServerItems(merged);
+          writeCachedCatalog(merged);
         }
       }
     } catch {
       // Non-admin context
     }
     await refreshTelegramStatus();
-  }, [refreshTelegramStatus]);
+  }, [reconcileWithRecentWrites, refreshTelegramStatus]);
 
   const syncCatalogToTelegram = useCallback(async (): Promise<boolean> => {
     try {

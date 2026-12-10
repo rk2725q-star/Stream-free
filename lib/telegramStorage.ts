@@ -1,7 +1,78 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import QRCode from 'qrcode';
 import { Api, TelegramClient, client as tgClient, password as tgPassword, sessions as tgSessions } from 'telegram';
 import type { StringSession } from 'telegram/sessions/index.js';
+
+function normalizePhoneNumber(raw: string): string {
+  const cleaned = raw.replace(/[\s\-().]+/g, '').trim();
+  if (/^[6-9]\d{9}$/.test(cleaned)) {
+    return `+91${cleaned}`;
+  }
+  const withPlus = cleaned.startsWith('+') ? cleaned : /^\d+$/.test(cleaned) ? `+${cleaned}` : cleaned;
+  if (!/^\+\d{7,15}$/.test(withPlus)) {
+    throw new Error('Enter a valid phone number with country code (e.g. +919876543210).');
+  }
+  return withPlus;
+}
+
+function describeSentCodeType(codeType: Api.auth.TypeSentCodeType | undefined): {
+  viaApp: boolean;
+  deliveryMethod: string;
+  deliveryHint: string;
+} {
+  if (codeType instanceof Api.auth.SentCodeTypeApp) {
+    return {
+      viaApp: true,
+      deliveryMethod: 'app',
+      deliveryHint: 'OTP sent to your Telegram app! Check the "Telegram" official chat inside your app.',
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeSms) {
+    return {
+      viaApp: false,
+      deliveryMethod: 'sms',
+      deliveryHint: 'OTP sent via SMS to your mobile number.',
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeFragmentSms) {
+    return {
+      viaApp: false,
+      deliveryMethod: 'fragment',
+      deliveryHint: 'OTP sent via Fragment to your anonymous number.',
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeEmailCode) {
+    return {
+      viaApp: false,
+      deliveryMethod: 'email',
+      deliveryHint: 'OTP sent to your Telegram recovery email address (check your email inbox).',
+    };
+  }
+  if (
+    codeType instanceof Api.auth.SentCodeTypeCall ||
+    codeType instanceof Api.auth.SentCodeTypeFlashCall ||
+    codeType instanceof Api.auth.SentCodeTypeMissedCall
+  ) {
+    return {
+      viaApp: false,
+      deliveryMethod: 'call',
+      deliveryHint: 'Telegram is placing a verification call to your number.',
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeSetUpEmailRequired) {
+    return {
+      viaApp: false,
+      deliveryMethod: 'setup_email',
+      deliveryHint: 'Telegram requested email setup first. Use the "QR / 1-Tap" tab to sign in instantly!',
+    };
+  }
+  return {
+    viaApp: false,
+    deliveryMethod: 'unknown',
+    deliveryHint: 'Verification code requested. Check your Telegram app chat & SMS, or try "Resend (SMS)" / QR Login.',
+  };
+}
 
 const { CustomFile } = tgClient.uploads;
 const { StringSession: StringSessionCtor } = tgSessions;
@@ -130,6 +201,8 @@ class DirectTelegramStorage {
   private autoChannelPeer: Api.TypeInputPeer | null = null;
   private autoChannelId: string | null = null;
   private autoChannelPromise: Promise<Api.TypeInputPeer> | null = null;
+  private activeMtprotoOps = 0;
+  private idleDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly kvLocks = new Map<string, Promise<unknown>>();
 
   public hasApiCredentials(): boolean {
@@ -348,22 +421,47 @@ class DirectTelegramStorage {
     }
   }
 
-  private makeClient(sessionStr: string): TelegramClient {
+  private makeClient(sessionStr: string, useWSS = false): TelegramClient {
     const creds = getApiCredentials();
     if (!creds) {
       throw new Error('TELEGRAM_API_ID and TELEGRAM_API_HASH must be configured in environment variables.');
     }
     const client = new TelegramClient(new StringSessionCtor(sessionStr), creds.apiId, creds.apiHash, {
-      connectionRetries: 2,
-      useWSS: false,
+      connectionRetries: 3,
+      retryDelay: 500,
+      useWSS,
+      deviceModel: 'StreamVault Web',
+      systemVersion: 'Linux',
+      appVersion: '2.4.0',
+      langCode: 'en',
+      systemLangCode: 'en-US',
     });
     client.setLogLevel('none' as never);
     return client;
   }
 
+  private scheduleServerlessDisconnect(): void {
+    if (!process.env.VERCEL) return;
+    if (this.idleDisconnectTimer) {
+      clearTimeout(this.idleDisconnectTimer);
+    }
+    this.idleDisconnectTimer = setTimeout(() => {
+      this.idleDisconnectTimer = null;
+      if (this.activeMtprotoOps <= 0 && this.client) {
+        const c = this.client;
+        this.client = null;
+        void c.disconnect().catch(() => undefined);
+      }
+    }, 350);
+  }
+
   private async getConnectedClient(): Promise<TelegramClient> {
     if (!this.sessionString) {
       throw new Error('TELEGRAM_SESSION_STRING is not configured yet.');
+    }
+    if (this.idleDisconnectTimer) {
+      clearTimeout(this.idleDisconnectTimer);
+      this.idleDisconnectTimer = null;
     }
     if (this.client && this.client.connected) {
       return this.client;
@@ -392,25 +490,33 @@ class DirectTelegramStorage {
   }
 
   private async withReconnectRetry<T>(op: (client: TelegramClient) => Promise<T>): Promise<T> {
+    this.activeMtprotoOps += 1;
     let lastErr: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const client = await this.getConnectedClient();
-        return await op(client);
-      } catch (err) {
-        lastErr = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        const isTransient =
-          /timeout|not connected|disconnect|connection|econnreset|epipe|broken|socket|network|auth_key/i.test(
-            msg,
-          ) && !/flood|password|session is not authorized/i.test(msg);
-        if (!isTransient || attempt === 1) {
-          throw err;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const client = await this.getConnectedClient();
+          return await op(client);
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isTransient =
+            /timeout|not connected|disconnect|connection|econnreset|epipe|broken|socket|network|auth_key/i.test(
+              msg,
+            ) && !/flood|password|session is not authorized/i.test(msg);
+          if (!isTransient || attempt === 1) {
+            throw err;
+          }
+          await this.resetClient();
         }
-        await this.resetClient();
+      }
+      throw lastErr;
+    } finally {
+      this.activeMtprotoOps = Math.max(0, this.activeMtprotoOps - 1);
+      if (this.activeMtprotoOps === 0) {
+        this.scheduleServerlessDisconnect();
       }
     }
-    throw lastErr;
   }
 
   private async resetClient(): Promise<void> {
@@ -615,9 +721,147 @@ class DirectTelegramStorage {
     }
   }
 
-  public async sendCode(phone: string): Promise<{
+  public async sendCode(phoneRaw: string): Promise<{
+    success: boolean;
+    phone: string;
+    phone_code_hash: string;
+    session_string: string;
+    via_app: boolean;
+    delivery_method: string;
+    delivery_hint: string;
+  }> {
+    const creds = getApiCredentials();
+    if (!creds) {
+      throw new Error('TELEGRAM_API_ID and TELEGRAM_API_HASH must be configured.');
+    }
+    const phone = normalizePhoneNumber(phoneRaw);
+
+    let lastErr: unknown;
+    for (const useWSS of [false, true]) {
+      const client = this.makeClient('', useWSS);
+      try {
+        await client.connect();
+        let sendResult: Api.auth.TypeSentCode;
+        try {
+          sendResult = await client.invoke(
+            new Api.auth.SendCode({
+              phoneNumber: phone,
+              apiId: creds.apiId,
+              apiHash: creds.apiHash,
+              settings: new Api.CodeSettings({}),
+            }),
+          );
+        } catch (err: unknown) {
+          const errMsg = (err as { errorMessage?: string })?.errorMessage || '';
+          if (errMsg === 'AUTH_RESTART') {
+            sendResult = await client.invoke(
+              new Api.auth.SendCode({
+                phoneNumber: phone,
+                apiId: creds.apiId,
+                apiHash: creds.apiHash,
+                settings: new Api.CodeSettings({}),
+              }),
+            );
+          } else {
+            throw err;
+          }
+        }
+
+        if (sendResult instanceof Api.auth.SentCodeSuccess) {
+          const savedSession = readClientSessionString(client);
+          this.sessionString = savedSession;
+          saveFallbackSessionString(savedSession);
+          await this.resetClient();
+          return {
+            success: true,
+            phone,
+            phone_code_hash: '',
+            session_string: savedSession,
+            via_app: true,
+            delivery_method: 'direct',
+            delivery_hint: 'Signed in directly!',
+          };
+        }
+
+        const delivery = describeSentCodeType(sendResult.type);
+        const sessionString = readClientSessionString(client);
+        return {
+          success: true,
+          phone,
+          phone_code_hash: sendResult.phoneCodeHash,
+          session_string: sessionString,
+          via_app: delivery.viaApp,
+          delivery_method: delivery.deliveryMethod,
+          delivery_hint: delivery.deliveryHint,
+        };
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Only fallback to WSS on socket/network failure, not Telegram validation/flood errors
+        if (/PHONE_NUMBER_INVALID|FLOOD_WAIT|PHONE_NUMBER_BANNED|API_ID_INVALID/i.test(msg)) {
+          throw err;
+        }
+      } finally {
+        await client.disconnect().catch(() => undefined);
+      }
+    }
+    throw lastErr;
+  }
+
+  public async resendCode(params: {
+    phone: string;
+    phoneCodeHash: string;
+    sessionString: string;
+  }): Promise<{
     success: boolean;
     phone_code_hash: string;
+    session_string: string;
+    via_app: boolean;
+    delivery_method: string;
+    delivery_hint: string;
+  }> {
+    const phone = normalizePhoneNumber(params.phone);
+    const client = this.makeClient(params.sessionString);
+    try {
+      await client.connect();
+      const resendResult = await client.invoke(
+        new Api.auth.ResendCode({
+          phoneNumber: phone,
+          phoneCodeHash: params.phoneCodeHash,
+        }),
+      );
+      if (resendResult instanceof Api.auth.SentCodeSuccess) {
+        const savedSession = readClientSessionString(client);
+        this.sessionString = savedSession;
+        saveFallbackSessionString(savedSession);
+        await this.resetClient();
+        return {
+          success: true,
+          phone_code_hash: '',
+          session_string: savedSession,
+          via_app: true,
+          delivery_method: 'direct',
+          delivery_hint: 'Signed in directly!',
+        };
+      }
+      const delivery = describeSentCodeType(resendResult.type);
+      return {
+        success: true,
+        phone_code_hash: resendResult.phoneCodeHash,
+        session_string: readClientSessionString(client) || params.sessionString,
+        via_app: delivery.viaApp,
+        delivery_method: delivery.deliveryMethod,
+        delivery_hint: delivery.deliveryHint,
+      };
+    } finally {
+      await client.disconnect().catch(() => undefined);
+    }
+  }
+
+  public async qrStart(): Promise<{
+    login_url: string;
+    qr_data_url: string;
+    expires: number;
     session_string: string;
   }> {
     const creds = getApiCredentials();
@@ -627,12 +871,118 @@ class DirectTelegramStorage {
     const client = this.makeClient('');
     try {
       await client.connect();
-      const { phoneCodeHash } = await client.sendCode(creds, phone.trim());
-      const sessionString = readClientSessionString(client);
+      const result = await client.invoke(
+        new Api.auth.ExportLoginToken({
+          apiId: creds.apiId,
+          apiHash: creds.apiHash,
+          exceptIds: [],
+        }),
+      );
+      if (!(result instanceof Api.auth.LoginToken)) {
+        throw new Error('Telegram did not return a QR login token.');
+      }
+
+      const loginUrl = `tg://login?token=${Buffer.from(result.token).toString('base64url')}`;
+      const qrDataUrl = await QRCode.toDataURL(loginUrl, {
+        width: 240,
+        margin: 1,
+        color: { dark: '#000000', light: '#ffffff' },
+      });
       return {
-        success: true,
-        phone_code_hash: phoneCodeHash,
-        session_string: sessionString,
+        login_url: loginUrl,
+        qr_data_url: qrDataUrl,
+        expires: result.expires,
+        session_string: readClientSessionString(client),
+      };
+    } finally {
+      await client.disconnect().catch(() => undefined);
+    }
+  }
+
+  public async qrPoll(sessionString: string): Promise<{
+    status: 'pending' | 'authorized' | 'needs_password';
+    login_url?: string;
+    qr_data_url?: string;
+    expires?: number;
+    session_string: string;
+  }> {
+    const creds = getApiCredentials();
+    if (!creds) {
+      throw new Error('TELEGRAM_API_ID and TELEGRAM_API_HASH must be configured.');
+    }
+    const client = this.makeClient(sessionString);
+    try {
+      await client.connect();
+      let result: Api.auth.TypeLoginToken;
+      try {
+        result = await client.invoke(
+          new Api.auth.ExportLoginToken({
+            apiId: creds.apiId,
+            apiHash: creds.apiHash,
+            exceptIds: [],
+          }),
+        );
+      } catch (err: unknown) {
+        const errMsg = (err as { errorMessage?: string })?.errorMessage || (err instanceof Error ? err.message : '');
+        if (errMsg === 'SESSION_PASSWORD_NEEDED' || errMsg.includes('SESSION_PASSWORD_NEEDED')) {
+          return {
+            status: 'needs_password',
+            session_string: readClientSessionString(client) || sessionString,
+          };
+        }
+        throw err;
+      }
+
+      if (result instanceof Api.auth.LoginTokenMigrateTo) {
+        await client._switchDC(result.dcId);
+        try {
+          result = await client.invoke(
+            new Api.auth.ImportLoginToken({
+              token: result.token,
+            }),
+          );
+        } catch (err: unknown) {
+          const errMsg = (err as { errorMessage?: string })?.errorMessage || (err instanceof Error ? err.message : '');
+          if (errMsg === 'SESSION_PASSWORD_NEEDED' || errMsg.includes('SESSION_PASSWORD_NEEDED')) {
+            return {
+              status: 'needs_password',
+              session_string: readClientSessionString(client) || sessionString,
+            };
+          }
+          throw err;
+        }
+      }
+
+      if (result instanceof Api.auth.LoginTokenSuccess) {
+        const savedSession = readClientSessionString(client);
+        this.sessionString = savedSession;
+        saveFallbackSessionString(savedSession);
+        await this.resetClient();
+        return {
+          status: 'authorized',
+          session_string: savedSession,
+        };
+      }
+
+      if (!(result instanceof Api.auth.LoginToken)) {
+        return {
+          status: 'pending',
+          session_string: readClientSessionString(client) || sessionString,
+        };
+      }
+
+      const loginUrl = `tg://login?token=${Buffer.from(result.token).toString('base64url')}`;
+      const qrDataUrl = await QRCode.toDataURL(loginUrl, {
+        width: 240,
+        margin: 1,
+        color: { dark: '#000000', light: '#ffffff' },
+      });
+      return {
+        status: 'pending',
+        login_url: loginUrl,
+        qr_data_url: qrDataUrl,
+        expires: result.expires,
+        session_string: readClientSessionString(client) || sessionString,
       };
     } finally {
       await client.disconnect().catch(() => undefined);
@@ -649,13 +999,14 @@ class DirectTelegramStorage {
     needs_password: boolean;
     session_string: string;
   }> {
+    const phone = normalizePhoneNumber(params.phone);
     const client = this.makeClient(params.sessionString);
     try {
       await client.connect();
       try {
         await client.invoke(
           new Api.auth.SignIn({
-            phoneNumber: params.phone.trim(),
+            phoneNumber: phone,
             phoneCodeHash: params.phoneCodeHash,
             phoneCode: params.code.trim(),
           }),

@@ -1364,21 +1364,34 @@ export async function createStreamVaultApp(): Promise<Express> {
 
   // ── Public Catalog Feed & Live SSE ──────────────────────────────────────────
   app.get('/api/catalog', async (req: Request, res: Response) => {
-    await catalogStore.ensureFresh(process.env.VERCEL ? 1000 : 8000);
+    const forceFresh = req.query.fresh === '1';
+    if (forceFresh) {
+      await catalogStore.syncFromTelegram();
+    } else {
+      await catalogStore.ensureFresh(process.env.VERCEL ? 4000 : 8000);
+    }
     const snap = catalogStore.getSnapshot();
-    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
-    res.setHeader('Pragma', 'no-cache');
 
     const telegramConfigured = telegramStorage.isReady();
     if (telegramConfigured && !catalogStore.telegramSynced && snap.items.length === 0) {
+      res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
       res.status(503).json({
         error: catalogStore.lastTelegramError || 'Catalog sync temporarily unavailable.',
       });
       return;
     }
 
+    if (!forceFresh && catalogStore.telegramSynced && snap.items.length > 0) {
+      // Cache non-empty valid catalog briefly on CDN edge so concurrent users share 1 read instead of colliding MTProto sockets
+      res.setHeader('Cache-Control', 'public, max-age=10, s-maxage=20, stale-while-revalidate=60');
+    } else {
+      res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+    }
+
     res.setHeader('ETag', snap.etag);
-    if (req.headers['if-none-match'] === snap.etag) {
+    if (!forceFresh && req.headers['if-none-match'] === snap.etag) {
       res.status(304).end();
       return;
     }
@@ -1514,9 +1527,52 @@ export async function createStreamVaultApp(): Promise<Express> {
         return;
       }
       const result = await telegramStorage.sendCode(phone);
+      if (result.delivery_method === 'direct') {
+        await syncAllFromTelegram();
+      }
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send code' });
+    }
+  });
+
+  app.post('/api/admin/tg/auth/resend-code', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { phone, phone_code_hash, session_string } = req.body as {
+        phone?: string;
+        phone_code_hash?: string;
+        session_string?: string;
+      };
+      const result = await telegramStorage.resendCode({
+        phone: String(phone || ''),
+        phoneCodeHash: String(phone_code_hash || ''),
+        sessionString: String(session_string || ''),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resend code' });
+    }
+  });
+
+  app.post('/api/admin/tg/auth/qr-start', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
+    try {
+      const result = await telegramStorage.qrStart();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate Telegram QR login' });
+    }
+  });
+
+  app.post('/api/admin/tg/auth/qr-poll', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { session_string } = req.body as { session_string?: string };
+      const result = await telegramStorage.qrPoll(String(session_string || ''));
+      if (result.status === 'authorized') {
+        await syncAllFromTelegram();
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'QR login check failed' });
     }
   });
 
@@ -1648,7 +1704,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
       res.setHeader('Content-Type', media.mimeType);
       res.setHeader('Content-Length', String(media.buffer.length));
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.send(media.buffer);
     } catch (err) {
@@ -1674,7 +1730,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
       res.setHeader('Content-Type', media.mimeType);
       res.setHeader('Content-Length', String(media.buffer.length));
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.send(media.buffer);
     } catch (err) {
