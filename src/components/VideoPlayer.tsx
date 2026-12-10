@@ -602,7 +602,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       const pendingResume = pendingTrackResumeRef.current;
       if (pendingResume) {
         pendingTrackResumeRef.current = null;
-        if (pendingResume.time > 0.5 && video.duration && pendingResume.time < video.duration - 1) {
+        if (pendingResume.time > 2.5 && video.duration && pendingResume.time < video.duration - 1) {
           video.currentTime = pendingResume.time;
         }
         if (pendingResume.shouldPlay) {
@@ -968,7 +968,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         shouldPlay: !video.paused,
       };
       setBuffering(true);
-      setSelectedServerTrack(opt.id);
+      const serverTracks = probe && 'audioTracks' in probe ? probe.audioTracks : undefined;
+      const defaultTrack =
+        serverTracks?.find((t) => t.isDefault)?.trackNumber ?? serverTracks?.[0]?.trackNumber ?? null;
+      setSelectedServerTrack(opt.id === defaultTrack ? null : opt.id);
       setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
     }
     setActivePopover('none');

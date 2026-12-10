@@ -8,6 +8,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
 import {
+  getMkvPatchWindowEnd,
   isEbmlStream,
   parseMkvAudioTracks,
   patchMkvDefaultAudioTrack,
@@ -1919,6 +1920,48 @@ export async function createStreamVaultApp(): Promise<Express> {
     { payload: Record<string, unknown>; expiresAt: number }
   >();
 
+  interface CachedMkvHeader {
+    buf: Buffer;
+    totalSizeLabel: string;
+    outType: string;
+    patchWindowEnd: number;
+    expiresAt: number;
+  }
+  const mkvHeaderCache = new Map<string, CachedMkvHeader>();
+
+  function resolveMediaContentType(rawType: string, urlHint: string, dispHint: string): string {
+    const hint = `${urlHint} ${dispHint}`.toLowerCase();
+    let outType = rawType || 'video/mp4';
+    if (outType.includes('application/octet-stream') || outType.includes('binary/octet-stream')) {
+      if (/\.webm(\?|"|$|\s)/i.test(hint)) outType = 'video/webm';
+      else if (/\.mkv(\?|"|$|\s)/i.test(hint)) outType = 'video/x-matroska';
+      else if (/\.ts(\?|"|$|\s)/i.test(hint)) outType = 'video/mp2t';
+      else outType = 'video/mp4';
+    }
+    return outType;
+  }
+
+  function cacheMkvHeaderBuffer(
+    urlKey: string,
+    buf: Buffer,
+    totalSizeLabel: string,
+    outType: string,
+  ): void {
+    const windowEnd = getMkvPatchWindowEnd(buf);
+    if (!windowEnd) return;
+    if (mkvHeaderCache.size >= 16) {
+      const oldestKey = mkvHeaderCache.keys().next().value;
+      if (oldestKey) mkvHeaderCache.delete(oldestKey);
+    }
+    mkvHeaderCache.set(urlKey, {
+      buf,
+      totalSizeLabel,
+      outType,
+      patchWindowEnd: windowEnd,
+      expiresAt: Date.now() + 5 * 60_000,
+    });
+  }
+
   async function resolveContentStreamUrl(contentId: string, episodeId?: string): Promise<string | null> {
     await catalogStore.ensureFresh();
     let fromStore = catalogStore.getById(contentId);
@@ -2376,6 +2419,15 @@ export async function createStreamVaultApp(): Promise<Express> {
             const parsed = parseMkvAudioTracks(fullBuf);
             if (parsed.length > 0) {
               audioTracks = parsed;
+              const cr = response.headers.get('content-range') || '';
+              const crMatch = /^bytes\s+\d+-\d+\/(\d+|\*)$/i.exec(cr.trim());
+              const totalSizeLabel = crMatch ? crMatch[1] : response.headers.get('content-length') || '*';
+              const outType = resolveMediaContentType(
+                response.headers.get('content-type') || '',
+                finalUrl,
+                response.headers.get('content-disposition') || '',
+              );
+              cacheMkvHeaderBuffer(finalUrl, fullBuf, totalSizeLabel, outType);
             }
           }
         }
@@ -2447,7 +2499,7 @@ export async function createStreamVaultApp(): Promise<Express> {
           : null;
       const HEADER_PATCH_LIMIT = 65536;
       const forwardHeaders: Record<string, string> = {};
-      const MAX_PROXY_CHUNK_BYTES = process.env.VERCEL ? 3 * 1024 * 1024 : 12 * 1024 * 1024;
+      const MAX_PROXY_CHUNK_BYTES = process.env.VERCEL ? 4 * 1024 * 1024 : 12 * 1024 * 1024;
       let reqStart = 0;
       let reqEnd: number | null = null;
       const hasClientRange = typeof req.headers.range === 'string';
@@ -2468,7 +2520,38 @@ export async function createStreamVaultApp(): Promise<Express> {
         reqEnd !== null
           ? Math.min(reqEnd, reqStart + MAX_PROXY_CHUNK_BYTES - 1)
           : reqStart + MAX_PROXY_CHUNK_BYTES - 1;
-      const shouldPatchMkvHeader = trackParam !== null && !segParam && reqStart < HEADER_PATCH_LIMIT;
+
+      const rawCachedHead = trackParam !== null && !segParam ? mkvHeaderCache.get(targetUrl) : undefined;
+      const cachedHead = rawCachedHead && rawCachedHead.expiresAt > Date.now() ? rawCachedHead : undefined;
+      const effectivePatchEnd = cachedHead ? cachedHead.patchWindowEnd : HEADER_PATCH_LIMIT;
+
+      // Fast-path: serve small header/metadata ranges straight from RAM cache without touching upstream
+      if (
+        cachedHead &&
+        trackParam !== null &&
+        !segParam &&
+        reqStart < cachedHead.buf.length &&
+        desiredEnd < cachedHead.buf.length
+      ) {
+        const patchedResult = patchMkvDefaultAudioTrack(cachedHead.buf, trackParam);
+        const servedHead = patchedResult ? patchedResult.patched : cachedHead.buf;
+        const outEnd = Math.min(desiredEnd, servedHead.length - 1);
+        const slice = servedHead.subarray(reqStart, outEnd + 1);
+        res.setHeader('Content-Type', cachedHead.outType);
+        res.setHeader('Content-Disposition', 'inline');
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.status(hasClientRange ? 206 : 200);
+        if (hasClientRange) {
+          res.setHeader('Content-Range', `bytes ${reqStart}-${outEnd}/${cachedHead.totalSizeLabel}`);
+        }
+        res.setHeader('Content-Length', String(slice.length));
+        res.end(slice);
+        return;
+      }
+
+      const shouldPatchMkvHeader = trackParam !== null && !segParam && reqStart < effectivePatchEnd;
 
       if (shouldPatchMkvHeader) {
         const upstreamEnd = Math.max(desiredEnd, HEADER_PATCH_LIMIT - 1);
@@ -2477,11 +2560,35 @@ export async function createStreamVaultApp(): Promise<Express> {
         forwardHeaders.Range = `bytes=${reqStart}-${desiredEnd}`;
       }
 
-      const { response, finalUrl } = await fetchWithSafeRedirects(targetUrl, {
-        method: 'GET',
-        headers: forwardHeaders,
-        signal: controller.signal,
-      });
+      const fetchProxyUpstream = async () => {
+        const delaysMs = [350, 850];
+        let attempt = 0;
+        while (true) {
+          const result = await fetchWithSafeRedirects(targetUrl!, {
+            method: 'GET',
+            headers: forwardHeaders,
+            signal: controller.signal,
+          });
+          if (
+            (result.response.status === 429 || result.response.status === 503) &&
+            attempt < delaysMs.length &&
+            !controller.signal.aborted
+          ) {
+            await result.response.body?.cancel().catch(() => undefined);
+            const retryAfterSec = Number(result.response.headers.get('retry-after') || '0');
+            const waitMs =
+              Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                ? Math.min(1500, retryAfterSec * 1000)
+                : delaysMs[attempt];
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+          return result;
+        }
+      };
+
+      const { response, finalUrl } = await fetchProxyUpstream();
 
       if (!response.ok && response.status !== 206) {
         await response.body?.cancel().catch(() => undefined);
@@ -2510,15 +2617,11 @@ export async function createStreamVaultApp(): Promise<Express> {
         return;
       }
 
-      const disp = (response.headers.get('content-disposition') || '').toLowerCase();
-      const hint = `${finalUrl} ${disp}`;
-      let outType = response.headers.get('content-type') || 'video/mp4';
-      if (outType.includes('application/octet-stream') || outType.includes('binary/octet-stream')) {
-        if (/\.webm(\?|"|$|\s)/i.test(hint)) outType = 'video/webm';
-        else if (/\.mkv(\?|"|$|\s)/i.test(hint)) outType = 'video/x-matroska';
-        else if (/\.ts(\?|"|$|\s)/i.test(hint)) outType = 'video/mp2t';
-        else outType = 'video/mp4';
-      }
+      const outType = resolveMediaContentType(
+        response.headers.get('content-type') || '',
+        finalUrl,
+        response.headers.get('content-disposition') || '',
+      );
 
       res.setHeader('Content-Type', outType);
       res.setHeader('Content-Disposition', 'inline');
@@ -2547,14 +2650,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         }
 
         let headBuf: Buffer = Buffer.concat(headChunks);
-        const headerPart = headBuf.subarray(0, Math.min(headBuf.length, HEADER_PATCH_LIMIT));
-        const patchedResult = patchMkvDefaultAudioTrack(headerPart, trackParam);
-        if (patchedResult) {
-          headBuf =
-            headBuf.length > headerPart.length
-              ? Buffer.concat([patchedResult.patched, headBuf.subarray(headerPart.length)])
-              : patchedResult.patched;
-        }
+        const headerPart = Buffer.from(headBuf.subarray(0, Math.min(headBuf.length, HEADER_PATCH_LIMIT)));
 
         // Parse upstream Content-Range / Content-Length to serve exact requested sub-range
         const upstreamCr = response.headers.get('content-range') || '';
@@ -2563,6 +2659,15 @@ export async function createStreamVaultApp(): Promise<Express> {
           ? Number(crMatch[2])
           : (Number(response.headers.get('content-length') || headBuf.length) - 1);
         const totalEntityLabel = crMatch ? crMatch[3] : response.headers.get('content-length') || '*';
+        cacheMkvHeaderBuffer(targetUrl, headerPart, totalEntityLabel, outType);
+
+        const patchedResult = patchMkvDefaultAudioTrack(headerPart, trackParam);
+        if (patchedResult) {
+          headBuf =
+            headBuf.length > headerPart.length
+              ? Buffer.concat([patchedResult.patched, headBuf.subarray(headerPart.length)])
+              : patchedResult.patched;
+        }
         const outEnd = Math.min(desiredEnd, upstreamEndByte);
         const outLen = Math.max(0, outEnd - reqStart + 1);
 

@@ -327,6 +327,12 @@ export function isEbmlStream(buf: Uint8Array): boolean {
   return buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
 }
 
+export function getMkvPatchWindowEnd(buf: Uint8Array): number | null {
+  const located = locateTracksSection(buf);
+  if (!located) return null;
+  return located.voidAfterTracks ? located.voidAfterTracks.end : located.tracksHeader.end;
+}
+
 export function parseMkvAudioTracks(buf: Uint8Array): MkvAudioTrackInfo[] {
   const located = locateTracksSection(buf);
   if (!located) return [];
