@@ -316,6 +316,13 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
       reason: 'Archive links (.zip/.rar) cannot stream. Open the folder in Seedr and copy the inner video/stream URL instead.',
     };
   }
+  if (parsed.hostname.toLowerCase().endsWith('seedr.cc') && lowerPath.startsWith('/app/')) {
+    return {
+      valid: false,
+      reason:
+        'Private Seedr account URLs (/app/...) require login cookies and cannot stream publicly. Copy the direct file CDN URL (ff_get/...) or player media URL instead.',
+    };
+  }
   const hostname = parsed.hostname.toLowerCase();
   if (
     hostname === 'localhost' ||

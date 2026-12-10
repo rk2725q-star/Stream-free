@@ -131,9 +131,14 @@ export function validateContentInput(input: {
     return `Stream URL must start with http:// or https:// (max ${VALIDATION_RULES.URL_MAX} characters).`;
   }
   try {
-    const streamPath = new URL(stream).pathname.toLowerCase();
+    const parsedStream = new URL(stream);
+    const streamHost = parsedStream.hostname.toLowerCase();
+    const streamPath = parsedStream.pathname.toLowerCase();
     if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
       return 'Archive links (.zip/.rar) cannot stream. Open the folder in Seedr and copy the inner video/stream URL instead.';
+    }
+    if (streamHost.endsWith('seedr.cc') && streamPath.startsWith('/app/')) {
+      return 'This is a private Seedr account page URL (/app/...). Open the file and copy its direct CDN download link (ff_get/...) or video stream URL instead.';
     }
   } catch {
     return 'Stream URL is not a valid URL.';
