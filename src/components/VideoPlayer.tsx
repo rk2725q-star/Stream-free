@@ -23,7 +23,6 @@ import {
   RotateCcw,
   RotateCw,
   Settings,
-  Smartphone,
   Sun,
   Unlock,
   Volume2,
@@ -1264,29 +1263,19 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   showStatusHud('Screen Locked');
                 }}
                 aria-label="Lock screen controls"
-                className="min-h-9 min-w-9 px-2.5 py-1 rounded-lg bg-black/65 hover:bg-black/85 border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center justify-center cursor-pointer"
+                className="min-h-9 min-w-9 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center justify-center cursor-pointer"
               >
                 <Lock className="w-3.5 h-3.5" />
               </button>
             )}
-            {!isExpanded && (
-              <button
-                type="button"
-                onClick={() => void enterLandscapeFullscreen()}
-                className="min-h-9 px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <Smartphone className="w-3.5 h-3.5 rotate-90 text-[#E50914]" />
-                Full Screen
-              </button>
-            )}
-            {onOpenVlc && (
+            {isExpanded && onOpenVlc && (
               <button
                 type="button"
                 onClick={() => {
-                  if (isExpanded) void exitLandscapeFullscreen(false);
+                  void exitLandscapeFullscreen(false);
                   onOpenVlc();
                 }}
-                className="min-h-9 px-2.5 py-1 rounded-lg bg-black/70 hover:bg-black/90 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="min-h-9 px-3 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
                 VLC
@@ -1299,7 +1288,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       {/* Center Cinema Playback Controls (Netflix / Hotstar style) */}
       {!isLocked && !autoplayBlocked && !streamError && !buffering && (
         <div
-          className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-6 sm:gap-12 transition-opacity duration-200 z-15 ${
+          className={`pointer-events-none absolute inset-0 flex items-center justify-center gap-6 sm:gap-12 pb-6 sm:pb-0 transition-opacity duration-200 z-15 ${
             controlsVisible ? 'opacity-100' : 'opacity-0'
           }`}
         >
@@ -1314,9 +1303,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             aria-label="Rewind 10 seconds"
             className={`${
               controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
-            } w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/55 hover:bg-black/80 backdrop-blur-md border border-white/15 text-white flex items-center justify-center transition-transform active:scale-90 cursor-pointer`}
+            } w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-black/45 hover:bg-black/75 backdrop-blur-md border border-white/15 text-white flex items-center justify-center transition-transform active:scale-90 cursor-pointer`}
           >
-            <RotateCcw className="w-5 h-5" />
+            <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
           </button>
 
           <button
@@ -1330,12 +1319,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             aria-label={playing ? 'Pause' : 'Play'}
             className={`${
               controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
-            } w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#E50914]/95 hover:bg-[#E50914] text-white flex items-center justify-center shadow-2xl border border-white/20 transition-transform active:scale-95 cursor-pointer`}
+            } w-12 h-12 sm:w-16 sm:h-16 rounded-full bg-[#E50914]/95 hover:bg-[#E50914] text-white flex items-center justify-center shadow-2xl border border-white/20 transition-transform active:scale-95 cursor-pointer`}
           >
             {playing ? (
-              <Pause className="w-6 h-6 sm:w-7 sm:h-7 fill-white" />
+              <Pause className="w-5 h-5 sm:w-7 sm:h-7 fill-white" />
             ) : (
-              <Play className="w-6 h-6 sm:w-7 sm:h-7 fill-white ml-0.5" />
+              <Play className="w-5 h-5 sm:w-7 sm:h-7 fill-white ml-0.5" />
             )}
           </button>
 
@@ -1350,9 +1339,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             aria-label="Forward 10 seconds"
             className={`${
               controlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
-            } w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/55 hover:bg-black/80 backdrop-blur-md border border-white/15 text-white flex items-center justify-center transition-transform active:scale-90 cursor-pointer`}
+            } w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-black/45 hover:bg-black/75 backdrop-blur-md border border-white/15 text-white flex items-center justify-center transition-transform active:scale-90 cursor-pointer`}
           >
-            <RotateCw className="w-5 h-5" />
+            <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
           </button>
         </div>
       )}
@@ -1458,7 +1447,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}
           onTouchEnd={(e) => e.stopPropagation()}
-          className={`${safeBottomClass} absolute inset-x-0 bottom-0 bg-linear-to-t from-black/95 via-black/75 to-transparent pt-8 space-y-2 transition-opacity duration-200 z-20 ${
+          className={`${safeBottomClass} absolute inset-x-0 bottom-0 bg-linear-to-t from-black/90 via-black/55 to-transparent pt-6 space-y-1.5 transition-opacity duration-200 z-20 ${
             controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -1513,9 +1502,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 {formatTimecode(hoverRatio * duration)}
               </div>
             )}
-            <div className="relative w-full h-1.5 group-hover/bar:h-2 transition-all rounded-full bg-white/20 overflow-hidden">
+            <div className="relative w-full h-1 group-hover/bar:h-1.5 transition-all rounded-full bg-white/25 overflow-hidden">
               <div
-                className="absolute inset-y-0 left-0 bg-white/35 rounded-full"
+                className="absolute inset-y-0 left-0 bg-white/40 rounded-full"
                 style={{ width: `${bufferedPct}%` }}
               />
               <div
@@ -1524,7 +1513,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               />
             </div>
             <div
-              className="pointer-events-none absolute w-3.5 h-3.5 -ml-1.5 rounded-full bg-[#E50914] ring-2 ring-white shadow-md transition-transform group-hover/bar:scale-125"
+              className="pointer-events-none absolute w-3 h-3 -ml-1.5 rounded-full bg-[#E50914] ring-2 ring-white shadow-md transition-transform group-hover/bar:scale-125"
               style={{ left: `${playedPct}%` }}
             />
           </div>
@@ -1574,9 +1563,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                     type="button"
                     onClick={() => setActivePopover((p) => (p === 'quality' ? 'none' : 'quality'))}
                     aria-label="Stream quality"
-                    className="min-h-9 px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    className="min-h-8 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   >
-                    <Settings className="w-3.5 h-3.5 text-zinc-300" />
+                    <Settings className="w-3.5 h-3.5 text-zinc-200" />
                     <span>{activeQualityLabel}</span>
                   </button>
                   {activePopover === 'quality' && (
@@ -1605,26 +1594,28 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 </div>
               )}
 
-              {/* Fit / Fill Notch / Cinema Zoom */}
-              <button
-                type="button"
-                onClick={cycleFitMode}
-                aria-label="Cycle screen fit mode"
-                title="Cycle Fit / Fill Notch / Zoom"
-                className="min-h-9 px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-medium text-zinc-200 hover:bg-zinc-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                {fitMode === 'contain' ? (
-                  <>
-                    <Minimize2 className="w-3.5 h-3.5" />
-                    <span>Fit</span>
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 className="w-3.5 h-3.5 text-[#E50914]" />
-                    <span>{fitMode === 'cover' ? 'Fill' : 'Zoom'}</span>
-                  </>
-                )}
-              </button>
+              {/* Fit / Fill Notch / Cinema Zoom (Shown cleanly in fullscreen) */}
+              {isExpanded && (
+                <button
+                  type="button"
+                  onClick={cycleFitMode}
+                  aria-label="Cycle screen fit mode"
+                  title="Cycle Fit / Fill Notch / Zoom"
+                  className="min-h-8 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  {fitMode === 'contain' ? (
+                    <>
+                      <Minimize2 className="w-3.5 h-3.5" />
+                      <span>Fit</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="w-3.5 h-3.5 text-[#E50914]" />
+                      <span>{fitMode === 'cover' ? 'Fill' : 'Zoom'}</span>
+                    </>
+                  )}
+                </button>
+              )}
 
               {/* Speed Picker */}
               <div className="relative">
@@ -1632,7 +1623,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   type="button"
                   onClick={() => setActivePopover((p) => (p === 'speed' ? 'none' : 'speed'))}
                   aria-label="Playback speed"
-                  className="min-h-9 px-2.5 py-1 rounded-md bg-zinc-900/90 border border-zinc-700 text-xs font-mono-tabular text-zinc-200 hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
+                  className="min-h-8 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-mono-tabular text-zinc-100 cursor-pointer whitespace-nowrap"
                 >
                   {playbackRate}x
                 </button>
