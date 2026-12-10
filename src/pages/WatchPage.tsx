@@ -18,7 +18,7 @@ import { MediaThumbnail } from '../components/MediaThumbnail';
 import { VideoPlayer, type VideoPlayerHandle } from '../components/VideoPlayer';
 import { useAuth } from '../context/AuthContext';
 import { useCatalog } from '../context/CatalogContext';
-import { isMultiLanguageContent, usePlayback } from '../context/PlaybackContext';
+import { describeContentAudio, usePlayback } from '../context/PlaybackContext';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
 import { summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode, StreamProbeResult } from '../types/streamvault';
@@ -221,7 +221,8 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   }
 
   const inWatchlist = profile?.watchlist.includes(content.id) ?? false;
-  const isMultiAudio = isMultiLanguageContent(content, activeEpisode, effectiveProbe);
+  const audioSummary = describeContentAudio(content, activeEpisode, effectiveProbe);
+  const isMultiAudio = audioSummary.isMultiAudio;
   const resolvedStreamUrl =
     (effectiveProbe && 'directUrl' in effectiveProbe && effectiveProbe.directUrl) ||
     activeEpisode?.streamUrl ||
@@ -409,10 +410,23 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               </button>
             </div>
 
-            {isMultiAudio && (
-              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 leading-relaxed">
-                <span className="font-semibold text-amber-300">Multi-language movie?</span> Please watch in{' '}
-                <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
+            {isMultiAudio ? (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 leading-relaxed space-y-0.5">
+                <p className="font-semibold text-amber-300">
+                  Multi-Language Audio ({audioSummary.languagesSummary})
+                </p>
+                <p>
+                  Please watch in <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300 flex items-center justify-between gap-2">
+                <span>
+                  Single Audio: <span className="font-semibold text-white">{audioSummary.languagesSummary}</span>
+                </span>
+                <span className="text-[11px] text-emerald-400 font-medium shrink-0">
+                  Browser &amp; VLC
+                </span>
               </div>
             )}
 

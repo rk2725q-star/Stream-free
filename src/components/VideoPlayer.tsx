@@ -32,7 +32,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../context/AuthContext';
-import { isMultiLanguageContent } from '../context/PlaybackContext';
+import { describeContentAudio } from '../context/PlaybackContext';
 import {
   enterBrowserFullscreenLandscape,
   exitBrowserFullscreen,
@@ -1142,7 +1142,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       ? 'Auto'
       : qualityOptions.find((q) => q.index === selectedQuality)?.label || 'Auto';
   const activeAudioTrack = audioTracks.find((t) => t.active) || audioTracks[0] || null;
-  const activeAudioShortLabel = activeAudioTrack ? activeAudioTrack.shortLabel : 'Audio';
+  const audioSummary = describeContentAudio(content, episode, probe);
+  const activeAudioShortLabel = activeAudioTrack
+    ? activeAudioTrack.shortLabel
+    : audioSummary.isMultiAudio
+      ? 'Multi'
+      : deriveShortLangLabel(content.language, content.language, 0);
 
   if (probing) {
     return (
@@ -1781,7 +1786,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               {/* Audio Language & Multi-Audio VLC Notice */}
               {(audioTracks.length > 0 ||
                 subtitleTracks.length > 0 ||
-                isMultiLanguageContent(content, episode, probe)) && (() => {
+                Boolean(content.language.trim())) && (() => {
                 const isBrowserSwitchable = audioTracks.some(
                   (t) => t.source === 'hls' || t.source === 'native',
                 );
@@ -1821,39 +1826,48 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
                         {!isBrowserSwitchable && (
                           <div className="space-y-2 p-1">
-                            {audioTracks.length > 0 && (
-                              <div className="space-y-1">
-                                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                                  Detected Languages
+                            {audioSummary.isMultiAudio ? (
+                              <>
+                                {audioTracks.length > 0 && (
+                                  <div className="space-y-1">
+                                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                      Detected Languages
+                                    </p>
+                                    <div className="flex flex-wrap gap-1">
+                                      {audioTracks.map((track) => (
+                                        <span
+                                          key={`${track.source}-${track.id}`}
+                                          className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-200"
+                                        >
+                                          {track.label}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                                <p className="text-[11px] leading-relaxed text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2">
+                                  Browser playback cannot switch multi-language tracks ({audioSummary.languagesSummary}). Please watch in{' '}
+                                  <span className="font-semibold text-white">VLC Player</span> to change audio &amp; subtitles.
                                 </p>
-                                <div className="flex flex-wrap gap-1">
-                                  {audioTracks.map((track) => (
-                                    <span
-                                      key={`${track.source}-${track.id}`}
-                                      className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-200"
-                                    >
-                                      {track.label}
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                            )}
-                            <p className="text-[11px] leading-relaxed text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2">
-                              Browser playback cannot switch multi-language MKV tracks. Please watch in{' '}
-                              <span className="font-semibold text-white">VLC Player</span> to change audio &amp; subtitles.
-                            </p>
-                            {onOpenVlc && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setActivePopover('none');
-                                  launchVlcFromPlayer();
-                                }}
-                                className="w-full min-h-9 px-3 py-1.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                              >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                                Open in VLC Player
-                              </button>
+                                {onOpenVlc && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActivePopover('none');
+                                      launchVlcFromPlayer();
+                                    }}
+                                    className="w-full min-h-9 px-3 py-1.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                    Open in VLC Player
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <p className="text-xs text-zinc-300 px-1 py-0.5">
+                                Single Language Audio:{' '}
+                                <span className="font-semibold text-white">{audioSummary.languagesSummary}</span>
+                              </p>
                             )}
                           </div>
                         )}

@@ -7,7 +7,7 @@ export const VALIDATION_RULES = {
   DURATION_MIN: 1,
   DURATION_MAX: 60,
   LANGUAGE_MIN: 1,
-  LANGUAGE_MAX: 40,
+  LANGUAGE_MAX: 80,
   INDUSTRY_MIN: 1,
   INDUSTRY_MAX: 60,
   DESCRIPTION_MIN: 1,
@@ -28,6 +28,15 @@ export const VALIDATION_RULES = {
   THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+|\/api\/tg\/file\/[A-Za-z0-9_-]{8,220})$/,
   ID_REGEX: /^[a-zA-Z0-9_-]+$/,
 } as const;
+
+export const LANGUAGE_OPTIONS = [
+  'Tamil',
+  'Telugu',
+  'Hindi',
+  'Malayalam',
+  'Kannada',
+  'English',
+] as const;
 
 export const INDUSTRY_OPTIONS = [
   'Tamil (Kollywood)',

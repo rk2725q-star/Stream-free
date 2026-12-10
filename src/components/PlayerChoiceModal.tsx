@@ -4,8 +4,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
 import {
   buildVlcLaunchUri,
+  describeContentAudio,
   downloadVlcPlaylistFile,
-  isMultiLanguageContent,
   resolveDefaultEpisode,
   usePlayback,
 } from '../context/PlaybackContext';
@@ -101,11 +101,12 @@ export function PlayerChoiceModal() {
     { value: 'vlc', label: 'Always VLC' },
   ];
 
-  const isMultiAudio = useMemo(() => {
-    if (!choiceRequest) return false;
+  const audioSummary = useMemo(() => {
+    if (!choiceRequest) return null;
     const cachedProbe = getCachedProbe(choiceRequest.content, selectedEpisode);
-    return isMultiLanguageContent(choiceRequest.content, selectedEpisode, cachedProbe);
+    return describeContentAudio(choiceRequest.content, selectedEpisode, cachedProbe);
   }, [choiceRequest, getCachedProbe, selectedEpisode]);
+  const isMultiAudio = audioSummary?.isMultiAudio ?? false;
 
   const handleChooseBrowser = () => {
     if (!choiceRequest) return;
@@ -189,7 +190,10 @@ export function PlayerChoiceModal() {
                       {choiceRequest.content.title}
                     </h2>
                     <p className="text-xs text-zinc-400 truncate mt-0.5">
-                      {choiceRequest.content.year} · {choiceRequest.content.industry}
+                      {choiceRequest.content.year} · {choiceRequest.content.industry} ·{' '}
+                      <span className={isMultiAudio ? 'text-amber-300 font-medium' : 'text-zinc-200 font-medium'}>
+                        {choiceRequest.content.language}
+                      </span>
                     </p>
                   </div>
                 </div>
@@ -272,11 +276,27 @@ export function PlayerChoiceModal() {
                 </div>
               )}
 
-              {isMultiAudio && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
-                  <span className="font-semibold text-amber-300">Multi-Language Notice:</span> Please watch in{' '}
-                  <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
-                </div>
+              {audioSummary && (
+                isMultiAudio ? (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed space-y-0.5">
+                    <p className="font-semibold text-amber-300">
+                      Multi-Language Audio · {audioSummary.languagesSummary}
+                    </p>
+                    <p>
+                      Please watch in <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2 text-xs text-zinc-300 flex items-center justify-between gap-2">
+                    <span>
+                      Audio: <span className="font-semibold text-white">{audioSummary.languagesSummary}</span>{' '}
+                      <span className="text-zinc-400">(Single Language)</span>
+                    </span>
+                    <span className="text-[11px] text-emerald-400 font-medium shrink-0">
+                      Browser &amp; VLC
+                    </span>
+                  </div>
+                )
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

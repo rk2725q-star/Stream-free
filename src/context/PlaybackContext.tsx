@@ -134,7 +134,27 @@ export function isMultiLanguageContent(
   }
   const stream = episode?.streamUrl || content.streamUrl || '';
   const meta = `${content.language} ${content.title} ${stream}`;
-  return /multi|dual|\+|\.mkv(\?|$)|%2B/i.test(meta);
+  return /multi|dual|\+|,|\.mkv(\?|$)|%2B/i.test(meta);
+}
+
+export interface ContentAudioSummary {
+  isMultiAudio: boolean;
+  languagesSummary: string;
+}
+
+export function describeContentAudio(
+  content: ContentItem,
+  episode?: SeriesEpisode,
+  probe?: StreamProbeResult | null,
+): ContentAudioSummary {
+  const probeTracks =
+    probe && 'audioTracks' in probe && probe.audioTracks ? probe.audioTracks : [];
+  const isMultiAudio = isMultiLanguageContent(content, episode, probe);
+  const languagesSummary =
+    probeTracks.length > 1
+      ? probeTracks.map((t) => t.label).join(' · ')
+      : content.language.trim() || 'Default Audio';
+  return { isMultiAudio, languagesSummary };
 }
 
 interface ChoiceRequest {

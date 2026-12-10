@@ -21,6 +21,7 @@ import { getAdminBearerToken, getAdminRequestHeaders, setAdminBearerToken } from
 import {
   GENRE_OPTIONS,
   INDUSTRY_OPTIONS,
+  LANGUAGE_OPTIONS,
   inferIndustryFromLanguage,
   summarizeSeriesDuration,
   validateContentInput,
@@ -1492,7 +1493,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
                 <div>
                   <label htmlFor="language-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Language
+                    Audio Language
                   </label>
                   <input
                     id="language-input"
@@ -1506,9 +1507,96 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         language: nextLang,
                       }));
                     }}
-                    placeholder="Tamil, Telugu, English..."
+                    placeholder="Tamil, Multi Audio (Tam + Tel)..."
                     className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                   />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-zinc-300">
+                    Audio Track Type (Shown to users before playing)
+                  </span>
+                  <div className="inline-flex rounded-lg bg-zinc-950 border border-zinc-800 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const firstMatched =
+                          LANGUAGE_OPTIONS.find((l) =>
+                            form.language.toLowerCase().includes(l.toLowerCase()),
+                          ) || 'Tamil';
+                        setForm((p) => ({ ...p, language: firstMatched }));
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                        !/\b(multi|dual)\b|\+|,/i.test(form.language)
+                          ? 'bg-[#E50914] text-white'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Single Language
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (/\b(multi|dual)\b|\+|,/i.test(form.language)) return;
+                        const matched = LANGUAGE_OPTIONS.find(
+                          (l) => l.toLowerCase() === form.language.trim().toLowerCase(),
+                        );
+                        setForm((p) => ({
+                          ...p,
+                          language: matched ? `Multi Audio (${matched})` : 'Multi Audio',
+                        }));
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                        /\b(multi|dual)\b|\+|,/i.test(form.language)
+                          ? 'bg-amber-500 text-zinc-950 font-semibold'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      Multi Audio
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {LANGUAGE_OPTIONS.map((lang) => {
+                    const isMultiMode = /\b(multi|dual)\b|\+|,/i.test(form.language);
+                    const isSelected = isMultiMode
+                      ? form.language.toLowerCase().includes(lang.toLowerCase())
+                      : form.language.trim().toLowerCase() === lang.toLowerCase();
+                    return (
+                      <button
+                        key={lang}
+                        type="button"
+                        onClick={() => {
+                          if (!isMultiMode) {
+                            setForm((p) => ({ ...p, language: lang }));
+                            return;
+                          }
+                          const picked = LANGUAGE_OPTIONS.filter((opt) =>
+                            opt === lang
+                              ? !isSelected
+                              : form.language.toLowerCase().includes(opt.toLowerCase()),
+                          );
+                          setForm((p) => ({
+                            ...p,
+                            language:
+                              picked.length > 0 ? `Multi Audio (${picked.join(', ')})` : 'Multi Audio',
+                          }));
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                          isSelected
+                            ? isMultiMode
+                              ? 'bg-amber-500/20 border-amber-500/60 text-amber-200'
+                              : 'bg-[#E50914] border-[#E50914] text-white'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {lang}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

@@ -506,8 +506,8 @@ function validateServerContentPayload(body: unknown): {
     return { error: 'Select between 1 and 8 genres.' };
   }
   const language = typeof b.language === 'string' ? b.language.trim() : '';
-  if (language.length < 1 || language.length > 40) {
-    return { error: 'Language must be between 1 and 40 characters.' };
+  if (language.length < 1 || language.length > 80) {
+    return { error: 'Language must be between 1 and 80 characters.' };
   }
   const industry =
     typeof b.industry === 'string' && b.industry.trim().length > 0
