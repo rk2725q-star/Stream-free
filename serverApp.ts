@@ -309,6 +309,13 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { valid: false, reason: 'Stream URL must start with http:// or https://.' };
   }
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (/\.(zip|rar|7z)$/.test(lowerPath) || lowerPath.includes('/get_zip_')) {
+    return {
+      valid: false,
+      reason: 'Archive links (.zip/.rar) cannot stream. Open the folder in Seedr and copy the inner video/stream URL instead.',
+    };
+  }
   const hostname = parsed.hostname.toLowerCase();
   if (
     hostname === 'localhost' ||

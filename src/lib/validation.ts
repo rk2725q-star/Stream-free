@@ -130,6 +130,14 @@ export function validateContentInput(input: {
   if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
     return `Stream URL must start with http:// or https:// (max ${VALIDATION_RULES.URL_MAX} characters).`;
   }
+  try {
+    const streamPath = new URL(stream).pathname.toLowerCase();
+    if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
+      return 'Archive links (.zip/.rar) cannot stream. Open the folder in Seedr and copy the inner video/stream URL instead.';
+    }
+  } catch {
+    return 'Stream URL is not a valid URL.';
+  }
 
   if (input.type === 'series' && input.seasons !== undefined) {
     if (!Array.isArray(input.seasons) || input.seasons.length === 0 || input.seasons.length > VALIDATION_RULES.SEASONS_MAX) {
