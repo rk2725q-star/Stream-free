@@ -12,6 +12,7 @@ import {
   Copy,
   ExternalLink,
   FastForward,
+  Languages,
   Loader2,
   Lock,
   Maximize,
@@ -64,6 +65,76 @@ interface QualityOption {
   index: number;
   label: string;
   height: number;
+}
+
+interface AudioTrackOption {
+  id: number;
+  source: 'hls' | 'native' | 'server';
+  label: string;
+  shortLabel: string;
+  language: string;
+  codec?: string;
+  active: boolean;
+}
+
+interface SubtitleTrackOption {
+  id: number;
+  source: 'hls' | 'native';
+  label: string;
+  active: boolean;
+}
+
+function deriveShortLangLabel(language: string, label: string, index: number): string {
+  const map: Record<string, string> = {
+    tam: 'TA',
+    ta: 'TA',
+    tamil: 'TA',
+    tel: 'TE',
+    te: 'TE',
+    telugu: 'TE',
+    hin: 'HI',
+    hi: 'HI',
+    hindi: 'HI',
+    mal: 'ML',
+    ml: 'ML',
+    malayalam: 'ML',
+    kan: 'KN',
+    kn: 'KN',
+    kannada: 'KN',
+    eng: 'EN',
+    en: 'EN',
+    english: 'EN',
+    kor: 'KO',
+    ko: 'KO',
+    jpn: 'JA',
+    ja: 'JA',
+    spa: 'ES',
+    es: 'ES',
+    fre: 'FR',
+    fra: 'FR',
+    fr: 'FR',
+  };
+  const key = language.trim().toLowerCase();
+  if (map[key]) return map[key];
+  const labelWord = label.trim().split(/[\s(·]/)[0]?.toLowerCase() || '';
+  if (map[labelWord]) return map[labelWord];
+  const clean = (language && language !== 'und' ? language : label).replace(/[^a-zA-Z]/g, '');
+  return clean ? clean.slice(0, 2).toUpperCase() : `A${index + 1}`;
+}
+
+interface NativeAudioTrackItem {
+  id?: string;
+  kind?: string;
+  label?: string;
+  language?: string;
+  enabled: boolean;
+}
+
+interface NativeAudioTrackList {
+  length: number;
+  [index: number]: NativeAudioTrackItem;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
 }
 
 function formatTimecode(seconds: number): string {
@@ -131,7 +202,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [probe, setProbe] = useState<StreamProbeResult | null>(preloadedProbe ?? null);
   const [probing, setProbing] = useState(preloadedProbe ? false : true);
   const [useProxySource, setUseProxySource] = useState(false);
+  const [selectedServerTrack, setSelectedServerTrack] = useState<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const pendingTrackResumeRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(false);
@@ -148,10 +221,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [draggingSeek, setDraggingSeek] = useState(false);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
 
-  // Quality & popovers
+  // Quality, audio/subtitle tracks & popovers
   const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
   const [selectedQuality, setSelectedQuality] = useState<number>(-1);
-  const [activePopover, setActivePopover] = useState<'none' | 'quality' | 'speed'>('none');
+  const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>([]);
+  const [subtitleTracks, setSubtitleTracks] = useState<SubtitleTrackOption[]>([]);
+  const [activePopover, setActivePopover] = useState<'none' | 'quality' | 'speed' | 'audio'>('none');
 
   // Fullscreen, fit, lock & HUD state
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(() =>
@@ -373,10 +448,17 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   }, [preloadedProbe]);
 
   useEffect(() => {
+    setSelectedServerTrack(null);
+    pendingTrackResumeRef.current = null;
+  }, [content.id, effectiveStreamUrl]);
+
+  useEffect(() => {
     setNextEpDismissed(false);
     setNextEpCountdown(null);
     setQualityOptions([]);
     setSelectedQuality(-1);
+    setAudioTracks([]);
+    setSubtitleTracks([]);
 
     if (preloadedProbe || probingExternal) {
       setProbing(probingExternal);
@@ -447,12 +529,90 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
 
     const directSrc = (probe.directUrl || effectiveStreamUrl).trim();
-    const proxySrc = probe.proxyUrl || `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
-    const activeSrc = useProxySource ? proxySrc : directSrc;
+    const proxyBase = probe.proxyUrl || `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
+    const proxyWithTrack =
+      selectedServerTrack !== null
+        ? `${proxyBase}${proxyBase.includes('?') ? '&' : '?'}track=${selectedServerTrack}`
+        : proxyBase;
+    const activeSrc =
+      selectedServerTrack !== null ? proxyWithTrack : useProxySource ? proxyBase : directSrc;
     const isHls = probe.kind === 'hls' || /\.m3u8(\?.*)?$/i.test(activeSrc);
+
+    const syncServerProbeTracks = () => {
+      if ('audioTracks' in probe && probe.audioTracks && probe.audioTracks.length > 0) {
+        const list = probe.audioTracks.map((t, idx) => ({
+          id: t.trackNumber,
+          source: 'server' as const,
+          label: t.label,
+          shortLabel: deriveShortLangLabel(t.language, t.label, idx),
+          language: t.language,
+          codec: t.codec,
+          active:
+            selectedServerTrack !== null
+              ? t.trackNumber === selectedServerTrack
+              : Boolean(t.isDefault) || idx === 0,
+        }));
+        setAudioTracks(list);
+      }
+    };
+
+    const syncNativeTracks = () => {
+      const nativeAudio = (video as unknown as { audioTracks?: NativeAudioTrackList }).audioTracks;
+      if (nativeAudio && nativeAudio.length > 0) {
+        const list: AudioTrackOption[] = [];
+        for (let i = 0; i < nativeAudio.length; i += 1) {
+          const t = nativeAudio[i];
+          const lang = (t.language || 'und').trim();
+          const rawLabel = (t.label || '').trim();
+          const label = rawLabel || (lang !== 'und' ? lang.toUpperCase() : `Track ${i + 1}`);
+          list.push({
+            id: i,
+            source: 'native',
+            label,
+            shortLabel: deriveShortLangLabel(lang, label, i),
+            language: lang,
+            active: Boolean(t.enabled),
+          });
+        }
+        setAudioTracks(list);
+      } else {
+        syncServerProbeTracks();
+      }
+
+      if (video.textTracks && video.textTracks.length > 0) {
+        const subs: SubtitleTrackOption[] = [];
+        for (let i = 0; i < video.textTracks.length; i += 1) {
+          const tt = video.textTracks[i];
+          if (tt.kind !== 'subtitles' && tt.kind !== 'captions') continue;
+          subs.push({
+            id: i,
+            source: 'native',
+            label: tt.label || (tt.language ? tt.language.toUpperCase() : `Subtitle ${i + 1}`),
+            active: tt.mode === 'showing',
+          });
+        }
+        setSubtitleTracks(subs);
+      }
+    };
 
     const restoreSavedPosition = () => {
       setBuffering(false);
+      syncNativeTracks();
+
+      const pendingResume = pendingTrackResumeRef.current;
+      if (pendingResume) {
+        pendingTrackResumeRef.current = null;
+        if (pendingResume.time > 0.5 && video.duration && pendingResume.time < video.duration - 1) {
+          video.currentTime = pendingResume.time;
+        }
+        if (pendingResume.shouldPlay) {
+          void video.play().catch(() => {
+            setAutoplayBlocked(true);
+          });
+        }
+        return;
+      }
+
       const saved = getLocalProgress(progressStorageId);
       if (saved > 5 && video.duration && saved < video.duration - 10) {
         video.currentTime = saved;
@@ -475,6 +635,34 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         startLevel: -1,
       });
       hlsRef.current = hls;
+
+      const syncHlsTracks = () => {
+        if (hls.audioTracks && hls.audioTracks.length > 0) {
+          setAudioTracks(
+            hls.audioTracks.map((t, idx) => ({
+              id: t.id,
+              source: 'hls',
+              label: t.name || (t.lang ? t.lang.toUpperCase() : `Audio ${idx + 1}`),
+              shortLabel: deriveShortLangLabel(t.lang || '', t.name || '', idx),
+              language: t.lang || 'und',
+              active: t.id === hls.audioTrack,
+            })),
+          );
+        } else {
+          syncServerProbeTracks();
+        }
+        if (hls.subtitleTracks && hls.subtitleTracks.length > 0) {
+          setSubtitleTracks(
+            hls.subtitleTracks.map((s, idx) => ({
+              id: s.id,
+              source: 'hls',
+              label: s.name || (s.lang ? s.lang.toUpperCase() : `Subtitle ${idx + 1}`),
+              active: s.id === hls.subtitleTrack,
+            })),
+          );
+        }
+      };
+
       hls.loadSource(activeSrc);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
@@ -487,8 +675,13 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           .sort((a, b) => b.height - a.height);
         setQualityOptions(levels);
         setSelectedQuality(-1);
+        syncHlsTracks();
         restoreSavedPosition();
       });
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncHlsTracks);
+      hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, syncHlsTracks);
+      hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, syncHlsTracks);
+      hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, syncHlsTracks);
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
         if (!useProxySource) {
@@ -503,10 +696,23 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         }
       });
     } else {
+      syncServerProbeTracks();
       video.setAttribute('referrerpolicy', 'no-referrer');
       video.src = activeSrc;
       const onLoaded = () => restoreSavedPosition();
       video.addEventListener('loadedmetadata', onLoaded, { once: true });
+
+      const nativeAudio = (video as unknown as { audioTracks?: NativeAudioTrackList }).audioTracks;
+      nativeAudio?.addEventListener?.('addtrack', syncNativeTracks);
+      nativeAudio?.addEventListener?.('change', syncNativeTracks);
+      return () => {
+        nativeAudio?.removeEventListener?.('addtrack', syncNativeTracks);
+        nativeAudio?.removeEventListener?.('change', syncNativeTracks);
+        if (hlsRef.current) {
+          hlsRef.current.destroy();
+          hlsRef.current = null;
+        }
+      };
     }
 
     return () => {
@@ -525,6 +731,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     probing,
     progressStorageId,
     retryNonce,
+    selectedServerTrack,
     useProxySource,
   ]);
 
@@ -737,6 +944,67 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     revealControls();
   };
 
+  const applyAudioTrack = (opt: AudioTrackOption) => {
+    const video = videoRef.current;
+    if (opt.source === 'hls' && hlsRef.current) {
+      hlsRef.current.audioTrack = opt.id;
+      setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
+    } else if (opt.source === 'native' && video) {
+      const nativeAudio = (video as unknown as { audioTracks?: NativeAudioTrackList }).audioTracks;
+      if (nativeAudio) {
+        for (let i = 0; i < nativeAudio.length; i += 1) {
+          nativeAudio[i].enabled = i === opt.id;
+        }
+      }
+      setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
+    } else if (opt.source === 'server' && video) {
+      if (opt.active) {
+        setActivePopover('none');
+        revealControls();
+        return;
+      }
+      pendingTrackResumeRef.current = {
+        time: video.currentTime || 0,
+        shouldPlay: !video.paused,
+      };
+      setBuffering(true);
+      setSelectedServerTrack(opt.id);
+      setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
+    }
+    setActivePopover('none');
+    showStatusHud(`Audio: ${opt.label}`);
+    revealControls();
+  };
+
+  const applySubtitleTrack = (trackId: number, label: string) => {
+    const video = videoRef.current;
+    const hls = hlsRef.current;
+    if (hls && subtitleTracks.some((s) => s.source === 'hls')) {
+      hls.subtitleTrack = trackId;
+    } else if (video && video.textTracks) {
+      for (let i = 0; i < video.textTracks.length; i += 1) {
+        video.textTracks[i].mode = i === trackId ? 'showing' : 'disabled';
+      }
+    }
+    setSubtitleTracks((prev) => prev.map((s) => ({ ...s, active: s.id === trackId })));
+    setActivePopover('none');
+    showStatusHud(trackId === -1 ? 'Subtitles Off' : `Subtitles: ${label}`);
+    revealControls();
+  };
+
+  const launchVlcFromPlayer = () => {
+    const video = videoRef.current;
+    if (video && !video.paused) {
+      video.pause();
+    }
+    onOpenVlc?.();
+    if (isExpanded) {
+      window.setTimeout(() => {
+        void exitLandscapeFullscreen(false);
+      }, 150);
+    }
+  };
+
   // Pointer / Touch Seekbar scrubbing
   const seekFromClientPoint = (clientX: number, clientY: number) => {
     const bar = progressBarRef.current;
@@ -912,6 +1180,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     selectedQuality === -1
       ? 'Auto'
       : qualityOptions.find((q) => q.index === selectedQuality)?.label || 'Auto';
+  const activeAudioTrack = audioTracks.find((t) => t.active) || audioTracks[0] || null;
+  const activeAudioShortLabel = activeAudioTrack ? activeAudioTrack.shortLabel : 'Audio';
 
   if (probing) {
     return (
@@ -944,10 +1214,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               {onOpenVlc && (
                 <button
                   type="button"
-                  onClick={() => {
-                    void exitLandscapeFullscreen(false);
-                    onOpenVlc();
-                  }}
+                  onClick={launchVlcFromPlayer}
                   className="pointer-events-auto min-h-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
@@ -1113,7 +1380,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           }
         }}
         onError={() => {
-          if (!useProxySource) {
+          if (!useProxySource && selectedServerTrack === null) {
             setUseProxySource(true);
             return;
           }
@@ -1271,10 +1538,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             {isExpanded && onOpenVlc && (
               <button
                 type="button"
-                onClick={() => {
-                  void exitLandscapeFullscreen(false);
-                  onOpenVlc();
-                }}
+                onClick={launchVlcFromPlayer}
                 className="min-h-9 px-3 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
@@ -1407,6 +1671,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             <button
               type="button"
               onClick={() => {
+                setSelectedServerTrack(null);
                 setUseProxySource(false);
                 setStreamError(null);
                 setRetryNonce((n) => n + 1);
@@ -1418,10 +1683,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             {onOpenVlc && (
               <button
                 type="button"
-                onClick={() => {
-                  if (isExpanded) void exitLandscapeFullscreen(false);
-                  onOpenVlc();
-                }}
+                onClick={launchVlcFromPlayer}
                 className="min-h-10 px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -1556,6 +1818,79 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             </div>
 
             <div className="relative flex items-center gap-1.5 shrink-0">
+              {/* Audio Language & Subtitles Picker */}
+              {(audioTracks.length > 0 || subtitleTracks.length > 0) && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setActivePopover((p) => (p === 'audio' ? 'none' : 'audio'))}
+                    aria-label="Audio language and subtitles"
+                    className="min-h-8 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  >
+                    <Languages className="w-3.5 h-3.5 text-zinc-200" />
+                    <span>{activeAudioShortLabel}</span>
+                  </button>
+                  {activePopover === 'audio' && (
+                    <div className="absolute bottom-11 right-0 w-56 max-h-64 overflow-y-auto rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-zinc-800 p-1.5 shadow-2xl z-30 space-y-1">
+                      {audioTracks.length > 0 && (
+                        <div className="space-y-0.5">
+                          <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                            Audio Language
+                          </p>
+                          {audioTracks.map((track) => (
+                            <button
+                              key={`${track.source}-${track.id}`}
+                              type="button"
+                              onClick={() => applyAudioTrack(track)}
+                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
+                            >
+                              <span className="truncate">{track.label}</span>
+                              {track.active && (
+                                <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {subtitleTracks.length > 0 && (
+                        <div
+                          className={`space-y-0.5 ${
+                            audioTracks.length > 0 ? 'pt-1 border-t border-zinc-800' : ''
+                          }`}
+                        >
+                          <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                            Subtitles
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => applySubtitleTrack(-1, 'Off')}
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
+                          >
+                            <span>Off</span>
+                            {!subtitleTracks.some((s) => s.active) && (
+                              <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
+                            )}
+                          </button>
+                          {subtitleTracks.map((sub) => (
+                            <button
+                              key={`${sub.source}-sub-${sub.id}`}
+                              type="button"
+                              onClick={() => applySubtitleTrack(sub.id, sub.label)}
+                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
+                            >
+                              <span className="truncate">{sub.label}</span>
+                              {sub.active && (
+                                <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Quality Picker (HLS) */}
               {qualityOptions.length > 0 && (
                 <div className="relative">

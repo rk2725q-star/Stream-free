@@ -7,6 +7,12 @@ import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
+import {
+  isEbmlStream,
+  parseMkvAudioTracks,
+  patchMkvDefaultAudioTrack,
+  type MkvAudioTrackInfo,
+} from './lib/mkvTracks.js';
 
 function isValidEmailFormat(email: unknown): email is string {
   return (
@@ -2237,7 +2243,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     try {
       const { response, finalUrl } = await fetchWithSafeRedirects(streamUrl, {
         method: 'GET',
-        headers: { Range: 'bytes=0-16383' },
+        headers: { Range: 'bytes=0-65535' },
         signal: AbortSignal.timeout(8000),
       });
 
@@ -2334,13 +2340,45 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
 
       let firstChunk = '';
+      let audioTracks: MkvAudioTrackInfo[] | undefined;
       if (response.body) {
         const reader = response.body.getReader();
-        const { value } = await reader.read();
-        if (value) {
-          firstChunk = new TextDecoder().decode(value.slice(0, 256));
+        const collected: Buffer[] = [];
+        let totalRead = 0;
+        let checkedPrefix = false;
+
+        while (totalRead < 65536) {
+          const { value, done } = await reader.read();
+          if (done || !value) break;
+          collected.push(Buffer.from(value));
+          totalRead += value.byteLength;
+
+          if (!checkedPrefix && totalRead >= 4) {
+            checkedPrefix = true;
+            const prefixBuf = Buffer.concat(collected);
+            firstChunk = prefixBuf.subarray(0, 256).toString('utf8');
+            if (firstChunk.trimStart().startsWith('#EXTM3U')) {
+              break;
+            }
+            if (!isEbmlStream(prefixBuf)) {
+              break;
+            }
+          }
         }
         await reader.cancel().catch(() => undefined);
+
+        if (collected.length > 0) {
+          const fullBuf = Buffer.concat(collected);
+          if (!firstChunk) {
+            firstChunk = fullBuf.subarray(0, 256).toString('utf8');
+          }
+          if (isEbmlStream(fullBuf)) {
+            const parsed = parseMkvAudioTracks(fullBuf);
+            if (parsed.length > 0) {
+              audioTracks = parsed;
+            }
+          }
+        }
       }
 
       if (firstChunk.trimStart().startsWith('#EXTM3U')) {
@@ -2356,6 +2394,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         kind: 'video',
         directUrl: finalUrl,
         proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
+        ...(audioTracks ? { audioTracks } : {}),
       });
     } catch {
       res.json({
@@ -2402,21 +2441,40 @@ export async function createStreamVaultApp(): Promise<Express> {
     });
 
     try {
+      const trackParam =
+        typeof req.query.track === 'string' && /^\d{1,2}$/.test(req.query.track)
+          ? Number(req.query.track)
+          : null;
+      const HEADER_PATCH_LIMIT = 65536;
       const forwardHeaders: Record<string, string> = {};
       const MAX_PROXY_CHUNK_BYTES = process.env.VERCEL ? 3 * 1024 * 1024 : 12 * 1024 * 1024;
-      if (typeof req.headers.range === 'string') {
-        const rangeMatch = /^bytes=(\d+)-(\d*)$/i.exec(req.headers.range.trim());
+      let reqStart = 0;
+      let reqEnd: number | null = null;
+      const hasClientRange = typeof req.headers.range === 'string';
+
+      if (hasClientRange) {
+        const rangeMatch = /^bytes=(\d+)-(\d*)$/i.exec(req.headers.range!.trim());
         if (rangeMatch) {
-          const start = Number(rangeMatch[1]);
-          const rawEnd = rangeMatch[2] ? Number(rangeMatch[2]) : null;
-          if (Number.isFinite(start)) {
-            const cappedEnd =
-              rawEnd !== null && Number.isFinite(rawEnd) && rawEnd >= start
-                ? Math.min(rawEnd, start + MAX_PROXY_CHUNK_BYTES - 1)
-                : start + MAX_PROXY_CHUNK_BYTES - 1;
-            forwardHeaders.Range = `bytes=${start}-${cappedEnd}`;
-          }
+          reqStart = Number(rangeMatch[1]);
+          const parsedEnd = rangeMatch[2] ? Number(rangeMatch[2]) : null;
+          reqEnd =
+            parsedEnd !== null && Number.isFinite(parsedEnd) && parsedEnd >= reqStart
+              ? parsedEnd
+              : null;
         }
+      }
+
+      const desiredEnd =
+        reqEnd !== null
+          ? Math.min(reqEnd, reqStart + MAX_PROXY_CHUNK_BYTES - 1)
+          : reqStart + MAX_PROXY_CHUNK_BYTES - 1;
+      const shouldPatchMkvHeader = trackParam !== null && !segParam && reqStart < HEADER_PATCH_LIMIT;
+
+      if (shouldPatchMkvHeader) {
+        const upstreamEnd = Math.max(desiredEnd, HEADER_PATCH_LIMIT - 1);
+        forwardHeaders.Range = `bytes=0-${upstreamEnd}`;
+      } else if (hasClientRange && Number.isFinite(reqStart)) {
+        forwardHeaders.Range = `bytes=${reqStart}-${desiredEnd}`;
       }
 
       const { response, finalUrl } = await fetchWithSafeRedirects(targetUrl, {
@@ -2452,7 +2510,6 @@ export async function createStreamVaultApp(): Promise<Express> {
         return;
       }
 
-      res.status(response.status);
       const disp = (response.headers.get('content-disposition') || '').toLowerCase();
       const hint = `${finalUrl} ${disp}`;
       let outType = response.headers.get('content-type') || 'video/mp4';
@@ -2462,21 +2519,116 @@ export async function createStreamVaultApp(): Promise<Express> {
         else if (/\.ts(\?|"|$|\s)/i.test(hint)) outType = 'video/mp2t';
         else outType = 'video/mp4';
       }
+
       res.setHeader('Content-Type', outType);
       res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Accept-Ranges', response.headers.get('accept-ranges') || 'bytes');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader(
+        'Cache-Control',
+        trackParam !== null ? 'private, no-store' : 'private, max-age=300',
+      );
 
+      if (!response.body) {
+        res.status(response.status).end();
+        return;
+      }
+
+      if (shouldPatchMkvHeader && trackParam !== null) {
+        const reader = response.body.getReader();
+        const headChunks: Buffer[] = [];
+        let headLen = 0;
+
+        while (headLen < HEADER_PATCH_LIMIT) {
+          const { value, done } = await reader.read();
+          if (done || !value) break;
+          headChunks.push(Buffer.from(value));
+          headLen += value.byteLength;
+        }
+
+        let headBuf: Buffer = Buffer.concat(headChunks);
+        const headerPart = headBuf.subarray(0, Math.min(headBuf.length, HEADER_PATCH_LIMIT));
+        const patchedResult = patchMkvDefaultAudioTrack(headerPart, trackParam);
+        if (patchedResult) {
+          headBuf =
+            headBuf.length > headerPart.length
+              ? Buffer.concat([patchedResult.patched, headBuf.subarray(headerPart.length)])
+              : patchedResult.patched;
+        }
+
+        // Parse upstream Content-Range / Content-Length to serve exact requested sub-range
+        const upstreamCr = response.headers.get('content-range') || '';
+        const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(upstreamCr.trim());
+        const upstreamEndByte = crMatch
+          ? Number(crMatch[2])
+          : (Number(response.headers.get('content-length') || headBuf.length) - 1);
+        const totalEntityLabel = crMatch ? crMatch[3] : response.headers.get('content-length') || '*';
+        const outEnd = Math.min(desiredEnd, upstreamEndByte);
+        const outLen = Math.max(0, outEnd - reqStart + 1);
+
+        if (hasClientRange || response.status === 206) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${reqStart}-${outEnd}/${totalEntityLabel}`);
+        } else {
+          res.status(response.status);
+        }
+        res.setHeader('Content-Length', String(outLen));
+
+        const sliceStart = Math.min(reqStart, headBuf.length);
+        const sliceEnd = Math.min(headBuf.length, outEnd + 1);
+        let bytesWritten = 0;
+        if (sliceEnd > sliceStart) {
+          const firstOut = headBuf.subarray(sliceStart, sliceEnd);
+          res.write(firstOut);
+          bytesWritten += firstOut.length;
+        }
+
+        if (bytesWritten >= outLen) {
+          await reader.cancel().catch(() => undefined);
+          res.end();
+          return;
+        }
+
+        const remainingStream = new Readable({
+          async read() {
+            try {
+              if (bytesWritten >= outLen || controller.signal.aborted) {
+                await reader.cancel().catch(() => undefined);
+                this.push(null);
+                return;
+              }
+              const { value, done } = await reader.read();
+              if (done || !value) {
+                this.push(null);
+                return;
+              }
+              const remainingBudget = outLen - bytesWritten;
+              if (value.byteLength > remainingBudget) {
+                this.push(Buffer.from(value.subarray(0, remainingBudget)));
+                bytesWritten += remainingBudget;
+                await reader.cancel().catch(() => undefined);
+                this.push(null);
+              } else {
+                bytesWritten += value.byteLength;
+                this.push(Buffer.from(value));
+              }
+            } catch (streamErr) {
+              this.destroy(streamErr instanceof Error ? streamErr : undefined);
+            }
+          },
+        });
+        remainingStream.on('error', () => {
+          if (!res.writableEnded) res.destroy();
+        });
+        remainingStream.pipe(res);
+        return;
+      }
+
+      res.status(response.status);
       const contentLength = response.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
       const contentRange = response.headers.get('content-range');
       if (contentRange) res.setHeader('Content-Range', contentRange);
-      res.setHeader('Accept-Ranges', response.headers.get('accept-ranges') || 'bytes');
-      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'private, max-age=300');
-
-      if (!response.body) {
-        res.end();
-        return;
-      }
 
       const nodeStream = Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream);
       nodeStream.on('error', () => {

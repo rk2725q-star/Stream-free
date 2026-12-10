@@ -16,9 +16,29 @@ export interface SeriesSeason {
   episodes: SeriesEpisode[];
 }
 
+export interface StreamAudioTrack {
+  trackNumber: number;
+  language: string;
+  label: string;
+  codec?: string;
+  isDefault?: boolean;
+}
+
 export type StreamProbeResult =
-  | { kind: 'hls'; directUrl?: string; proxyUrl: string; extractedFromHtml?: boolean }
-  | { kind: 'video'; directUrl?: string; proxyUrl: string; extractedFromHtml?: boolean }
+  | {
+      kind: 'hls';
+      directUrl?: string;
+      proxyUrl: string;
+      extractedFromHtml?: boolean;
+      audioTracks?: StreamAudioTrack[];
+    }
+  | {
+      kind: 'video';
+      directUrl?: string;
+      proxyUrl: string;
+      extractedFromHtml?: boolean;
+      audioTracks?: StreamAudioTrack[];
+    }
   | { kind: 'embed'; embedUrl: string; directUrl?: string }
   | { kind: 'webpage'; pageUrl: string; directUrl?: string };
 

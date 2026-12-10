@@ -349,7 +349,7 @@ export function PlayerChoiceModal() {
       {/* Reliable mobile & desktop VLC launcher bar */}
       <AnimatePresence>
         {pendingVlcPrompt && (() => {
-          const vlcInfo = buildVlcLaunchUri(pendingVlcPrompt.directUrl);
+          const vlcInfo = buildVlcLaunchUri(pendingVlcPrompt.directUrl, pendingVlcPrompt.title);
           return (
             <motion.div
               initial={{ opacity: 0, y: 20 }}
@@ -389,8 +389,19 @@ export function PlayerChoiceModal() {
                       onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
                       className="min-h-11 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center justify-center"
                     >
-                      Alt Link
+                      vlc://
                     </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadVlcPlaylistFile(pendingVlcPrompt.directUrl, pendingVlcPrompt.title);
+                        toast.success('.m3u file downloaded — open it with VLC');
+                      }}
+                      className="min-h-11 px-3 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      .m3u
+                    </button>
                   </>
                 ) : (
                   <button

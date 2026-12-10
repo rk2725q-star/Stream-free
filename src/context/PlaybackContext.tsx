@@ -29,7 +29,17 @@ export function normalizeAbsoluteStreamUrl(targetUrl: string): string {
   return trimmed;
 }
 
-export function buildVlcLaunchUri(targetUrl: string): {
+function isLikelyDirectMediaUrl(url: string): boolean {
+  return (
+    /\.(mp4|mkv|m4v|webm|mov|avi|ts|m2ts|flv|m3u8|aac|mp3)(\?|$)/i.test(url) ||
+    /\/(ff_get|get_file|stream|dl|download)\//i.test(url)
+  );
+}
+
+export function buildVlcLaunchUri(
+  targetUrl: string,
+  title = 'StreamVault',
+): {
   uri: string;
   altUri: string;
   platform: 'android' | 'ios' | 'desktop';
@@ -45,12 +55,14 @@ export function buildVlcLaunchUri(targetUrl: string): {
     const parsed = new URL(cleanUrl);
     const scheme = parsed.protocol.replace(':', '');
     const withoutScheme = cleanUrl.replace(/^https?:\/\//i, '');
+    const isHls = /\.m3u8(\?|$)/i.test(cleanUrl);
+    const mimeType = isHls ? 'application/x-mpegURL' : 'video/*';
+    const safeTitle = encodeURIComponent(title.replace(/[\r\n]+/g, ' ').trim() || 'StreamVault');
     const fallbackUrl = encodeURIComponent(
       'https://play.google.com/store/apps/details?id=org.videolan.vlc',
     );
     return {
-      // Omit restrictive type=video/* so both MP4/MKV and HLS .m3u8 signed URLs open cleanly in VLC
-      uri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;package=org.videolan.vlc;S.browser_fallback_url=${fallbackUrl};end`,
+      uri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mimeType};package=org.videolan.vlc;S.title=${safeTitle};S.browser_fallback_url=${fallbackUrl};end`,
       altUri: `vlc://${cleanUrl}`,
       platform: 'android',
       platformLabel: 'VLC for Android',
@@ -236,7 +248,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       toast.error('Invalid stream URL.');
       return;
     }
-    const { uri, platformLabel, cleanUrl } = buildVlcLaunchUri(resolved);
+    const { uri, platformLabel, cleanUrl } = buildVlcLaunchUri(resolved, title);
     toast.info(`Opening${title ? ` ${title}` : ''} in ${platformLabel}...`);
     window.location.href = uri;
     return cleanUrl;
@@ -249,14 +261,14 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       const displayTitle = ep ? `${content.title} · Ep ${ep.episodeNumber}` : content.title;
 
       void recordPlayView(content);
-      const cached = probeCacheRef.current.get(cacheKeyFor(content, ep));
-      if (cached) {
-        const direct = normalizeAbsoluteStreamUrl(('directUrl' in cached && cached.directUrl) || fallbackUrl);
+
+      const triggerImmediateVlc = (rawUrl: string) => {
+        const direct = normalizeAbsoluteStreamUrl(rawUrl);
         if (!/^https?:\/\//i.test(direct)) {
           toast.error('Invalid stream URL.');
           return;
         }
-        const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct);
+        const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
         if (platform === 'desktop') {
           downloadVlcPlaylistFile(cleanUrl, displayTitle);
           setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
@@ -264,12 +276,23 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         toast.info(`Opening ${displayTitle} in ${platformLabel}...`);
+        // Navigate synchronously while user click activation is still active
         window.location.href = uri;
         window.setTimeout(() => {
           if (document.visibilityState === 'visible') {
             setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
           }
         }, 700);
+      };
+
+      const cached = probeCacheRef.current.get(cacheKeyFor(content, ep));
+      if (cached) {
+        triggerImmediateVlc(('directUrl' in cached && cached.directUrl) || fallbackUrl);
+        return;
+      }
+
+      if (isLikelyDirectMediaUrl(fallbackUrl)) {
+        triggerImmediateVlc(fallbackUrl);
         return;
       }
 
@@ -280,7 +303,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct);
+      const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
       if (platform === 'desktop') {
         downloadVlcPlaylistFile(cleanUrl, displayTitle);
         setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
