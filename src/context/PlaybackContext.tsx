@@ -124,6 +124,19 @@ export function resolveDefaultEpisode(
   return undefined;
 }
 
+export function isMultiLanguageContent(
+  content: ContentItem,
+  episode?: SeriesEpisode,
+  probe?: StreamProbeResult | null,
+): boolean {
+  if (probe && 'audioTracks' in probe && (probe.audioTracks?.length ?? 0) > 1) {
+    return true;
+  }
+  const stream = episode?.streamUrl || content.streamUrl || '';
+  const meta = `${content.language} ${content.title} ${stream}`;
+  return /multi|dual|\+|\.mkv(\?|$)|%2B/i.test(meta);
+}
+
 interface ChoiceRequest {
   content: ContentItem;
   episode?: SeriesEpisode;

@@ -18,7 +18,7 @@ import { MediaThumbnail } from '../components/MediaThumbnail';
 import { VideoPlayer, type VideoPlayerHandle } from '../components/VideoPlayer';
 import { useAuth } from '../context/AuthContext';
 import { useCatalog } from '../context/CatalogContext';
-import { usePlayback } from '../context/PlaybackContext';
+import { isMultiLanguageContent, usePlayback } from '../context/PlaybackContext';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
 import { summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode, StreamProbeResult } from '../types/streamvault';
@@ -221,6 +221,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   }
 
   const inWatchlist = profile?.watchlist.includes(content.id) ?? false;
+  const isMultiAudio = isMultiLanguageContent(content, activeEpisode, effectiveProbe);
   const resolvedStreamUrl =
     (effectiveProbe && 'directUrl' in effectiveProbe && effectiveProbe.directUrl) ||
     activeEpisode?.streamUrl ||
@@ -407,6 +408,13 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 Copy
               </button>
             </div>
+
+            {isMultiAudio && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 leading-relaxed">
+                <span className="font-semibold text-amber-300">Multi-language movie?</span> Please watch in{' '}
+                <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
+              </div>
+            )}
 
             <button
               type="button"

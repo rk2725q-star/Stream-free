@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '../context/AuthContext';
+import { isMultiLanguageContent } from '../context/PlaybackContext';
 import {
   enterBrowserFullscreenLandscape,
   exitBrowserFullscreen,
@@ -202,9 +203,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [probe, setProbe] = useState<StreamProbeResult | null>(preloadedProbe ?? null);
   const [probing, setProbing] = useState(preloadedProbe ? false : true);
   const [useProxySource, setUseProxySource] = useState(false);
-  const [selectedServerTrack, setSelectedServerTrack] = useState<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const pendingTrackResumeRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(false);
@@ -448,11 +447,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   }, [preloadedProbe]);
 
   useEffect(() => {
-    setSelectedServerTrack(null);
-    pendingTrackResumeRef.current = null;
-  }, [content.id, effectiveStreamUrl]);
-
-  useEffect(() => {
     setNextEpDismissed(false);
     setNextEpCountdown(null);
     setQualityOptions([]);
@@ -530,12 +524,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
     const directSrc = (probe.directUrl || effectiveStreamUrl).trim();
     const proxyBase = probe.proxyUrl || `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
-    const proxyWithTrack =
-      selectedServerTrack !== null
-        ? `${proxyBase}${proxyBase.includes('?') ? '&' : '?'}track=${selectedServerTrack}`
-        : proxyBase;
-    const activeSrc =
-      selectedServerTrack !== null ? proxyWithTrack : useProxySource ? proxyBase : directSrc;
+    const activeSrc = useProxySource ? proxyBase : directSrc;
     const isHls = probe.kind === 'hls' || /\.m3u8(\?.*)?$/i.test(activeSrc);
 
     const syncServerProbeTracks = () => {
@@ -547,10 +536,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           shortLabel: deriveShortLangLabel(t.language, t.label, idx),
           language: t.language,
           codec: t.codec,
-          active:
-            selectedServerTrack !== null
-              ? t.trackNumber === selectedServerTrack
-              : Boolean(t.isDefault) || idx === 0,
+          active: Boolean(t.isDefault) || idx === 0,
         }));
         setAudioTracks(list);
       }
@@ -598,20 +584,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     const restoreSavedPosition = () => {
       setBuffering(false);
       syncNativeTracks();
-
-      const pendingResume = pendingTrackResumeRef.current;
-      if (pendingResume) {
-        pendingTrackResumeRef.current = null;
-        if (pendingResume.time > 2.5 && video.duration && pendingResume.time < video.duration - 1) {
-          video.currentTime = pendingResume.time;
-        }
-        if (pendingResume.shouldPlay) {
-          void video.play().catch(() => {
-            setAutoplayBlocked(true);
-          });
-        }
-        return;
-      }
 
       const saved = getLocalProgress(progressStorageId);
       if (saved > 5 && video.duration && saved < video.duration - 10) {
@@ -731,7 +703,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     probing,
     progressStorageId,
     retryNonce,
-    selectedServerTrack,
     useProxySource,
   ]);
 
@@ -949,6 +920,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     if (opt.source === 'hls' && hlsRef.current) {
       hlsRef.current.audioTrack = opt.id;
       setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
+      setActivePopover('none');
+      showStatusHud(`Audio: ${opt.label}`);
+      revealControls();
     } else if (opt.source === 'native' && video) {
       const nativeAudio = (video as unknown as { audioTracks?: NativeAudioTrackList }).audioTracks;
       if (nativeAudio) {
@@ -957,26 +931,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         }
       }
       setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
-    } else if (opt.source === 'server' && video) {
-      if (opt.active) {
-        setActivePopover('none');
-        revealControls();
-        return;
-      }
-      pendingTrackResumeRef.current = {
-        time: video.currentTime || 0,
-        shouldPlay: !video.paused,
-      };
-      setBuffering(true);
-      const serverTracks = probe && 'audioTracks' in probe ? probe.audioTracks : undefined;
-      const defaultTrack =
-        serverTracks?.find((t) => t.isDefault)?.trackNumber ?? serverTracks?.[0]?.trackNumber ?? null;
-      setSelectedServerTrack(opt.id === defaultTrack ? null : opt.id);
-      setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
+      setActivePopover('none');
+      showStatusHud(`Audio: ${opt.label}`);
+      revealControls();
     }
-    setActivePopover('none');
-    showStatusHud(`Audio: ${opt.label}`);
-    revealControls();
   };
 
   const applySubtitleTrack = (trackId: number, label: string) => {
@@ -1383,7 +1341,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           }
         }}
         onError={() => {
-          if (!useProxySource && selectedServerTrack === null) {
+          if (!useProxySource) {
             setUseProxySource(true);
             return;
           }
@@ -1674,7 +1632,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             <button
               type="button"
               onClick={() => {
-                setSelectedServerTrack(null);
                 setUseProxySource(false);
                 setStreamError(null);
                 setRetryNonce((n) => n + 1);
@@ -1821,78 +1778,125 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             </div>
 
             <div className="relative flex items-center gap-1.5 shrink-0">
-              {/* Audio Language & Subtitles Picker */}
-              {(audioTracks.length > 0 || subtitleTracks.length > 0) && (
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setActivePopover((p) => (p === 'audio' ? 'none' : 'audio'))}
-                    aria-label="Audio language and subtitles"
-                    className="min-h-8 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <Languages className="w-3.5 h-3.5 text-zinc-200" />
-                    <span>{activeAudioShortLabel}</span>
-                  </button>
-                  {activePopover === 'audio' && (
-                    <div className="absolute bottom-11 right-0 w-56 max-h-64 overflow-y-auto rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-zinc-800 p-1.5 shadow-2xl z-30 space-y-1">
-                      {audioTracks.length > 0 && (
-                        <div className="space-y-0.5">
-                          <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                            Audio Language
-                          </p>
-                          {audioTracks.map((track) => (
-                            <button
-                              key={`${track.source}-${track.id}`}
-                              type="button"
-                              onClick={() => applyAudioTrack(track)}
-                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
-                            >
-                              <span className="truncate">{track.label}</span>
-                              {track.active && (
-                                <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {subtitleTracks.length > 0 && (
-                        <div
-                          className={`space-y-0.5 ${
-                            audioTracks.length > 0 ? 'pt-1 border-t border-zinc-800' : ''
-                          }`}
-                        >
-                          <p className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                            Subtitles
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => applySubtitleTrack(-1, 'Off')}
-                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
-                          >
-                            <span>Off</span>
-                            {!subtitleTracks.some((s) => s.active) && (
-                              <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
+              {/* Audio Language & Multi-Audio VLC Notice */}
+              {(audioTracks.length > 0 ||
+                subtitleTracks.length > 0 ||
+                isMultiLanguageContent(content, episode, probe)) && (() => {
+                const isBrowserSwitchable = audioTracks.some(
+                  (t) => t.source === 'hls' || t.source === 'native',
+                );
+                return (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setActivePopover((p) => (p === 'audio' ? 'none' : 'audio'))}
+                      aria-label="Audio language and subtitles"
+                      className="min-h-8 px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-medium text-zinc-100 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Languages className="w-3.5 h-3.5 text-zinc-200" />
+                      <span>{activeAudioShortLabel}</span>
+                    </button>
+                    {activePopover === 'audio' && (
+                      <div className="absolute bottom-11 right-0 w-64 max-h-72 overflow-y-auto rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-zinc-800 p-2 shadow-2xl z-30 space-y-2">
+                        {isBrowserSwitchable && audioTracks.length > 0 && (
+                          <div className="space-y-0.5">
+                            <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                              Audio Language
+                            </p>
+                            {audioTracks.map((track) => (
+                              <button
+                                key={`${track.source}-${track.id}`}
+                                type="button"
+                                onClick={() => applyAudioTrack(track)}
+                                className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
+                              >
+                                <span className="truncate">{track.label}</span>
+                                {track.active && (
+                                  <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {!isBrowserSwitchable && (
+                          <div className="space-y-2 p-1">
+                            {audioTracks.length > 0 && (
+                              <div className="space-y-1">
+                                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                  Detected Languages
+                                </p>
+                                <div className="flex flex-wrap gap-1">
+                                  {audioTracks.map((track) => (
+                                    <span
+                                      key={`${track.source}-${track.id}`}
+                                      className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-200"
+                                    >
+                                      {track.label}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
                             )}
-                          </button>
-                          {subtitleTracks.map((sub) => (
+                            <p className="text-[11px] leading-relaxed text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2">
+                              Browser playback cannot switch multi-language MKV tracks. Please watch in{' '}
+                              <span className="font-semibold text-white">VLC Player</span> to change audio &amp; subtitles.
+                            </p>
+                            {onOpenVlc && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActivePopover('none');
+                                  launchVlcFromPlayer();
+                                }}
+                                className="w-full min-h-9 px-3 py-1.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                Open in VLC Player
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {subtitleTracks.length > 0 && (
+                          <div
+                            className={`space-y-0.5 ${
+                              audioTracks.length > 0 ? 'pt-1.5 border-t border-zinc-800' : ''
+                            }`}
+                          >
+                            <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                              Subtitles
+                            </p>
                             <button
-                              key={`${sub.source}-sub-${sub.id}`}
                               type="button"
-                              onClick={() => applySubtitleTrack(sub.id, sub.label)}
-                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
+                              onClick={() => applySubtitleTrack(-1, 'Off')}
+                              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
                             >
-                              <span className="truncate">{sub.label}</span>
-                              {sub.active && (
+                              <span>Off</span>
+                              {!subtitleTracks.some((s) => s.active) && (
                                 <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
                               )}
                             </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+                            {subtitleTracks.map((sub) => (
+                              <button
+                                key={`${sub.source}-sub-${sub.id}`}
+                                type="button"
+                                onClick={() => applySubtitleTrack(sub.id, sub.label)}
+                                className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer text-left"
+                              >
+                                <span className="truncate">{sub.label}</span>
+                                {sub.active && (
+                                  <Check className="w-3.5 h-3.5 text-[#E50914] shrink-0" />
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Quality Picker (HLS) */}
               {qualityOptions.length > 0 && (

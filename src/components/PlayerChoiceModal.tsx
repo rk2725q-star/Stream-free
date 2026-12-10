@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import {
   buildVlcLaunchUri,
   downloadVlcPlaylistFile,
+  isMultiLanguageContent,
   resolveDefaultEpisode,
   usePlayback,
 } from '../context/PlaybackContext';
@@ -99,6 +100,12 @@ export function PlayerChoiceModal() {
     { value: 'browser', label: 'Always Browser' },
     { value: 'vlc', label: 'Always VLC' },
   ];
+
+  const isMultiAudio = useMemo(() => {
+    if (!choiceRequest) return false;
+    const cachedProbe = getCachedProbe(choiceRequest.content, selectedEpisode);
+    return isMultiLanguageContent(choiceRequest.content, selectedEpisode, cachedProbe);
+  }, [choiceRequest, getCachedProbe, selectedEpisode]);
 
   const handleChooseBrowser = () => {
     if (!choiceRequest) return;
@@ -265,6 +272,13 @@ export function PlayerChoiceModal() {
                 </div>
               )}
 
+              {isMultiAudio && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+                  <span className="font-semibold text-amber-300">Multi-Language Notice:</span> Please watch in{' '}
+                  <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
@@ -301,7 +315,11 @@ export function PlayerChoiceModal() {
                       {selectedEpisode ? `Play Ep ${selectedEpisode.episodeNumber} in VLC` : 'Play in VLC'}
                     </span>
                     <span className="block text-xs text-zinc-400 truncate">
-                      {preparingVlc ? 'Resolving direct stream...' : 'Direct stream in VLC app'}
+                      {preparingVlc
+                        ? 'Resolving direct stream...'
+                        : isMultiAudio
+                          ? 'Recommended for multi-audio'
+                          : 'Direct stream in VLC app'}
                     </span>
                   </div>
                 </button>
