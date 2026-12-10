@@ -104,6 +104,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ContentFormInput>(EMPTY_FORM);
+  const [customGenreInput, setCustomGenreInput] = useState('');
   const [activeSeasonIdx, setActiveSeasonIdx] = useState(0);
   const [uploadingThumb, setUploadingThumb] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -195,6 +196,24 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     }
     return Array.from(set);
   }, [items]);
+
+  const availableFilterGenres = useMemo(() => {
+    const set = new Set<string>(GENRE_OPTIONS);
+    for (const item of items) {
+      for (const g of item.genre) {
+        if (g.trim()) set.add(g.trim());
+      }
+    }
+    return Array.from(set);
+  }, [items]);
+
+  const availableFormGenres = useMemo(() => {
+    const set = new Set<string>(availableFilterGenres);
+    for (const g of form.genre) {
+      if (g.trim()) set.add(g.trim());
+    }
+    return Array.from(set);
+  }, [availableFilterGenres, form.genre]);
 
   const filteredRows = useMemo(() => {
     const q = tableSearch.trim().toLowerCase();
@@ -623,6 +642,25 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       }
       return { ...prev, genre: [...prev.genre, genre] };
     });
+  };
+
+  const handleAddCustomGenre = () => {
+    const clean = customGenreInput.trim().slice(0, 40);
+    if (!clean) return;
+    const matchExisting = availableFormGenres.find(
+      (g) => g.toLowerCase() === clean.toLowerCase(),
+    );
+    const targetGenre = matchExisting ?? clean;
+    if (form.genre.some((g) => g.toLowerCase() === targetGenre.toLowerCase())) {
+      setCustomGenreInput('');
+      return;
+    }
+    if (form.genre.length >= 8) {
+      toast.info('Maximum 8 genres per title');
+      return;
+    }
+    setForm((prev) => ({ ...prev, genre: [...prev.genre, targetGenre] }));
+    setCustomGenreInput('');
   };
 
   const syncSeasonsIntoForm = (nextSeasons: SeriesSeason[]) => {
@@ -1509,12 +1547,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 </div>
               </div>
 
-              <div>
-                <span className="block text-xs font-medium text-zinc-300 mb-2">
+              <div className="space-y-2.5">
+                <span className="block text-xs font-medium text-zinc-300">
                   Genres (Select 1–8)
                 </span>
                 <div className="flex flex-wrap gap-2">
-                  {GENRE_OPTIONS.map((g) => {
+                  {availableFormGenres.map((g) => {
                     const selected = form.genre.includes(g);
                     return (
                       <button
@@ -1531,6 +1569,31 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       </button>
                     );
                   })}
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={customGenreInput}
+                    maxLength={40}
+                    onChange={(e) => setCustomGenreInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCustomGenre();
+                      }
+                    }}
+                    placeholder="Add custom genre (e.g. Zombie, Survival, Anime)"
+                    aria-label="Add custom genre"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCustomGenre}
+                    className="min-h-9 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-semibold text-zinc-100 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add
+                  </button>
                 </div>
               </div>
 
@@ -1869,7 +1932,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
               >
                 <option value="all">All Genres</option>
-                {GENRE_OPTIONS.map((g) => (
+                {availableFilterGenres.map((g) => (
                   <option key={g} value={g}>
                     {g}
                   </option>

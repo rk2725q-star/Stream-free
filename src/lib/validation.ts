@@ -54,13 +54,17 @@ export function inferIndustryFromLanguage(language?: string): string {
 export const GENRE_OPTIONS = [
   'Action',
   'Thriller',
+  'Horror',
   'Sci-Fi',
   'Drama',
   'Crime',
   'Mystery',
   'Comedy',
-  'Historical',
+  'Romance',
+  'Fantasy',
   'Adventure',
+  'Animation',
+  'Historical',
   'Documentary',
 ] as const;
 

@@ -42,6 +42,16 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
     return Array.from(set);
   }, [items]);
 
+  const genreOptions = useMemo(() => {
+    const set = new Set<string>(GENRE_OPTIONS);
+    for (const item of items) {
+      for (const g of item.genre) {
+        if (g.trim()) set.add(g.trim());
+      }
+    }
+    return Array.from(set);
+  }, [items]);
+
   const yearOptions = useMemo(() => {
     const years = new Set<number>();
     for (const item of items) {
@@ -172,7 +182,7 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
               className="px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-medium text-zinc-200 focus:outline-none focus:border-zinc-600 cursor-pointer"
             >
               <option value="all">All Genres</option>
-              {GENRE_OPTIONS.map((g) => (
+              {genreOptions.map((g) => (
                 <option key={g} value={g}>
                   {g}
                 </option>
