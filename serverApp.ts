@@ -297,8 +297,8 @@ function requireAdminSession(req: AuthenticatedRequest, res: Response, next: Nex
 }
 
 function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: string } {
-  if (typeof rawUrl !== 'string' || rawUrl.trim().length < 8 || rawUrl.length > 1000) {
-    return { valid: false, reason: 'Stream URL must be between 8 and 1000 characters.' };
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length < 8 || rawUrl.length > 4000) {
+    return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
   }
   let parsed: URL;
   try {
@@ -2439,14 +2439,17 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
 
       res.status(response.status);
+      const disp = (response.headers.get('content-disposition') || '').toLowerCase();
+      const hint = `${finalUrl} ${disp}`;
       let outType = response.headers.get('content-type') || 'video/mp4';
-      if (outType.includes('application/octet-stream')) {
-        if (/\.webm(\?.*)?$/i.test(finalUrl)) outType = 'video/webm';
-        else if (/\.mkv(\?.*)?$/i.test(finalUrl)) outType = 'video/x-matroska';
-        else if (/\.ts(\?.*)?$/i.test(finalUrl)) outType = 'video/mp2t';
+      if (outType.includes('application/octet-stream') || outType.includes('binary/octet-stream')) {
+        if (/\.webm(\?|"|$|\s)/i.test(hint)) outType = 'video/webm';
+        else if (/\.mkv(\?|"|$|\s)/i.test(hint)) outType = 'video/x-matroska';
+        else if (/\.ts(\?|"|$|\s)/i.test(hint)) outType = 'video/mp2t';
         else outType = 'video/mp4';
       }
       res.setHeader('Content-Type', outType);
+      res.setHeader('Content-Disposition', 'inline');
 
       const contentLength = response.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);

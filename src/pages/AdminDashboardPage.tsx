@@ -1600,7 +1600,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               {form.type === 'movie' ? (
                 <div>
                   <label htmlFor="stream-url-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Stream URL (.m3u8, .mp4, or direct VLC stream)
+                    Stream URL (.m3u8, .mp4, .mkv, or Cloud-Torrent direct HTTPS link)
                   </label>
                   <input
                     id="stream-url-input"
@@ -1611,6 +1611,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     placeholder="https://example.com/streams/master.m3u8"
                     className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                   />
+                  <p className="mt-1.5 text-[11px] text-zinc-400">
+                    Supports direct .m3u8/.mp4/Seedr/Debrid/PikPak HTTPS links (up to 4000 chars). .mp4 plays in Browser &amp; VLC; .mkv/HEVC plays best in VLC.
+                  </p>
                 </div>
               ) : (
                 (() => {

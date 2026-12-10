@@ -22,10 +22,10 @@ export const VALIDATION_RULES = {
   YEAR_MAX: 2100,
   IMDB_MIN: 0,
   IMDB_MAX: 10,
-  URL_MAX: 1000,
+  URL_MAX: 4000,
   THUMBNAIL_MAX: 250000,
   STREAM_URL_REGEX: /^https?:\/\/.+$/,
-  THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+)$/,
+  THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+|\/api\/tg\/file\/[A-Za-z0-9_-]{8,220})$/,
   ID_REGEX: /^[a-zA-Z0-9_-]+$/,
 } as const;
 
@@ -128,7 +128,7 @@ export function validateContentInput(input: {
   }
   const stream = input.streamUrl.trim();
   if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
-    return 'Stream URL must start with http:// or https://.';
+    return `Stream URL must start with http:// or https:// (max ${VALIDATION_RULES.URL_MAX} characters).`;
   }
 
   if (input.type === 'series' && input.seasons !== undefined) {
