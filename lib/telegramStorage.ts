@@ -18,6 +18,9 @@ export interface TelegramLinkStatus {
   apiConfigured: boolean;
   configured: boolean;
   connected: boolean;
+  mode: 'bot-api' | 'mtproto' | 'unconfigured';
+  sessionRevoked?: boolean;
+  botConfigured?: boolean;
   target_chat: string;
   sessionPersistedInEnv: boolean;
   user: TelegramAccountUser | null;
@@ -32,6 +35,10 @@ const TARGET_FALLBACK_FILE = process.env.VERCEL
   ? '/tmp/sv_tg_target.json'
   : path.resolve(process.cwd(), '.tg_target.json');
 
+const BOT_FALLBACK_FILE = process.env.VERCEL
+  ? '/tmp/sv_tg_bot.txt'
+  : path.resolve(process.cwd(), '.tg_bot');
+
 function getApiCredentials(): { apiId: number; apiHash: string } | null {
   const rawId = Number(process.env.TELEGRAM_API_ID || '');
   const apiHash = (process.env.TELEGRAM_API_HASH || '').trim();
@@ -39,6 +46,27 @@ function getApiCredentials(): { apiId: number; apiHash: string } | null {
     return null;
   }
   return { apiId: rawId, apiHash };
+}
+
+function loadInitialBotToken(): string {
+  const envToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (envToken) return envToken;
+  try {
+    if (fs.existsSync(BOT_FALLBACK_FILE)) {
+      return fs.readFileSync(BOT_FALLBACK_FILE, 'utf8').trim();
+    }
+  } catch {
+    // Ignore
+  }
+  return '';
+}
+
+function saveFallbackBotToken(token: string): void {
+  try {
+    fs.writeFileSync(BOT_FALLBACK_FILE, token.trim(), 'utf8');
+  } catch {
+    // Non-fatal
+  }
 }
 
 function loadInitialSessionString(): string {
@@ -94,6 +122,7 @@ function saveFallbackTargetChat(target: string): void {
 const AUTO_CHANNEL_TITLE = 'StreamVault Private Storage';
 
 class DirectTelegramStorage {
+  private botToken: string = loadInitialBotToken();
   private sessionString: string = loadInitialSessionString();
   private targetChat: string = loadInitialTargetChat();
   private client: TelegramClient | null = null;
@@ -107,6 +136,25 @@ class DirectTelegramStorage {
     return getApiCredentials() !== null;
   }
 
+  public isValidBotChannelId(target = this.targetChat): boolean {
+    const clean = (target || '').trim();
+    return Boolean(clean && clean !== 'auto' && clean !== 'me');
+  }
+
+  public isBotModeActive(): boolean {
+    return Boolean(this.botToken && this.isValidBotChannelId(this.targetChat));
+  }
+
+  public isReady(): boolean {
+    return this.isBotModeActive() || Boolean(this.sessionString && this.hasApiCredentials());
+  }
+
+  public getStorageMode(): 'bot-api' | 'mtproto' | 'unconfigured' {
+    if (this.isBotModeActive()) return 'bot-api';
+    if (this.sessionString && this.hasApiCredentials()) return 'mtproto';
+    return 'unconfigured';
+  }
+
   public getTargetChat(): string {
     if (this.targetChat === 'auto' && this.autoChannelId) {
       return this.autoChannelId;
@@ -116,6 +164,175 @@ class DirectTelegramStorage {
 
   public getSessionString(): string {
     return this.sessionString;
+  }
+
+  private async botApiRequest<T>(method: string, body?: Record<string, unknown>): Promise<T> {
+    if (!this.botToken) {
+      throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
+    }
+    const url = `https://api.telegram.org/bot${this.botToken}/${method}`;
+    const res = await fetch(url, {
+      method: body ? 'POST' : 'GET',
+      ...(body
+        ? {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }
+        : {}),
+      signal: AbortSignal.timeout(12000),
+    });
+    const json = (await res.json()) as { ok: boolean; result?: T; description?: string };
+    if (!res.ok || !json.ok || json.result === undefined) {
+      throw new Error(json.description || `Telegram Bot API ${method} failed (HTTP ${res.status}).`);
+    }
+    return json.result;
+  }
+
+  private async botMultipartRequest<T>(method: string, formData: FormData): Promise<T> {
+    if (!this.botToken) {
+      throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
+    }
+    const url = `https://api.telegram.org/bot${this.botToken}/${method}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      body: formData,
+      signal: AbortSignal.timeout(18000),
+    });
+    const json = (await res.json()) as { ok: boolean; result?: T; description?: string };
+    if (!res.ok || !json.ok || json.result === undefined) {
+      throw new Error(json.description || `Telegram Bot API ${method} failed (HTTP ${res.status}).`);
+    }
+    return json.result;
+  }
+
+  private async botDownloadByFileId(fileId: string): Promise<{ buffer: Buffer; filePath: string }> {
+    const fileInfo = await this.botApiRequest<{ file_path?: string }>('getFile', { file_id: fileId });
+    if (!fileInfo.file_path) {
+      throw new Error('Telegram Bot getFile did not return a file_path.');
+    }
+    const dlUrl = `https://api.telegram.org/file/bot${this.botToken}/${fileInfo.file_path}`;
+    const res = await fetch(dlUrl, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) {
+      throw new Error(`Unable to download Telegram Bot file (HTTP ${res.status}).`);
+    }
+    const arr = await res.arrayBuffer();
+    return { buffer: Buffer.from(arr), filePath: fileInfo.file_path };
+  }
+
+  private async botLoadVault(): Promise<{
+    vault: Record<string, unknown>;
+    pinnedMsgId: number | null;
+    pinnedCaption: string;
+  }> {
+    const chatId = this.targetChat.trim();
+    const chat = await this.botApiRequest<{
+      id: number;
+      title?: string;
+      pinned_message?: {
+        message_id: number;
+        caption?: string;
+        document?: { file_id: string };
+      };
+    }>('getChat', { chat_id: chatId });
+
+    const pinned = chat.pinned_message;
+    if (!pinned?.document?.file_id) {
+      return { vault: {}, pinnedMsgId: null, pinnedCaption: '' };
+    }
+
+    const caption = (pinned.caption || '').trim();
+    const { buffer } = await this.botDownloadByFileId(pinned.document.file_id);
+    const parsed = JSON.parse(buffer.toString('utf8')) as unknown;
+
+    if (caption === 'SV_VAULT_V1' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return {
+        vault: parsed as Record<string, unknown>,
+        pinnedMsgId: pinned.message_id,
+        pinnedCaption: caption,
+      };
+    }
+
+    if (caption.startsWith('SV_KV:')) {
+      const legacyKey = caption.slice('SV_KV:'.length).trim();
+      return {
+        vault: legacyKey ? { [legacyKey]: parsed } : {},
+        pinnedMsgId: pinned.message_id,
+        pinnedCaption: caption,
+      };
+    }
+
+    return { vault: {}, pinnedMsgId: pinned.message_id, pinnedCaption: caption };
+  }
+
+  private async botKvGet<T>(key: string): Promise<{ found: boolean; data: T | null }> {
+    const { vault } = await this.botLoadVault();
+    if (Object.prototype.hasOwnProperty.call(vault, key)) {
+      return { found: true, data: vault[key] as T };
+    }
+    return { found: false, data: null };
+  }
+
+  private async botKvPut(key: string, data: unknown): Promise<{ messageId: number; bytes: number }> {
+    return this.runWithKeyLock('__bot_vault__', async () => {
+      const { vault, pinnedMsgId, pinnedCaption } = await this.botLoadVault();
+      const nextVault: Record<string, unknown> = {
+        ...vault,
+        [key]: data,
+      };
+      const jsonBuf = Buffer.from(JSON.stringify(nextVault), 'utf8');
+      const formData = new FormData();
+      formData.append('chat_id', this.targetChat.trim());
+      formData.append('caption', 'SV_VAULT_V1');
+      formData.append('disable_notification', 'true');
+      formData.append(
+        'document',
+        new Blob([new Uint8Array(jsonBuf)], { type: 'application/json' }),
+        'sv_vault.json',
+      );
+
+      const sent = await this.botMultipartRequest<{ message_id: number }>('sendDocument', formData);
+      await this.botApiRequest<boolean>('pinChatMessage', {
+        chat_id: this.targetChat.trim(),
+        message_id: sent.message_id,
+        disable_notification: true,
+      });
+
+      if (pinnedMsgId && pinnedMsgId !== sent.message_id && pinnedCaption === 'SV_VAULT_V1') {
+        await this.botApiRequest<boolean>('deleteMessage', {
+          chat_id: this.targetChat.trim(),
+          message_id: pinnedMsgId,
+        }).catch(() => undefined);
+      }
+
+      return { messageId: sent.message_id, bytes: jsonBuf.length };
+    });
+  }
+
+  public async setBotConfig(botTokenRaw: string, channelIdRaw: string): Promise<TelegramLinkStatus> {
+    const cleanToken = botTokenRaw.trim();
+    const cleanChannel = channelIdRaw.trim();
+    if (!cleanToken || !/^\d{6,15}:[A-Za-z0-9_-]{20,}$/.test(cleanToken)) {
+      throw new Error('Invalid Telegram Bot Token format (expected 123456:ABC...).');
+    }
+    if (!this.isValidBotChannelId(cleanChannel)) {
+      throw new Error('Provide your private channel ID (e.g. -1006007888478).');
+    }
+
+    const prevToken = this.botToken;
+    const prevTarget = this.targetChat;
+    this.botToken = cleanToken;
+    this.targetChat = cleanChannel;
+    try {
+      await this.botApiRequest<{ id: number; first_name?: string; username?: string }>('getMe');
+      await this.botApiRequest<{ id: number; title?: string }>('getChat', { chat_id: cleanChannel });
+      saveFallbackBotToken(cleanToken);
+      saveFallbackTargetChat(cleanChannel);
+      return await this.getStatus();
+    } catch (err) {
+      this.botToken = prevToken;
+      this.targetChat = prevTarget;
+      throw err;
+    }
   }
 
   private async runWithKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -290,16 +507,56 @@ class DirectTelegramStorage {
   }
 
   public async getStatus(): Promise<TelegramLinkStatus> {
+    if (this.isBotModeActive()) {
+      try {
+        const botMe = await this.botApiRequest<{ id: number; first_name?: string; username?: string }>('getMe');
+        await this.botApiRequest<{ id: number; title?: string }>('getChat', {
+          chat_id: this.targetChat.trim(),
+        });
+        return {
+          apiConfigured: true,
+          configured: true,
+          connected: true,
+          mode: 'bot-api',
+          botConfigured: true,
+          target_chat: this.targetChat.trim(),
+          sessionPersistedInEnv: Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()),
+          user: {
+            id: botMe.id,
+            first_name: botMe.first_name || 'StreamVault Bot',
+            last_name: '',
+            phone: '',
+            username: botMe.username || '',
+          },
+        };
+      } catch (err) {
+        return {
+          apiConfigured: true,
+          configured: true,
+          connected: false,
+          mode: 'bot-api',
+          botConfigured: true,
+          target_chat: this.targetChat.trim(),
+          sessionPersistedInEnv: Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()),
+          user: null,
+          error: err instanceof Error ? err.message : 'Telegram Bot connection failed',
+        };
+      }
+    }
+
     const creds = getApiCredentials();
     if (!creds) {
       return {
         apiConfigured: false,
         configured: false,
         connected: false,
+        mode: 'unconfigured',
+        botConfigured: Boolean(this.botToken),
         target_chat: this.targetChat,
         sessionPersistedInEnv: Boolean((process.env.TELEGRAM_SESSION_STRING || '').trim()),
         user: null,
-        error: 'Set TELEGRAM_API_ID and TELEGRAM_API_HASH in environment variables.',
+        error:
+          'Add TELEGRAM_BOT_TOKEN + STORAGE_CHANNEL_ID (recommended) or TELEGRAM_API_ID + TELEGRAM_API_HASH in Vercel Environment Variables.',
       };
     }
 
@@ -308,6 +565,8 @@ class DirectTelegramStorage {
         apiConfigured: true,
         configured: false,
         connected: false,
+        mode: 'unconfigured',
+        botConfigured: Boolean(this.botToken),
         target_chat: this.targetChat,
         sessionPersistedInEnv: false,
         user: null,
@@ -324,6 +583,8 @@ class DirectTelegramStorage {
         apiConfigured: true,
         configured: true,
         connected: true,
+        mode: 'mtproto',
+        botConfigured: Boolean(this.botToken),
         target_chat: this.getTargetChat(),
         sessionPersistedInEnv: Boolean((process.env.TELEGRAM_SESSION_STRING || '').trim()),
         user: {
@@ -335,14 +596,21 @@ class DirectTelegramStorage {
         },
       };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Telegram connection failed';
+      const sessionRevoked = /AUTH_KEY_DUPLICATED|not authorized|expired/i.test(msg);
       return {
         apiConfigured: true,
         configured: true,
         connected: false,
+        mode: 'mtproto',
+        sessionRevoked,
+        botConfigured: Boolean(this.botToken),
         target_chat: this.targetChat,
         sessionPersistedInEnv: Boolean((process.env.TELEGRAM_SESSION_STRING || '').trim()),
         user: null,
-        error: err instanceof Error ? err.message : 'Telegram connection failed',
+        error: sessionRevoked
+          ? `${msg} — MTProto session collided across serverless instances. Switch to Bot Storage (TELEGRAM_BOT_TOKEN + STORAGE_CHANNEL_ID) below for permanent multi-user stability.`
+          : msg,
       };
     }
   }
@@ -470,6 +738,17 @@ class DirectTelegramStorage {
   }
 
   public async listDialogs(): Promise<Array<{ id: string; title: string; type: string }>> {
+    if (this.isBotModeActive()) {
+      const chatId = this.targetChat.trim();
+      try {
+        const chat = await this.botApiRequest<{ id: number; title?: string; type?: string }>('getChat', {
+          chat_id: chatId,
+        });
+        return [{ id: chatId, title: chat.title || 'StreamVault Private Storage', type: chat.type || 'channel' }];
+      } catch {
+        return [{ id: chatId, title: 'StreamVault Private Storage', type: 'channel' }];
+      }
+    }
     const client = await this.getConnectedClient();
     const dialogs = await client.getDialogs({ limit: 80 });
     const items: Array<{ id: string; title: string; type: string }> = [
@@ -489,6 +768,12 @@ class DirectTelegramStorage {
 
   public async setTargetChat(nextTarget: string): Promise<string> {
     const clean = (nextTarget || 'auto').trim() || 'auto';
+    if (this.botToken && this.isValidBotChannelId(clean)) {
+      await this.botApiRequest('getChat', { chat_id: clean });
+      this.targetChat = clean;
+      saveFallbackTargetChat(clean);
+      return clean;
+    }
     const client = await this.getConnectedClient();
     await this.resolveTarget(client, clean);
     this.targetChat = clean;
@@ -507,6 +792,9 @@ class DirectTelegramStorage {
   public async kvGet<T>(key: string): Promise<{ found: boolean; data: T | null }> {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key)) {
       throw new Error('Invalid KV key.');
+    }
+    if (this.isBotModeActive()) {
+      return this.botKvGet<T>(key);
     }
     return this.runWithKeyLock(key, async () => {
       return this.withReconnectRetry(async (client) => {
@@ -551,6 +839,9 @@ class DirectTelegramStorage {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key)) {
       throw new Error('Invalid KV key.');
     }
+    if (this.isBotModeActive()) {
+      return this.botKvPut(key, data);
+    }
     return this.runWithKeyLock(key, async () => {
       return this.withReconnectRetry(async (client) => {
         const target = await this.resolveTarget(client);
@@ -592,7 +883,23 @@ class DirectTelegramStorage {
     });
   }
 
-  public async uploadMedia(buffer: Buffer, fileName: string, mimeType: string): Promise<{ messageId: number }> {
+  public async uploadMedia(
+    buffer: Buffer,
+    fileName: string,
+    mimeType: string,
+  ): Promise<{ messageId: number; fileId?: string }> {
+    if (this.isBotModeActive()) {
+      const formData = new FormData();
+      formData.append('chat_id', this.targetChat.trim());
+      formData.append('caption', `SV_THUMB:${fileName}`);
+      formData.append('disable_notification', 'true');
+      formData.append('document', new Blob([new Uint8Array(buffer)], { type: mimeType }), fileName);
+      const sent = await this.botMultipartRequest<{
+        message_id: number;
+        document?: { file_id?: string };
+      }>('sendDocument', formData);
+      return { messageId: sent.message_id, fileId: sent.document?.file_id };
+    }
     void mimeType;
     return this.withReconnectRetry(async (client) => {
       const target = await this.resolveTarget(client);
@@ -605,6 +912,21 @@ class DirectTelegramStorage {
       });
       return { messageId: sent.id };
     });
+  }
+
+  public async downloadBotFileById(
+    fileId: string,
+  ): Promise<{ buffer: Buffer; mimeType: string; fileName: string } | null> {
+    if (!this.botToken) return null;
+    const { buffer, filePath } = await this.botDownloadByFileId(fileId);
+    const fileName = path.basename(filePath) || 'thumb.jpg';
+    const lower = fileName.toLowerCase();
+    const mimeType = lower.endsWith('.png')
+      ? 'image/png'
+      : lower.endsWith('.webp')
+        ? 'image/webp'
+        : 'image/jpeg';
+    return { buffer, mimeType, fileName };
   }
 
   public async downloadMediaById(

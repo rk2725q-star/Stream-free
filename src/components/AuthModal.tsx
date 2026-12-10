@@ -43,7 +43,10 @@ export function AuthModal({ onNavigate }: AuthModalProps) {
     let active = true;
     const loadAdminStatus = async () => {
       try {
-        const res = await fetch('/api/admin/status', { credentials: 'include' });
+        const res = await fetch('/api/admin/status', {
+          credentials: 'include',
+          headers: getAdminRequestHeaders(),
+        });
         const data = (await res.json()) as AdminStatus;
         if (!active) return;
         if (data.authenticated) {

@@ -25,7 +25,10 @@ export function AdminSecretPage({ onNavigate }: AdminSecretPageProps) {
     let active = true;
     const loadStatus = async () => {
       try {
-        const res = await fetch('/api/admin/status', { credentials: 'include' });
+        const res = await fetch('/api/admin/status', {
+          credentials: 'include',
+          headers: getAdminRequestHeaders(),
+        });
         const data = (await res.json()) as AdminStatus;
         if (!active) return;
         if (data.authenticated) {

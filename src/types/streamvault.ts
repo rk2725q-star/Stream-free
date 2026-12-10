@@ -106,6 +106,9 @@ export interface TelegramStorageStatus {
   backendReachable: boolean;
   configured: boolean;
   connected: boolean;
+  mode?: 'bot-api' | 'mtproto' | 'unconfigured';
+  sessionRevoked?: boolean;
+  botConfigured?: boolean;
   sessionPersistedInEnv?: boolean;
   target_chat?: string;
   catalogSynced?: boolean;

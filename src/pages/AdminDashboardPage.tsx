@@ -85,7 +85,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
   // Telegram setup state
   const [tgSetupOpen, setTgSetupOpen] = useState(false);
-  const [tgAuthStep, setTgAuthStep] = useState<'phone' | 'code' | '2fa' | 'session'>('phone');
+  const [tgAuthStep, setTgAuthStep] = useState<'bot' | 'phone' | 'code' | '2fa' | 'session'>('bot');
+  const [tgBotToken, setTgBotToken] = useState('');
+  const [tgBotChannel, setTgBotChannel] = useState('');
   const [tgPhone, setTgPhone] = useState('');
   const [tgPhoneCodeHash, setTgPhoneCodeHash] = useState('');
   const [tgSessionTmp, setTgSessionTmp] = useState('');
@@ -116,20 +118,26 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     let active = true;
     const verifySession = async () => {
       try {
-        const hasMemoryToken = Boolean(getAdminBearerToken());
         const res = await fetch('/api/admin/status', {
           credentials: 'include',
           headers: getAdminRequestHeaders(),
         });
         const data = (await res.json()) as { authenticated?: boolean };
         if (!active) return;
-        if (!data.authenticated && !hasMemoryToken) {
+        if (!data.authenticated) {
+          setAdminBearerToken(null);
           onNavigate('/admin-secret');
           return;
         }
         setAuthorized(true);
       } catch {
-        if (active) onNavigate('/admin-secret');
+        if (active) {
+          if (getAdminBearerToken()) {
+            setAuthorized(true);
+          } else {
+            onNavigate('/admin-secret');
+          }
+        }
       } finally {
         if (active) setSessionChecked(true);
       }
@@ -424,6 +432,33 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       toast.success('Telegram session linked!');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to link session');
+    } finally {
+      setTgAuthBusy(false);
+    }
+  };
+
+  const handleTgSetBot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTgAuthBusy(true);
+    try {
+      const res = await fetch('/api/admin/tg/set-bot', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({
+          bot_token: tgBotToken.trim(),
+          target_chat: tgBotChannel.trim(),
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to verify bot in channel');
+      }
+      setTgSetupOpen(false);
+      await refreshTelegramStatus();
+      toast.success('Bot Storage linked! Add TELEGRAM_BOT_TOKEN & STORAGE_CHANNEL_ID in Vercel Env for permanent 24/7 sync.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to connect Telegram Bot');
     } finally {
       setTgAuthBusy(false);
     }
@@ -771,8 +806,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               <div className="flex items-start sm:items-center gap-2.5 text-xs sm:text-sm text-emerald-200 min-w-0">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5 sm:mt-0" />
                 <span className="wrap-break-word">
-                  Telegram Storage connected
-                  {telegramStatus.user?.first_name ? ` (${telegramStatus.user.first_name})` : ''} — catalog, users, and thumbnails sync directly to Telegram.
+                  {telegramStatus.mode === 'bot-api' ? 'Telegram Bot Storage active' : 'Telegram Storage connected'}
+                  {telegramStatus.user?.first_name ? ` (${telegramStatus.user.first_name})` : ''} — catalog, users, and thumbnails sync directly to Telegram 24/7 without admin login.
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto min-w-0">
@@ -848,23 +883,24 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <p className="text-xs sm:text-sm text-amber-200 leading-relaxed">
                 <strong>
-                  {telegramStatus && telegramStatus.apiConfigured === false
-                    ? 'Telegram API Keys Missing:'
-                    : 'Link Telegram Storage:'}
+                  {telegramStatus?.sessionRevoked
+                    ? 'Telegram Session Collision (AUTH_KEY_DUPLICATED):'
+                    : telegramStatus && telegramStatus.apiConfigured === false
+                      ? 'Configure Telegram Storage:'
+                      : 'Link Telegram Storage:'}
                 </strong>{' '}
-                {telegramStatus && telegramStatus.apiConfigured === false
-                  ? 'Add TELEGRAM_API_ID and TELEGRAM_API_HASH in your Vercel Environment Variables (and redeploy) to connect directly to Telegram.'
-                  : 'Connect your admin Telegram account once so all movies, series, thumbnails, and user watchlists store permanently in Telegram.'}
+                {telegramStatus?.sessionRevoked
+                  ? 'User sessions cannot run simultaneously across serverless instances. Add TELEGRAM_BOT_TOKEN + STORAGE_CHANNEL_ID in Vercel Env (add your @BotFather bot as Admin in your private channel) so all users load movies 24/7.'
+                  : telegramStatus?.lastTelegramError ||
+                    'Connect a @BotFather Bot Token + Private Channel ID (recommended for 24/7 multi-user Vercel stability) or link via Telegram OTP.'}
               </p>
-              {telegramStatus?.apiConfigured !== false && (
-                <button
-                  type="button"
-                  onClick={() => setTgSetupOpen((v) => !v)}
-                  className="px-3.5 py-2 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold shrink-0 cursor-pointer"
-                >
-                  {tgSetupOpen ? 'Close Setup' : 'Link Telegram Account'}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setTgSetupOpen((v) => !v)}
+                className="px-3.5 py-2 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold shrink-0 cursor-pointer"
+              >
+                {tgSetupOpen ? 'Close Setup' : 'Configure Storage'}
+              </button>
             </div>
 
             {tgSetupOpen && (
@@ -872,9 +908,20 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
+                    onClick={() => setTgAuthStep('bot')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                      tgAuthStep === 'bot'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-zinc-900 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Bot Storage (24/7 Stable)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setTgAuthStep('phone')}
                     className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                      tgAuthStep !== 'session'
+                      tgAuthStep === 'phone' || tgAuthStep === 'code' || tgAuthStep === '2fa'
                         ? 'bg-[#E50914] text-white'
                         : 'bg-zinc-900 text-zinc-400 hover:text-white'
                     }`}
@@ -893,6 +940,41 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     Paste StringSession
                   </button>
                 </div>
+
+                {tgAuthStep === 'bot' && (
+                  <form onSubmit={handleTgSetBot} className="space-y-3">
+                    <p className="text-xs text-zinc-400 leading-relaxed">
+                      1. Create a bot via <strong className="text-zinc-200">@BotFather</strong> and add it as <strong className="text-zinc-200">Administrator</strong> in your private channel.
+                      <br />
+                      2. Paste the Bot Token &amp; Channel ID below (also add <code className="text-zinc-200">TELEGRAM_BOT_TOKEN</code> &amp; <code className="text-zinc-200">STORAGE_CHANNEL_ID</code> in Vercel Env).
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="text"
+                        required
+                        value={tgBotToken}
+                        onChange={(e) => setTgBotToken(e.target.value)}
+                        placeholder="Bot Token (e.g. 123456789:ABCdef...)"
+                        className="w-full px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500"
+                      />
+                      <input
+                        type="text"
+                        required
+                        value={tgBotChannel}
+                        onChange={(e) => setTgBotChannel(e.target.value)}
+                        placeholder="Channel ID (e.g. -100xxxxxxxxxx)"
+                        className="w-full px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 font-mono"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={tgAuthBusy}
+                      className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {tgAuthBusy ? 'Verifying Bot...' : 'Test & Connect Bot Storage'}
+                    </button>
+                  </form>
+                )}
 
                 {tgAuthStep === 'phone' && (
                   <form onSubmit={handleTgSendCode} className="flex flex-col sm:flex-row gap-2.5">

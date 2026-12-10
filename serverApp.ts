@@ -42,7 +42,7 @@ function deriveSigningKey(): string {
 const SESSION_SIGNING_KEY = deriveSigningKey();
 const ADMIN_COOKIE_NAME = 'sv_admin_session';
 const USER_COOKIE_NAME = 'sv_user_session';
-const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 interface ClaimedAdminSecret {
@@ -170,8 +170,7 @@ function setAdminSessionCookie(req: Request, res: Response, token: string): void
   res.cookie(ADMIN_COOKIE_NAME, token, {
     httpOnly: true,
     secure,
-    sameSite: secure ? 'none' : 'lax',
-    ...(secure ? { partitioned: true } : {}),
+    sameSite: 'lax',
     path: '/',
     maxAge: SESSION_TTL_MS,
   });
@@ -182,8 +181,7 @@ function clearAdminSessionCookie(req: Request, res: Response): void {
   res.clearCookie(ADMIN_COOKIE_NAME, {
     httpOnly: true,
     secure,
-    sameSite: secure ? 'none' : 'lax',
-    ...(secure ? { partitioned: true } : {}),
+    sameSite: 'lax',
     path: '/',
   });
 }
@@ -235,8 +233,7 @@ function setUserSessionCookie(req: Request, res: Response, token: string): void 
   res.cookie(USER_COOKIE_NAME, token, {
     httpOnly: true,
     secure,
-    sameSite: secure ? 'none' : 'lax',
-    ...(secure ? { partitioned: true } : {}),
+    sameSite: 'lax',
     path: '/',
     maxAge: USER_SESSION_TTL_MS,
   });
@@ -247,8 +244,7 @@ function clearUserSessionCookie(req: Request, res: Response): void {
   res.clearCookie(USER_COOKIE_NAME, {
     httpOnly: true,
     secure,
-    sameSite: secure ? 'none' : 'lax',
-    ...(secure ? { partitioned: true } : {}),
+    sameSite: 'lax',
     path: '/',
   });
 }
@@ -395,7 +391,7 @@ function isValidThumbnailUrl(rawUrl: unknown): rawUrl is string {
   if (typeof rawUrl !== 'string') return false;
   const trimmed = rawUrl.trim();
   if (trimmed.length < 1 || trimmed.length > 250000) return false;
-  return /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+)$/.test(
+  return /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+|\/api\/tg\/file\/[A-Za-z0-9_-]{8,220})$/.test(
     trimmed,
   );
 }
@@ -669,7 +665,7 @@ class CatalogStore {
   }
 
   private isTelegramEnabled(): boolean {
-    return Boolean(telegramStorage.getSessionString() && telegramStorage.hasApiCredentials());
+    return telegramStorage.isReady();
   }
 
   private loadFromDisk(): void {
@@ -1049,7 +1045,7 @@ class UserStore {
   }
 
   public async ensureFresh(maxAgeMs = process.env.VERCEL ? 1500 : 8000): Promise<void> {
-    if (!telegramStorage.getSessionString() || !telegramStorage.hasApiCredentials()) {
+    if (!telegramStorage.isReady()) {
       return;
     }
     if (Date.now() - this.lastSyncedAt < maxAgeMs && this.lastSyncedAt > 0) {
@@ -1155,7 +1151,7 @@ class UserStore {
     };
     this.users.push(record);
     this.flushNow();
-    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+    if (telegramStorage.isReady()) {
       await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
     }
     return record;
@@ -1182,7 +1178,7 @@ class UserStore {
       : [contentId, ...user.watchlist].slice(0, 50);
     user.updatedAtMs = Date.now();
     this.flushNow();
-    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+    if (telegramStorage.isReady()) {
       await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
     }
     return user.watchlist;
@@ -1199,7 +1195,7 @@ class UserStore {
     user.watchHistory = next;
     user.updatedAtMs = Date.now();
     this.flushNow();
-    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+    if (telegramStorage.isReady()) {
       await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
     }
     return user.watchHistory;
@@ -1230,7 +1226,7 @@ export async function createStreamVaultApp(): Promise<Express> {
   let adminConfigLoaded = false;
   const loadClaimedAdminIfNeeded = async () => {
     if (adminConfigLoaded || isEnvSecretConfigured() || claimedAdminSecret) return;
-    if (!telegramStorage.getSessionString() || !telegramStorage.hasApiCredentials()) return;
+    if (!telegramStorage.isReady()) return;
     adminConfigLoaded = true;
     try {
       const admRes = await telegramStorage.kvGet<ClaimedAdminSecret>('streamvault_admin_config');
@@ -1373,9 +1369,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
     res.setHeader('Pragma', 'no-cache');
 
-    const telegramConfigured = Boolean(
-      telegramStorage.getSessionString() && telegramStorage.hasApiCredentials(),
-    );
+    const telegramConfigured = telegramStorage.isReady();
     if (telegramConfigured && !catalogStore.telegramSynced && snap.items.length === 0) {
       res.status(503).json({
         error: catalogStore.lastTelegramError || 'Catalog sync temporarily unavailable.',
@@ -1448,7 +1442,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     const salt = crypto.randomBytes(16).toString('hex');
     const hashHex = hashPasswordScrypt(password.trim(), salt);
     claimedAdminSecret = { salt, hashHex };
-    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+    if (telegramStorage.isReady()) {
       await telegramStorage.kvPut('streamvault_admin_config', claimedAdminSecret).catch(() => undefined);
     }
 
@@ -1580,6 +1574,23 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
   });
 
+  app.post('/api/admin/tg/set-bot', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    try {
+      const { bot_token, target_chat } = req.body as {
+        bot_token?: string;
+        target_chat?: string;
+      };
+      const status = await telegramStorage.setBotConfig(
+        String(bot_token || ''),
+        String(target_chat || ''),
+      );
+      await syncAllFromTelegram();
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to link Telegram Bot' });
+    }
+  });
+
   app.get('/api/admin/tg/dialogs', requireAdminSession, async (_req: Request, res: Response) => {
     try {
       const dialogs = await telegramStorage.listDialogs();
@@ -1648,6 +1659,30 @@ export async function createStreamVaultApp(): Promise<Express> {
   };
   app.get('/api/tg/media/:messageId', handleTelegramMediaGet);
   app.get('/api/tg/stream/:messageId', handleTelegramMediaGet);
+
+  app.get('/api/tg/file/:fileId', async (req: Request, res: Response) => {
+    const fileId = req.params.fileId;
+    if (!fileId || !/^[A-Za-z0-9_-]{8,220}$/.test(fileId)) {
+      res.status(400).json({ error: 'Invalid Telegram file ID.' });
+      return;
+    }
+    try {
+      const media = await telegramStorage.downloadBotFileById(fileId);
+      if (!media) {
+        res.status(404).json({ error: 'Thumbnail not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', media.mimeType);
+      res.setHeader('Content-Length', String(media.buffer.length));
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.send(media.buffer);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch thumbnail from Telegram Bot.',
+      });
+    }
+  });
 
   // ── Admin Content CRUD (Direct to Telegram) ─────────────────────────────────
   app.post('/api/admin/contents', verifyCsrfOrigin, requireAdminSession, async (req: AuthenticatedRequest, res: Response) => {
@@ -1764,10 +1799,13 @@ export async function createStreamVaultApp(): Promise<Express> {
     const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
     const fileName = `thumb_${crypto.randomUUID()}.${ext}`;
 
-    if (telegramStorage.getSessionString() && telegramStorage.hasApiCredentials()) {
+    if (telegramStorage.isReady()) {
       try {
-        const { messageId } = await telegramStorage.uploadMedia(buffer, fileName, mime);
-        res.json({ thumbnailUrl: `/api/tg/media/${messageId}`, storedIn: 'telegram' });
+        const uploaded = await telegramStorage.uploadMedia(buffer, fileName, mime);
+        const thumbnailUrl = uploaded.fileId
+          ? `/api/tg/file/${uploaded.fileId}`
+          : `/api/tg/media/${uploaded.messageId}`;
+        res.json({ thumbnailUrl, storedIn: 'telegram' });
         return;
       } catch {
         // Fall through to inline/local fallback
