@@ -87,6 +87,7 @@ export interface UserPublishInput {
   type: ContentType;
   year: number;
   streamUrl: string;
+  folderId?: string | null;
   language?: string;
   thumbnailUrl?: string;
   description?: string;
@@ -101,6 +102,7 @@ export interface UserPublishResponse {
   status: 'created' | 'upgraded' | 'deduplicated';
   item: ContentItem;
   storageItemIds: string[];
+  fileSystem?: UserPrivateFileSystem;
   persistedToCloud: boolean;
   message: string;
 }
@@ -121,6 +123,28 @@ export interface ContentFormInput {
   featured: boolean;
 }
 
+export interface UserPrivateFolder {
+  id: string;
+  name: string;
+  parentId: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface UserPrivateFileEntry {
+  id: string;
+  contentId: string;
+  folderId: string | null;
+  customName?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface UserPrivateFileSystem {
+  folders: UserPrivateFolder[];
+  files: UserPrivateFileEntry[];
+}
+
 export interface UserProfile {
   uid: string;
   name: string;
@@ -130,6 +154,7 @@ export interface UserProfile {
   watchlist: string[];
   storageItemIds?: string[];
   storageQuotaPb?: number;
+  fileSystem?: UserPrivateFileSystem;
   createdAtMs: number;
   updatedAtMs: number;
 }

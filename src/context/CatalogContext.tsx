@@ -413,6 +413,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
         status: data.status,
         item: published,
         storageItemIds: Array.isArray(data.storageItemIds) ? data.storageItemIds : [published.id],
+        ...(data.fileSystem ? { fileSystem: data.fileSystem } : {}),
         persistedToCloud: Boolean(data.persistedToCloud),
         message: data.message || 'Saved to 15 PB My Storage!',
       };

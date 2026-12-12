@@ -1,6 +1,23 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import type { AuthUser, ContentItem, UserProfile, WatchProgress } from '../types/streamvault';
+import type {
+  AuthUser,
+  ContentItem,
+  UserPrivateFileSystem,
+  UserProfile,
+  WatchProgress,
+} from '../types/streamvault';
+
+export type UserFileManagerAction =
+  | { action: 'create_folder'; name: string; parentId: string | null }
+  | { action: 'rename'; kind: 'folder' | 'file'; id: string; name: string }
+  | {
+      action: 'move' | 'copy';
+      items: Array<{ kind: 'folder' | 'file'; id: string }>;
+      targetFolderId: string | null;
+    }
+  | { action: 'delete'; items: Array<{ kind: 'folder' | 'file'; id: string }> }
+  | { action: 'auto_organize' };
 
 interface AuthContextValue {
   authReady: boolean;
@@ -16,7 +33,8 @@ interface AuthContextValue {
   logout: () => Promise<void>;
   toggleWatchlist: (contentId: string) => Promise<void>;
   toggleStorageItem: (contentId: string) => Promise<void>;
-  applyStorageItemIds: (storageItemIds: string[]) => void;
+  applyStorageItemIds: (storageItemIds: string[], fileSystem?: UserPrivateFileSystem) => void;
+  mutateUserFiles: (payload: UserFileManagerAction) => Promise<UserPrivateFileSystem>;
   saveWatchProgress: (content: ContentItem, position: number, durationSec: number) => Promise<void>;
   getLocalProgress: (contentId: string) => number;
 }
@@ -164,17 +182,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [profile?.watchlist, user],
   );
 
-  const applyStorageItemIds = useCallback((storageItemIds: string[]) => {
-    setProfile((prev) =>
-      prev
-        ? {
-            ...prev,
-            storageItemIds,
-            updatedAtMs: Date.now(),
-          }
-        : prev,
-    );
-  }, []);
+  const applyStorageItemIds = useCallback(
+    (storageItemIds: string[], fileSystem?: UserPrivateFileSystem) => {
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              storageItemIds,
+              ...(fileSystem ? { fileSystem } : {}),
+              updatedAtMs: Date.now(),
+            }
+          : prev,
+      );
+    },
+    [],
+  );
 
   const toggleStorageItem = useCallback(
     async (contentId: string) => {
@@ -200,11 +222,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         toast.error('Unable to update My Cloud Storage.');
         return;
       }
-      const data = (await res.json()) as { storageItemIds?: string[] };
+      const data = (await res.json()) as {
+        storageItemIds?: string[];
+        fileSystem?: UserPrivateFileSystem;
+      };
       if (Array.isArray(data.storageItemIds)) {
-        applyStorageItemIds(data.storageItemIds);
+        applyStorageItemIds(data.storageItemIds, data.fileSystem);
       }
       toast.success(exists ? 'Removed from My Storage' : 'Saved to 15 PB My Storage');
+    },
+    [applyStorageItemIds, profile?.storageItemIds, user],
+  );
+
+  const mutateUserFiles = useCallback(
+    async (payload: UserFileManagerAction): Promise<UserPrivateFileSystem> => {
+      if (!user) {
+        setAuthModalOpen(true);
+        throw new Error('Sign in required.');
+      }
+      const res = await fetch('/api/user/files', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        fileSystem?: UserPrivateFileSystem;
+        storageItemIds?: string[];
+        error?: string;
+      };
+      if (!res.ok || !data.fileSystem) {
+        throw new Error(data.error || 'File manager action failed.');
+      }
+      applyStorageItemIds(
+        Array.isArray(data.storageItemIds) ? data.storageItemIds : profile?.storageItemIds ?? [],
+        data.fileSystem,
+      );
+      return data.fileSystem;
     },
     [applyStorageItemIds, profile?.storageItemIds, user],
   );
@@ -282,6 +340,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         toggleWatchlist,
         toggleStorageItem,
         applyStorageItemIds,
+        mutateUserFiles,
         saveWatchProgress,
         getLocalProgress,
       }}

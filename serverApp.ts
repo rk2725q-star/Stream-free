@@ -13,6 +13,20 @@ import {
   scoreCommunityCopyQuality,
 } from './lib/communityMetadata.js';
 import {
+  addContentToPrivateFiles,
+  autoOrganizeMxFolders,
+  copyPrivateNodes,
+  createPrivateFolder,
+  deletePrivateNodes,
+  deriveStorageItemIds,
+  ensureUserFileSystem,
+  movePrivateNodes,
+  removeContentFromPrivateFiles,
+  renamePrivateNode,
+  type FileNodeRef,
+  type UserPrivateFileSystem,
+} from './lib/userFileManager.js';
+import {
   getMkvPatchWindowEnd,
   isEbmlStream,
   parseMkvAudioTracks,
@@ -1148,6 +1162,7 @@ interface StoredUserRecord {
   role: 'user' | 'admin';
   watchlist: string[];
   storageItemIds?: string[];
+  fileSystem?: UserPrivateFileSystem;
   watchHistory: ServerWatchProgress[];
   createdAtMs: number;
   updatedAtMs: number;
@@ -1255,6 +1270,8 @@ class UserStore {
   }
 
   public sanitizePublic(user: StoredUserRecord) {
+    const fileSystem = ensureUserFileSystem(user.fileSystem, user.storageItemIds ?? []);
+    const storageItemIds = deriveStorageItemIds(fileSystem);
     return {
       user: {
         uid: user.uid,
@@ -1270,8 +1287,9 @@ class UserStore {
         photoUrl: user.photoUrl,
         role: user.role,
         watchlist: user.watchlist,
-        storageItemIds: user.storageItemIds ?? [],
+        storageItemIds,
         storageQuotaPb: 15,
+        fileSystem,
         createdAtMs: user.createdAtMs,
         updatedAtMs: user.updatedAtMs,
       },
@@ -1298,6 +1316,7 @@ class UserStore {
       role: 'user',
       watchlist: [],
       storageItemIds: [],
+      fileSystem: { folders: [], files: [] },
       watchHistory: [],
       createdAtMs: now,
       updatedAtMs: now,
@@ -1337,36 +1356,69 @@ class UserStore {
     return user.watchlist;
   }
 
-  public async addStorageItem(uid: string, contentId: string): Promise<string[]> {
+  public async addStorageItem(
+    uid: string,
+    contentId: string,
+    folderId: string | null = null,
+  ): Promise<{ storageItemIds: string[]; fileSystem: UserPrivateFileSystem }> {
     await this.ensureFresh(2000);
     const user = this.findByUid(uid);
-    if (!user) return [];
-    const current = Array.isArray(user.storageItemIds) ? user.storageItemIds : [];
-    const next = [contentId, ...current.filter((id) => id !== contentId)].slice(0, 500);
-    user.storageItemIds = next;
+    if (!user) return { storageItemIds: [], fileSystem: { folders: [], files: [] } };
+    const currentFs = ensureUserFileSystem(user.fileSystem, user.storageItemIds ?? []);
+    const nextFs = addContentToPrivateFiles(currentFs, contentId, folderId);
+    const nextIds = deriveStorageItemIds(nextFs);
+    user.fileSystem = nextFs;
+    user.storageItemIds = nextIds;
     user.updatedAtMs = Date.now();
     this.flushNow();
     if (telegramStorage.isReady()) {
       await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
     }
-    return next;
+    return { storageItemIds: nextIds, fileSystem: nextFs };
   }
 
-  public async toggleStorageItem(uid: string, contentId: string): Promise<string[] | null> {
+  public async toggleStorageItem(
+    uid: string,
+    contentId: string,
+  ): Promise<{ storageItemIds: string[]; fileSystem: UserPrivateFileSystem } | null> {
     await this.ensureFresh(2000);
     const user = this.findByUid(uid);
     if (!user) return null;
-    const current = Array.isArray(user.storageItemIds) ? user.storageItemIds : [];
-    const exists = current.includes(contentId);
-    user.storageItemIds = exists
-      ? current.filter((id) => id !== contentId)
-      : [contentId, ...current].slice(0, 500);
+    const currentFs = ensureUserFileSystem(user.fileSystem, user.storageItemIds ?? []);
+    const currentIds = deriveStorageItemIds(currentFs);
+    const exists = currentIds.includes(contentId);
+    const nextFs = exists
+      ? removeContentFromPrivateFiles(currentFs, contentId)
+      : addContentToPrivateFiles(currentFs, contentId, null);
+    const nextIds = deriveStorageItemIds(nextFs);
+    user.fileSystem = nextFs;
+    user.storageItemIds = nextIds;
     user.updatedAtMs = Date.now();
     this.flushNow();
     if (telegramStorage.isReady()) {
       await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
     }
-    return user.storageItemIds;
+    return { storageItemIds: nextIds, fileSystem: nextFs };
+  }
+
+  public async mutateFileSystem(
+    uid: string,
+    mutator: (current: UserPrivateFileSystem) => UserPrivateFileSystem,
+  ): Promise<{ storageItemIds: string[]; fileSystem: UserPrivateFileSystem } | null> {
+    await this.ensureFresh(2000);
+    const user = this.findByUid(uid);
+    if (!user) return null;
+    const currentFs = ensureUserFileSystem(user.fileSystem, user.storageItemIds ?? []);
+    const nextFs = mutator(currentFs);
+    const nextIds = deriveStorageItemIds(nextFs);
+    user.fileSystem = nextFs;
+    user.storageItemIds = nextIds;
+    user.updatedAtMs = Date.now();
+    this.flushNow();
+    if (telegramStorage.isReady()) {
+      await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
+    }
+    return { storageItemIds: nextIds, fileSystem: nextFs };
   }
 
   public async saveWatchProgress(uid: string, entry: ServerWatchProgress): Promise<ServerWatchProgress[] | null> {
@@ -1719,7 +1771,8 @@ export async function createStreamVaultApp(): Promise<Express> {
         { uid: user.uid, name: user.name },
         checkStreamUrlAlive,
       );
-      const storageItemIds = await userStore.addStorageItem(user.uid, result.item.id);
+      const targetFolderId = typeof body.folderId === 'string' && body.folderId.trim() ? body.folderId.trim() : null;
+      const storageState = await userStore.addStorageItem(user.uid, result.item.id, targetFolderId);
       const message =
         result.status === 'created'
           ? 'Published to your 15 PB My Storage & Community Uploads!'
@@ -1730,7 +1783,8 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(result.status === 'created' ? 201 : 200).json({
         status: result.status,
         item: result.item,
-        storageItemIds,
+        storageItemIds: storageState.storageItemIds,
+        fileSystem: storageState.fileSystem,
         persistedToCloud: result.persistedToCloud,
         message,
       });
@@ -1752,8 +1806,103 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Invalid content ID.' });
       return;
     }
-    const storageItemIds = await userStore.toggleStorageItem(user.uid, contentId);
-    res.json({ ok: true, storageItemIds: storageItemIds ?? [] });
+    const updated = await userStore.toggleStorageItem(user.uid, contentId);
+    res.json({
+      ok: true,
+      storageItemIds: updated?.storageItemIds ?? [],
+      fileSystem: updated?.fileSystem,
+    });
+  });
+
+  // Private per-user MX-Player-style File Manager ("Your Files") — never exposed publicly
+  app.post('/api/user/files', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action : '';
+
+    const parseNodeRefs = (raw: unknown): FileNodeRef[] => {
+      if (!Array.isArray(raw)) return [];
+      return raw
+        .filter((r): r is { kind: string; id: string } => Boolean(r && typeof r === 'object'))
+        .filter(
+          (r) =>
+            (r.kind === 'folder' || r.kind === 'file') &&
+            typeof r.id === 'string' &&
+            /^[a-zA-Z0-9_-]{1,128}$/.test(r.id),
+        )
+        .map((r) => ({ kind: r.kind as 'folder' | 'file', id: r.id }));
+    };
+
+    try {
+      const result = await userStore.mutateFileSystem(user.uid, (currentFs) => {
+        switch (action) {
+          case 'create_folder': {
+            const name = typeof body.name === 'string' ? body.name : '';
+            const parentId = typeof body.parentId === 'string' ? body.parentId : null;
+            return createPrivateFolder(currentFs, name, parentId).fs;
+          }
+          case 'rename': {
+            const kind = body.kind === 'folder' ? 'folder' : body.kind === 'file' ? 'file' : null;
+            const id = typeof body.id === 'string' ? body.id : '';
+            const name = typeof body.name === 'string' ? body.name : '';
+            if (!kind || !id) throw new Error('Invalid rename target.');
+            return renamePrivateNode(currentFs, { kind, id }, name);
+          }
+          case 'move': {
+            const refs = parseNodeRefs(body.items);
+            const targetFolderId =
+              typeof body.targetFolderId === 'string' ? body.targetFolderId : null;
+            if (refs.length === 0) throw new Error('Select at least one item to move.');
+            return movePrivateNodes(currentFs, refs, targetFolderId);
+          }
+          case 'copy': {
+            const refs = parseNodeRefs(body.items);
+            const targetFolderId =
+              typeof body.targetFolderId === 'string' ? body.targetFolderId : null;
+            if (refs.length === 0) throw new Error('Select at least one item to copy.');
+            return copyPrivateNodes(
+              currentFs,
+              refs,
+              targetFolderId,
+              (contentId) => catalogStore.getById(contentId)?.title || 'Movie',
+            );
+          }
+          case 'delete': {
+            const refs = parseNodeRefs(body.items);
+            if (refs.length === 0) throw new Error('Select at least one item to remove.');
+            return deletePrivateNodes(currentFs, refs);
+          }
+          case 'auto_organize': {
+            return autoOrganizeMxFolders(
+              currentFs,
+              (contentId) => catalogStore.getById(contentId)?.type,
+            );
+          }
+          default:
+            throw new Error('Unsupported file manager action.');
+        }
+      });
+
+      if (!result) {
+        res.status(404).json({ error: 'User profile not found.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        fileSystem: result.fileSystem,
+        storageItemIds: result.storageItemIds,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'File operation failed.',
+      });
+    }
   });
 
   app.post('/api/user/upload-thumbnail', verifyCsrfOrigin, async (req: Request, res: Response) => {

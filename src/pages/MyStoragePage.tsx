@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { MediaThumbnail } from '../components/MediaThumbnail';
+import { YourFilesManager } from '../components/YourFilesManager';
 import { useAuth } from '../context/AuthContext';
 import { useCatalog } from '../context/CatalogContext';
 import { usePlayback } from '../context/PlaybackContext';
@@ -56,7 +57,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [fetchingMeta, setFetchingMeta] = useState(false);
   const [uploadingThumb, setUploadingThumb] = useState(false);
   const [publishing, setPublishing] = useState(false);
-  const [libraryTab, setLibraryTab] = useState<'all' | 'uploads' | 'saved'>('all');
+  const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  const [libraryTab, setLibraryTab] = useState<'files' | 'all' | 'uploads' | 'saved'>('files');
 
   // Identify existing canonical title matching Title + Release Year (or exact URL)
   const duplicateMatch = useMemo(() => {
@@ -205,6 +207,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         type,
         year,
         streamUrl: primaryUrl,
+        ...(activeFolderId ? { folderId: activeFolderId } : {}),
         ...(customLanguage.trim() ? { language: customLanguage.trim() } : {}),
         ...(customThumbnailUrl.trim() ? { thumbnailUrl: customThumbnailUrl.trim() } : {}),
         ...(autoPreview?.description ? { description: autoPreview.description } : {}),
@@ -225,7 +228,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           : {}),
       });
 
-      applyStorageItemIds(res.storageItemIds);
+      applyStorageItemIds(res.storageItemIds, res.fileSystem);
       toast.success(res.message);
 
       setTitle('');
@@ -675,23 +678,15 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         </form>
       </section>
 
-      {/* Personal 15 PB My Cloud Storage Library */}
-      <section className="space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800 pb-4">
-          <div>
-            <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
-              My Cloud Storage Library
-            </h2>
-            <p className="text-xs sm:text-sm text-zinc-400">
-              Watch your uploaded or saved movies &amp; series anytime in Browser or VLC.
-            </p>
-          </div>
-
-          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-zinc-900 border border-zinc-800 self-start">
+      {/* Personal 15 PB My Cloud Storage & Private "Your Files" Organizer */}
+      <section className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-zinc-900 border border-zinc-800">
             {(
               [
+                { id: 'files', label: 'Your Files (MX Organizer)' },
                 { id: 'all', label: `All (${allStorageItems.length})` },
-                { id: 'uploads', label: `My Uploads (${myUploadedItems.length})` },
+                { id: 'uploads', label: `Public Uploads (${myUploadedItems.length})` },
                 { id: 'saved', label: `Saved (${savedOnlyItems.length})` },
               ] as const
             ).map((tab) => (
@@ -699,7 +694,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                 key={tab.id}
                 type="button"
                 onClick={() => setLibraryTab(tab.id)}
-                className={`min-h-8 px-3 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                className={`min-h-9 px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
                   libraryTab === tab.id
                     ? 'bg-zinc-100 text-zinc-950 font-semibold'
                     : 'text-zinc-400 hover:text-white'
@@ -716,9 +711,17 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
             <Cloud className="w-8 h-8 text-zinc-500 mx-auto" />
             <p className="text-base font-semibold text-white">Sign in to access your 15 PB Cloud Vault</p>
             <p className="text-xs sm:text-sm text-zinc-400 max-w-md mx-auto">
-              Every registered StreamVault account gets {USER_FREE_STORAGE_PB} PB ({(USER_FREE_STORAGE_PB * 1000).toLocaleString()} TB) free storage to upload &amp; organize movies and series.
+              Every registered StreamVault account gets {USER_FREE_STORAGE_PB} PB ({(USER_FREE_STORAGE_PB * 1000).toLocaleString()} TB) free storage to upload &amp; organize movies and series privately in Your Files.
             </p>
           </div>
+        ) : libraryTab === 'files' ? (
+          <YourFilesManager
+            items={items}
+            currentFolderId={activeFolderId}
+            onFolderChange={setActiveFolderId}
+            onPlayItem={playCatalogItem}
+            onOpenWatchPage={(itemId) => onNavigate(`/watch/${itemId}`)}
+          />
         ) : displayedItems.length === 0 ? (
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-10 text-center space-y-2">
             <Film className="w-8 h-8 text-zinc-500 mx-auto" />
