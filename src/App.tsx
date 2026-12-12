@@ -11,6 +11,7 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { AdminSecretPage } from './pages/AdminSecretPage';
 import { HomePage } from './pages/HomePage';
 import { MyListPage } from './pages/MyListPage';
+import { MyStoragePage } from './pages/MyStoragePage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { SearchPage } from './pages/SearchPage';
 import { WatchPage } from './pages/WatchPage';
@@ -52,6 +53,8 @@ function StreamVaultRouter() {
     pageView = <SearchPage queryString={search} onNavigate={navigate} />;
   } else if (pathname === '/my-list') {
     pageView = <MyListPage onNavigate={navigate} />;
+  } else if (pathname === '/my-storage') {
+    pageView = <MyStoragePage onNavigate={navigate} />;
   } else if (pathname.startsWith('/watch/')) {
     const contentId = decodeURIComponent(pathname.slice('/watch/'.length));
     pageView = <WatchPage contentId={contentId} queryString={search} onNavigate={navigate} />;

@@ -191,6 +191,70 @@ export function validateContentInput(input: {
   return null;
 }
 
+export const USER_FREE_STORAGE_PB = 15;
+export const USER_BASELINE_STORAGE_TB = 1000;
+export const USER_STORAGE_MULTIPLIER = 15; // 15 PB (15,000 TB) = 15x larger than 1,000 TB
+
+export function normalizeDuplicateKey(title: string, year: number): string {
+  const cleaned = title
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\b(4k|2160p|1080p|720p|480p|bluray|web-?dl|hdrip|dvdrip|x264|x265|hevc|esub)\b/g, ' ')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return `${cleaned || 'untitled'}::${Number.isInteger(year) ? year : 0}`;
+}
+
+export function validateUserPublishInput(input: {
+  title: string;
+  type: string;
+  year: number;
+  streamUrl: string;
+  seasons?: SeriesSeason[];
+}): string | null {
+  const title = input.title.trim();
+  if (title.length < VALIDATION_RULES.TITLE_MIN || title.length > VALIDATION_RULES.TITLE_MAX) {
+    return `Movie / Series name must be between ${VALIDATION_RULES.TITLE_MIN} and ${VALIDATION_RULES.TITLE_MAX} characters.`;
+  }
+  if (input.type !== 'movie' && input.type !== 'series') {
+    return 'Select Movie or Series.';
+  }
+  if (!Number.isInteger(input.year) || input.year < VALIDATION_RULES.YEAR_MIN || input.year > VALIDATION_RULES.YEAR_MAX) {
+    return `Release year must be between ${VALIDATION_RULES.YEAR_MIN} and ${VALIDATION_RULES.YEAR_MAX}.`;
+  }
+  const stream = input.streamUrl.trim();
+  if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
+    return `Stream URL must start with http:// or https:// (max ${VALIDATION_RULES.URL_MAX} characters).`;
+  }
+  try {
+    const parsedStream = new URL(stream);
+    const streamHost = parsedStream.hostname.toLowerCase();
+    const streamPath = parsedStream.pathname.toLowerCase();
+    if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
+      return 'Archive links (.zip/.rar) cannot stream. Copy the inner video stream URL instead.';
+    }
+    if (streamHost.endsWith('seedr.cc') && streamPath.startsWith('/app/')) {
+      return 'Private Seedr account page URLs (/app/...) cannot stream. Copy the direct ff_get download URL instead.';
+    }
+  } catch {
+    return 'Stream URL is not a valid URL.';
+  }
+  if (input.type === 'series' && input.seasons !== undefined) {
+    for (const season of input.seasons) {
+      for (const ep of season.episodes) {
+        const epUrl = (ep.streamUrl || '').trim();
+        if (!epUrl || !VALIDATION_RULES.STREAM_URL_REGEX.test(epUrl)) {
+          return `Season ${season.seasonNumber} Episode ${ep.episodeNumber} needs a valid http/https stream URL.`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function sanitizeSlugId(title: string): string {
   const base = title
     .toLowerCase()

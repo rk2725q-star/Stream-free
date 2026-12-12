@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   Clock,
+  Cloud,
   Copy,
   ExternalLink,
   Eye,
@@ -31,7 +32,7 @@ interface WatchPageProps {
 
 export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPageProps) {
   const { items, loading, recordPlayView } = useCatalog();
-  const { profile, toggleWatchlist } = useAuth();
+  const { profile, toggleWatchlist, toggleStorageItem } = useAuth();
   const { playbackMode, setPlaybackMode, getCachedProbe, prefetchProbe, launchVlc, requestPlay } = usePlayback();
 
   const playerRef = useRef<VideoPlayerHandle | null>(null);
@@ -221,6 +222,9 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   }
 
   const inWatchlist = profile?.watchlist.includes(content.id) ?? false;
+  const inMyStorage =
+    (profile?.storageItemIds?.includes(content.id) ?? false) ||
+    (Boolean(profile?.uid) && content.uploadedByUid === profile?.uid);
   const audioSummary = describeContentAudio(content, activeEpisode, effectiveProbe);
   const isMultiAudio = audioSummary.isMultiAudio;
   const resolvedStreamUrl =
@@ -340,6 +344,14 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 <Eye className="w-3.5 h-3.5" />
                 {content.views.toLocaleString()} views
               </span>
+              {content.uploadSource === 'community' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-medium">
+                    Community{content.uploadedByName ? ` · ${content.uploadedByName}` : ''}
+                  </span>
+                </>
+              )}
             </div>
 
             <h1 className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight text-balance">
@@ -429,6 +441,24 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 </span>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => void toggleStorageItem(content.id)}
+              className="w-full min-h-11 py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              {inMyStorage ? (
+                <>
+                  <Cloud className="w-4 h-4 text-emerald-400" />
+                  Saved in My 15 PB Storage
+                </>
+              ) : (
+                <>
+                  <Cloud className="w-4 h-4 text-zinc-300" />
+                  Save to My 15 PB Storage
+                </>
+              )}
+            </button>
 
             <button
               type="button"

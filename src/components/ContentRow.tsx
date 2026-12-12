@@ -12,10 +12,18 @@ interface ContentRowProps {
   items: ContentItem[];
   ranked?: boolean;
   loading?: boolean;
+  headerAction?: React.ReactNode;
   onSelect: (id: string) => void;
 }
 
-export function ContentRow({ title, items, ranked = false, loading = false, onSelect }: ContentRowProps) {
+export function ContentRow({
+  title,
+  items,
+  ranked = false,
+  loading = false,
+  headerAction,
+  onSelect,
+}: ContentRowProps) {
   const rowRef = useRef<HTMLDivElement | null>(null);
   const { profile, toggleWatchlist } = useAuth();
   const { prefetchProbe } = usePlayback();
@@ -47,10 +55,13 @@ export function ContentRow({ title, items, ranked = false, loading = false, onSe
 
   return (
     <section className="group/row relative space-y-3" aria-label={title}>
-      <div className="flex items-center justify-between">
-        <h2 className="font-display text-lg sm:text-xl font-semibold text-zinc-100 tracking-tight">
-          {title}
-        </h2>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
+          <h2 className="font-display text-lg sm:text-xl font-semibold text-zinc-100 tracking-tight">
+            {title}
+          </h2>
+          {headerAction}
+        </div>
         <div className="hidden md:flex items-center gap-1.5">
           <button
             type="button"
@@ -131,6 +142,12 @@ export function ContentRow({ title, items, ranked = false, loading = false, onSe
                   }`}
                 >
                   <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+
+                  {item.uploadSource === 'community' && (
+                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-emerald-500/90 text-zinc-950 text-[10px] font-bold tracking-wide uppercase">
+                      Community
+                    </span>
+                  )}
 
                   {/* Subtle bottom scrim & quick-action corner buttons */}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent opacity-80 sm:opacity-0 sm:group-hover/card:opacity-100 transition-opacity duration-150 flex items-end justify-end p-2.5 gap-1.5">

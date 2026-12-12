@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Film } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Cloud, Film } from 'lucide-react';
 import { ContentRow } from '../components/ContentRow';
 import { HeroBanner } from '../components/HeroBanner';
 import { useAuth } from '../context/AuthContext';
@@ -46,6 +46,10 @@ export function HomePage({ onNavigate }: HomePageProps) {
   );
   const latestSeries = useMemo(
     () => activeCatalog.latestUploads.filter((item) => item.type === 'series'),
+    [activeCatalog.latestUploads],
+  );
+  const communityUploads = useMemo(
+    () => activeCatalog.latestUploads.filter((item) => item.uploadSource === 'community'),
     [activeCatalog.latestUploads],
   );
 
@@ -273,6 +277,47 @@ export function HomePage({ onNavigate }: HomePageProps) {
                 items={latestSeries}
                 onSelect={handleSelect}
               />
+            )}
+
+            {communityUploads.length > 0 ? (
+              <ContentRow
+                title="Community Uploads"
+                items={communityUploads}
+                headerAction={
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('/my-storage')}
+                    className="px-2.5 py-1 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    Upload · 15 PB Free
+                  </button>
+                }
+                onSelect={handleSelect}
+              />
+            ) : (
+              <section className="rounded-2xl border border-zinc-800 bg-zinc-900/45 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-400">
+                    <Cloud className="w-4 h-4" />
+                    15 PB Free Cloud Storage · 15x Larger Than 1,000 TB
+                  </div>
+                  <h2 className="font-display text-lg font-bold text-white">
+                    Community Uploads Section
+                  </h2>
+                  <p className="text-xs sm:text-sm text-zinc-400">
+                    Add any classic or latest movie &amp; series with just Name + Release Year + Stream URL. Saved in your 15 PB My Storage &amp; shared here with zero duplicates.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/my-storage')}
+                  className="min-h-10 px-4 py-2 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 shrink-0 cursor-pointer self-start sm:self-auto"
+                >
+                  <Cloud className="w-4 h-4" />
+                  Open My 15 PB Storage
+                </button>
+              </section>
             )}
           </>
         ) : (

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bell, LogOut, Menu, Search, User as UserIcon, X } from 'lucide-react';
+import { ArrowLeft, Bell, Cloud, LogOut, Menu, Search, User as UserIcon, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useAuth } from '../context/AuthContext';
 import { useCatalog } from '../context/CatalogContext';
@@ -149,6 +149,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
     { label: 'Movies', path: '/search?type=movie' },
     { label: 'Series', path: '/search?type=series' },
     { label: 'My List', path: '/my-list' },
+    { label: '15 PB Storage', path: '/my-storage' },
   ];
 
   const displayName = profile?.name || user?.displayName || user?.email?.split('@')[0] || 'Account';
@@ -431,6 +432,22 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                           ))}
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProfileOpen(false);
+                          onNavigate('/my-storage');
+                        }}
+                        className="w-full flex items-center justify-between gap-2.5 px-3 py-2 text-sm text-emerald-300 hover:text-white hover:bg-zinc-900 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-2.5">
+                          <Cloud className="w-4 h-4" />
+                          My 15 PB Storage
+                        </span>
+                        <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30">
+                          15x 1000TB
+                        </span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {

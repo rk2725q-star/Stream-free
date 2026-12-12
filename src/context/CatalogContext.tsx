@@ -10,12 +10,16 @@ import React, {
 import { toast } from 'sonner';
 import { getAdminRequestHeaders } from '../lib/adminSession';
 import { organizeCatalog } from '../lib/catalogOrganizer';
-import { inferIndustryFromLanguage, validateContentInput } from '../lib/validation';
+import { inferIndustryFromLanguage, validateContentInput, validateUserPublishInput } from '../lib/validation';
 import type {
+  AutoMetadataSuggestion,
   ContentFormInput,
   ContentItem,
+  ContentType,
   OrganizedCatalog,
   TelegramStorageStatus,
+  UserPublishInput,
+  UserPublishResponse,
 } from '../types/streamvault';
 
 interface CatalogContextValue {
@@ -32,6 +36,14 @@ interface CatalogContextValue {
   updateContent: (id: string, input: ContentFormInput) => Promise<{ persistedToCloud: boolean }>;
   deleteContent: (id: string) => Promise<void>;
   toggleFeatured: (item: ContentItem) => Promise<void>;
+  fetchAutoMetadata: (
+    title: string,
+    year: number,
+    type: ContentType,
+    streamUrl?: string,
+  ) => Promise<AutoMetadataSuggestion>;
+  publishUserContent: (input: UserPublishInput) => Promise<UserPublishResponse>;
+  deleteUserUpload: (id: string) => Promise<void>;
 }
 
 const CatalogContext = createContext<CatalogContextValue | null>(null);
@@ -338,6 +350,95 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const fetchAutoMetadata = useCallback(
+    async (
+      title: string,
+      year: number,
+      type: ContentType,
+      streamUrl?: string,
+    ): Promise<AutoMetadataSuggestion> => {
+      const res = await fetch('/api/user/auto-metadata', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ title: title.trim(), year, type, streamUrl }),
+      });
+      const data = (await res.json()) as { metadata?: AutoMetadataSuggestion; error?: string };
+      if (!res.ok || !data.metadata) {
+        throw new Error(data.error || 'Unable to auto-fetch movie details.');
+      }
+      return data.metadata;
+    },
+    [],
+  );
+
+  const publishUserContent = useCallback(
+    async (input: UserPublishInput): Promise<UserPublishResponse> => {
+      const err = validateUserPublishInput({
+        title: input.title,
+        type: input.type,
+        year: input.year,
+        streamUrl: input.streamUrl,
+        seasons: input.seasons,
+      });
+      if (err) throw new Error(err);
+
+      const res = await fetch('/api/user/publish', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify(input),
+      });
+      const data = (await res.json()) as Partial<UserPublishResponse> & { error?: string };
+      if (!res.ok || !data.item || !data.status) {
+        throw new Error(data.error || 'Failed to publish to your 15 PB Cloud Storage.');
+      }
+
+      const published = data.item;
+      recentDeletesRef.current.delete(published.id);
+      recentWritesRef.current.set(published.id, { item: published, at: Date.now() });
+      setServerItems((prev) => {
+        const next = [published, ...prev.filter((i) => i.id !== published.id)];
+        writeCachedCatalog(next);
+        return next;
+      });
+
+      return {
+        status: data.status,
+        item: published,
+        storageItemIds: Array.isArray(data.storageItemIds) ? data.storageItemIds : [published.id],
+        persistedToCloud: Boolean(data.persistedToCloud),
+        message: data.message || 'Saved to 15 PB My Storage!',
+      };
+    },
+    [],
+  );
+
+  const deleteUserUpload = useCallback(async (id: string): Promise<void> => {
+    const res = await fetch(`/api/user/uploads/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'StreamVault' },
+    });
+    if (!res.ok && res.status !== 404) {
+      const data = (await res.json()) as { error?: string };
+      throw new Error(data.error || 'Failed to delete upload.');
+    }
+    recentWritesRef.current.delete(id);
+    recentDeletesRef.current.set(id, Date.now());
+    setServerItems((prev) => {
+      const next = prev.filter((i) => i.id !== id);
+      writeCachedCatalog(next);
+      return next;
+    });
+  }, []);
+
   return (
     <CatalogContext.Provider
       value={{
@@ -354,6 +455,9 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
         updateContent,
         deleteContent,
         toggleFeatured,
+        fetchAutoMetadata,
+        publishUserContent,
+        deleteUserUpload,
       }}
     >
       {children}

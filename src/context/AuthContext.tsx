@@ -15,6 +15,8 @@ interface AuthContextValue {
   signUpWithEmail: (name: string, email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   toggleWatchlist: (contentId: string) => Promise<void>;
+  toggleStorageItem: (contentId: string) => Promise<void>;
+  applyStorageItemIds: (storageItemIds: string[]) => void;
   saveWatchProgress: (content: ContentItem, position: number, durationSec: number) => Promise<void>;
   getLocalProgress: (contentId: string) => number;
 }
@@ -162,6 +164,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [profile?.watchlist, user],
   );
 
+  const applyStorageItemIds = useCallback((storageItemIds: string[]) => {
+    setProfile((prev) =>
+      prev
+        ? {
+            ...prev,
+            storageItemIds,
+            updatedAtMs: Date.now(),
+          }
+        : prev,
+    );
+  }, []);
+
+  const toggleStorageItem = useCallback(
+    async (contentId: string) => {
+      if (!user) {
+        setAuthModalOpen(true);
+        toast.info('Sign in to save titles to your 15 PB My Storage');
+        return;
+      }
+
+      const currentIds = profile?.storageItemIds ?? [];
+      const exists = currentIds.includes(contentId);
+
+      const res = await fetch('/api/user/storage/toggle', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ contentId }),
+      });
+      if (!res.ok) {
+        toast.error('Unable to update My Cloud Storage.');
+        return;
+      }
+      const data = (await res.json()) as { storageItemIds?: string[] };
+      if (Array.isArray(data.storageItemIds)) {
+        applyStorageItemIds(data.storageItemIds);
+      }
+      toast.success(exists ? 'Removed from My Storage' : 'Saved to 15 PB My Storage');
+    },
+    [applyStorageItemIds, profile?.storageItemIds, user],
+  );
+
   const getLocalProgress = useCallback((contentId: string): number => {
     try {
       const raw = localStorage.getItem(`sv_progress_${contentId}`);
@@ -233,6 +280,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         signUpWithEmail,
         logout,
         toggleWatchlist,
+        toggleStorageItem,
+        applyStorageItemIds,
         saveWatchProgress,
         getLocalProgress,
       }}

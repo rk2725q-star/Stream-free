@@ -8,6 +8,11 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
 import {
+  fetchAutoMetadata,
+  normalizeDuplicateKey,
+  scoreCommunityCopyQuality,
+} from './lib/communityMetadata.js';
+import {
   getMkvPatchWindowEnd,
   isEbmlStream,
   parseMkvAudioTracks,
@@ -453,6 +458,9 @@ interface ServerContentItem {
   createdAtMs: number;
   updatedAtMs: number;
   createdBy: string;
+  uploadSource?: 'admin' | 'community';
+  uploadedByUid?: string;
+  uploadedByName?: string;
 }
 
 function sanitizeSlugId(title: string): string {
@@ -465,11 +473,14 @@ function sanitizeSlugId(title: string): string {
   return `${base || 'title'}-${suffix}`;
 }
 
-function validateServerContentPayload(body: unknown): {
+function validateServerContentPayload(
+  body: unknown,
+  options?: { allowEmptyThumbnail?: boolean },
+): {
   error?: string;
   data?: Omit<
     ServerContentItem,
-    'id' | 'views' | 'weeklyViews' | 'dailyViews' | 'lastViewedAtMs' | 'createdAtMs' | 'updatedAtMs' | 'createdBy'
+    'id' | 'views' | 'weeklyViews' | 'dailyViews' | 'lastViewedAtMs' | 'createdAtMs' | 'updatedAtMs' | 'createdBy' | 'uploadSource' | 'uploadedByUid' | 'uploadedByName'
   >;
 } {
   if (!body || typeof body !== 'object') {
@@ -520,8 +531,11 @@ function validateServerContentPayload(body: unknown): {
   if (description.length < 1 || description.length > 2000) {
     return { error: 'Description must be between 1 and 2000 characters.' };
   }
-  if (!isValidThumbnailUrl(b.thumbnailUrl)) {
-    return { error: 'Provide a valid thumbnail image URL or upload an image.' };
+  const thumbRaw = typeof b.thumbnailUrl === 'string' ? b.thumbnailUrl.trim() : '';
+  if (thumbRaw.length > 0 || !options?.allowEmptyThumbnail) {
+    if (!isValidThumbnailUrl(thumbRaw)) {
+      return { error: 'Provide a valid thumbnail image URL or upload an image.' };
+    }
   }
   const streamUrl = typeof b.streamUrl === 'string' ? b.streamUrl.trim() : '';
   const streamCheck = validateStreamUrlSafety(streamUrl);
@@ -609,7 +623,7 @@ function validateServerContentPayload(body: unknown): {
       language,
       industry,
       description,
-      thumbnailUrl: b.thumbnailUrl.trim(),
+      thumbnailUrl: thumbRaw,
       streamUrl,
       ...(seasons ? { seasons } : {}),
       featured: Boolean(b.featured),
@@ -897,6 +911,7 @@ class CatalogStore {
       createdAtMs: now,
       updatedAtMs: now,
       createdBy,
+      uploadSource: 'admin',
     };
     this.items = [item, ...this.items];
     this.version += 1;
@@ -908,6 +923,119 @@ class CatalogStore {
       throw new Error(this.lastTelegramError || 'Failed to save title to Telegram storage.');
     }
     return { item, persistedToCloud };
+  }
+
+  public async publishCommunityItem(
+    payload: NonNullable<ReturnType<typeof validateServerContentPayload>['data']>,
+    uploader: { uid: string; name: string },
+    checkUrlAlive: (url: string) => Promise<boolean>,
+  ): Promise<{
+    status: 'created' | 'upgraded' | 'deduplicated';
+    item: ServerContentItem;
+    persistedToCloud: boolean;
+  }> {
+    await this.ensureSyncedBeforeWrite();
+    const incomingKey = normalizeDuplicateKey(payload.title, payload.year);
+    const cleanIncomingUrl = payload.streamUrl.trim();
+
+    const existingIdx = this.items.findIndex(
+      (item) =>
+        normalizeDuplicateKey(item.title, item.year) === incomingKey ||
+        item.streamUrl.trim() === cleanIncomingUrl,
+    );
+
+    if (existingIdx !== -1) {
+      const existing = this.items[existingIdx];
+      // Admin-curated titles always remain canonical; never overwrite with user upload
+      if (existing.uploadSource !== 'community') {
+        return { status: 'deduplicated', item: existing, persistedToCloud: true };
+      }
+
+      const [existingAlive, incomingAlive] = await Promise.all([
+        checkUrlAlive(existing.streamUrl),
+        checkUrlAlive(cleanIncomingUrl),
+      ]);
+      const existingScore = scoreCommunityCopyQuality(existing);
+      const incomingScore = scoreCommunityCopyQuality({
+        ...payload,
+        uploadSource: 'community',
+      });
+
+      const shouldUpgrade =
+        (!existingAlive && incomingAlive) ||
+        (incomingAlive === existingAlive && incomingScore > existingScore);
+
+      if (shouldUpgrade) {
+        const upgraded: ServerContentItem = {
+          ...existing,
+          streamUrl: payload.streamUrl,
+          seasons: payload.seasons ?? existing.seasons,
+          language:
+            payload.language.length > existing.language.length ? payload.language : existing.language,
+          thumbnailUrl: payload.thumbnailUrl || existing.thumbnailUrl,
+          description:
+            payload.description.length > existing.description.length
+              ? payload.description
+              : existing.description,
+          genre: payload.genre.length >= existing.genre.length ? payload.genre : existing.genre,
+          imdb: Math.max(existing.imdb, payload.imdb),
+          duration: payload.duration || existing.duration,
+          uploadedByUid: uploader.uid,
+          uploadedByName: uploader.name,
+          updatedAtMs: Date.now(),
+        };
+        this.items[existingIdx] = upgraded;
+        this.version += 1;
+        this.recomputeEtag();
+        this.flushNow();
+        this.broadcast();
+        const persistedToCloud = await this.pushToTelegramNow();
+        if (this.isTelegramEnabled() && !persistedToCloud) {
+          throw new Error(this.lastTelegramError || 'Failed to update best copy in Telegram storage.');
+        }
+        return { status: 'upgraded', item: upgraded, persistedToCloud };
+      }
+
+      return { status: 'deduplicated', item: existing, persistedToCloud: true };
+    }
+
+    const now = Date.now();
+    const item: ServerContentItem = {
+      id: sanitizeSlugId(payload.title),
+      ...payload,
+      featured: false,
+      views: 0,
+      weeklyViews: 0,
+      dailyViews: 0,
+      lastViewedAtMs: now,
+      createdAtMs: now,
+      updatedAtMs: now,
+      createdBy: uploader.name,
+      uploadSource: 'community',
+      uploadedByUid: uploader.uid,
+      uploadedByName: uploader.name,
+    };
+    this.items = [item, ...this.items];
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    const persistedToCloud = await this.pushToTelegramNow();
+    if (this.isTelegramEnabled() && !persistedToCloud) {
+      throw new Error(this.lastTelegramError || 'Failed to save upload to Telegram storage.');
+    }
+    return { status: 'created', item, persistedToCloud };
+  }
+
+  public async removeCommunityItem(id: string, uid: string): Promise<'removed' | 'forbidden' | 'not_found'> {
+    await this.ensureSyncedBeforeWrite();
+    const target = this.items.find((i) => i.id === id);
+    if (!target) return 'not_found';
+    if (target.uploadSource !== 'community' || target.uploadedByUid !== uid) {
+      return 'forbidden';
+    }
+    const ok = await this.remove(id);
+    return ok ? 'removed' : 'not_found';
   }
 
   public async update(
@@ -1019,6 +1147,7 @@ interface StoredUserRecord {
   photoUrl: string;
   role: 'user' | 'admin';
   watchlist: string[];
+  storageItemIds?: string[];
   watchHistory: ServerWatchProgress[];
   createdAtMs: number;
   updatedAtMs: number;
@@ -1141,6 +1270,8 @@ class UserStore {
         photoUrl: user.photoUrl,
         role: user.role,
         watchlist: user.watchlist,
+        storageItemIds: user.storageItemIds ?? [],
+        storageQuotaPb: 15,
         createdAtMs: user.createdAtMs,
         updatedAtMs: user.updatedAtMs,
       },
@@ -1166,6 +1297,7 @@ class UserStore {
       photoUrl: '',
       role: 'user',
       watchlist: [],
+      storageItemIds: [],
       watchHistory: [],
       createdAtMs: now,
       updatedAtMs: now,
@@ -1203,6 +1335,38 @@ class UserStore {
       await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
     }
     return user.watchlist;
+  }
+
+  public async addStorageItem(uid: string, contentId: string): Promise<string[]> {
+    await this.ensureFresh(2000);
+    const user = this.findByUid(uid);
+    if (!user) return [];
+    const current = Array.isArray(user.storageItemIds) ? user.storageItemIds : [];
+    const next = [contentId, ...current.filter((id) => id !== contentId)].slice(0, 500);
+    user.storageItemIds = next;
+    user.updatedAtMs = Date.now();
+    this.flushNow();
+    if (telegramStorage.isReady()) {
+      await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
+    }
+    return next;
+  }
+
+  public async toggleStorageItem(uid: string, contentId: string): Promise<string[] | null> {
+    await this.ensureFresh(2000);
+    const user = this.findByUid(uid);
+    if (!user) return null;
+    const current = Array.isArray(user.storageItemIds) ? user.storageItemIds : [];
+    const exists = current.includes(contentId);
+    user.storageItemIds = exists
+      ? current.filter((id) => id !== contentId)
+      : [contentId, ...current].slice(0, 500);
+    user.updatedAtMs = Date.now();
+    this.flushNow();
+    if (telegramStorage.isReady()) {
+      await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
+    }
+    return user.storageItemIds;
   }
 
   public async saveWatchProgress(uid: string, entry: ServerWatchProgress): Promise<ServerWatchProgress[] | null> {
@@ -1381,6 +1545,247 @@ export async function createStreamVaultApp(): Promise<Express> {
     };
     const watchHistory = await userStore.saveWatchProgress(user.uid, entry);
     res.json({ ok: true, watchHistory: watchHistory ?? [] });
+  });
+
+  // ── User 15 PB Cloud Storage, Auto-Metadata & Deduplicated Publish ──────────
+  async function checkStreamUrlAlive(url: string): Promise<boolean> {
+    try {
+      const check = validateStreamUrlSafety(url);
+      if (!check.valid) return false;
+      const { response } = await fetchWithSafeRedirects(url, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-1' },
+        signal: AbortSignal.timeout(3500),
+      });
+      await response.body?.cancel().catch(() => undefined);
+      return response.ok || response.status === 206;
+    } catch {
+      return false;
+    }
+  }
+
+  app.post('/api/user/auto-metadata', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const { title, year, type, streamUrl } = req.body as {
+      title?: unknown;
+      year?: unknown;
+      type?: unknown;
+      streamUrl?: unknown;
+    };
+    const cleanTitle = typeof title === 'string' ? title.trim() : '';
+    const parsedYear = Number(year);
+    const parsedType = type === 'series' ? 'series' : 'movie';
+    if (!cleanTitle || cleanTitle.length > 160) {
+      res.status(400).json({ error: 'Enter a valid movie or series title.' });
+      return;
+    }
+    if (!Number.isInteger(parsedYear) || parsedYear < 1900 || parsedYear > 2100) {
+      res.status(400).json({ error: 'Enter a valid release year (1900–2100).' });
+      return;
+    }
+    const metadata = await fetchAutoMetadata({
+      title: cleanTitle,
+      year: parsedYear,
+      type: parsedType,
+      streamUrlHint: typeof streamUrl === 'string' ? streamUrl.trim() : undefined,
+    });
+    res.json({ metadata });
+  });
+
+  app.post('/api/user/publish', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required to publish to your 15 PB Cloud Storage.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+    const rawType = body.type === 'series' ? 'series' : 'movie';
+    const rawYear = Number(body.year);
+    const rawStreamUrl = typeof body.streamUrl === 'string' ? body.streamUrl.trim() : '';
+
+    if (!rawTitle || rawTitle.length > 160) {
+      res.status(400).json({ error: 'Movie or Series name is required (max 160 characters).' });
+      return;
+    }
+    if (!Number.isInteger(rawYear) || rawYear < 1900 || rawYear > 2100) {
+      res.status(400).json({ error: 'Release year must be between 1900 and 2100.' });
+      return;
+    }
+    const urlCheck = validateStreamUrlSafety(rawStreamUrl);
+    if (!urlCheck.valid) {
+      res.status(400).json({ error: urlCheck.reason || 'Invalid stream URL.' });
+      return;
+    }
+
+    // Auto-fill missing metadata cleanly when user only submits Title + Year + Stream URL
+    const needsAutoMeta =
+      !body.description ||
+      !body.duration ||
+      !Array.isArray(body.genre) ||
+      body.genre.length === 0 ||
+      typeof body.thumbnailUrl !== 'string' ||
+      !body.thumbnailUrl.trim();
+
+    const autoMeta = needsAutoMeta
+      ? await fetchAutoMetadata({
+          title: rawTitle,
+          year: rawYear,
+          type: rawType,
+          streamUrlHint: rawStreamUrl,
+        })
+      : null;
+
+    const finalLanguage =
+      typeof body.language === 'string' && body.language.trim()
+        ? body.language.trim().slice(0, 80)
+        : autoMeta?.language || 'Multi Audio';
+    const finalIndustry =
+      typeof body.industry === 'string' && body.industry.trim()
+        ? body.industry.trim().slice(0, 60)
+        : autoMeta?.industry || inferIndustryFromLanguage(finalLanguage);
+    const finalThumbnail =
+      typeof body.thumbnailUrl === 'string' && body.thumbnailUrl.trim()
+        ? isValidThumbnailUrl(body.thumbnailUrl.trim())
+          ? body.thumbnailUrl.trim()
+          : ''
+        : autoMeta?.thumbnailUrl || '';
+
+    const normalizedSeasons =
+      rawType === 'series'
+        ? Array.isArray(body.seasons) && body.seasons.length > 0
+          ? body.seasons
+          : [
+              {
+                seasonNumber: 1,
+                title: 'Season 1',
+                episodes: [
+                  {
+                    id: 's1-e1',
+                    episodeNumber: 1,
+                    title: 'Episode 1',
+                    duration: autoMeta?.duration || '45m',
+                    streamUrl: rawStreamUrl,
+                  },
+                ],
+              },
+            ]
+        : undefined;
+
+    const validated = validateServerContentPayload(
+      {
+        title: rawTitle,
+        type: rawType,
+        year: rawYear,
+        imdb:
+          typeof body.imdb === 'number' && !Number.isNaN(body.imdb)
+            ? body.imdb
+            : autoMeta?.imdb ?? 7.2,
+        duration:
+          typeof body.duration === 'string' && body.duration.trim()
+            ? body.duration.trim()
+            : autoMeta?.duration || (rawType === 'series' ? '1 Season · 1 Ep' : '2h 05m'),
+        genre:
+          Array.isArray(body.genre) && body.genre.length > 0
+            ? body.genre
+            : autoMeta?.genre || ['Drama'],
+        language: finalLanguage,
+        industry: finalIndustry,
+        description:
+          typeof body.description === 'string' && body.description.trim()
+            ? body.description.trim()
+            : autoMeta?.description || `${rawTitle} (${rawYear}) — Community stream on StreamVault.`,
+        thumbnailUrl: finalThumbnail,
+        streamUrl: rawStreamUrl,
+        ...(normalizedSeasons ? { seasons: normalizedSeasons } : {}),
+        featured: false,
+      },
+      { allowEmptyThumbnail: true },
+    );
+
+    if (validated.error || !validated.data) {
+      res.status(400).json({ error: validated.error || 'Invalid upload data.' });
+      return;
+    }
+
+    try {
+      const result = await catalogStore.publishCommunityItem(
+        validated.data,
+        { uid: user.uid, name: user.name },
+        checkStreamUrlAlive,
+      );
+      const storageItemIds = await userStore.addStorageItem(user.uid, result.item.id);
+      const message =
+        result.status === 'created'
+          ? 'Published to your 15 PB My Storage & Community Uploads!'
+          : result.status === 'upgraded'
+            ? 'Kept 1 best copy & upgraded it with your higher-quality stream!'
+            : 'Already on StreamVault — kept existing best copy (no duplicates) & saved to your 15 PB My Storage!';
+
+      res.status(result.status === 'created' ? 201 : 200).json({
+        status: result.status,
+        item: result.item,
+        storageItemIds,
+        persistedToCloud: result.persistedToCloud,
+        message,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to save upload to Telegram storage.',
+      });
+    }
+  });
+
+  app.post('/api/user/storage/toggle', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const { contentId } = req.body as { contentId?: unknown };
+    if (typeof contentId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(contentId)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const storageItemIds = await userStore.toggleStorageItem(user.uid, contentId);
+    res.json({ ok: true, storageItemIds: storageItemIds ?? [] });
+  });
+
+  app.post('/api/user/upload-thumbnail', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    await handleThumbnailUploadRequest(req, res);
+  });
+
+  app.delete('/api/user/uploads/:id', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const outcome = await catalogStore.removeCommunityItem(id, user.uid);
+    if (outcome === 'not_found') {
+      res.status(404).json({ error: 'Upload not found.' });
+      return;
+    }
+    if (outcome === 'forbidden') {
+      res.status(403).json({ error: 'You can only remove your own community uploads.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // ── Public Catalog Feed & Live SSE ──────────────────────────────────────────
@@ -1853,7 +2258,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.json({ valid: true });
   });
 
-  app.post('/api/admin/upload-thumbnail', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+  async function handleThumbnailUploadRequest(req: Request, res: Response): Promise<void> {
     const { dataUrl } = req.body as { dataUrl?: unknown };
     if (typeof dataUrl !== 'string') {
       res.status(400).json({ error: 'Missing image payload.' });
@@ -1890,7 +2295,6 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
 
     if (process.env.VERCEL) {
-      // On serverless without Telegram linked yet, return compressed inline dataUrl
       res.json({ thumbnailUrl: dataUrl, storedIn: 'inline' });
       return;
     }
@@ -1902,6 +2306,10 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
     fs.writeFileSync(targetPath, buffer);
     res.json({ thumbnailUrl: `/uploads/${fileName}`, storedIn: 'local' });
+  }
+
+  app.post('/api/admin/upload-thumbnail', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    await handleThumbnailUploadRequest(req, res);
   });
 
   app.post('/api/view/:id', async (req: Request, res: Response) => {

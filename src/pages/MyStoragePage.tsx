@@ -1,0 +1,839 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Check,
+  Cloud,
+  Database,
+  ExternalLink,
+  Film,
+  HardDrive,
+  Info,
+  Loader2,
+  Play,
+  Plus,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  Trash2,
+  Tv,
+  Upload,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { MediaThumbnail } from '../components/MediaThumbnail';
+import { useAuth } from '../context/AuthContext';
+import { useCatalog } from '../context/CatalogContext';
+import { usePlayback } from '../context/PlaybackContext';
+import {
+  LANGUAGE_OPTIONS,
+  USER_BASELINE_STORAGE_TB,
+  USER_FREE_STORAGE_PB,
+  USER_STORAGE_MULTIPLIER,
+  normalizeDuplicateKey,
+  summarizeSeriesDuration,
+} from '../lib/validation';
+import type { AutoMetadataSuggestion, ContentItem, ContentType, SeriesEpisode } from '../types/streamvault';
+
+interface MyStoragePageProps {
+  onNavigate: (path: string) => void;
+}
+
+export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
+  const { user, profile, openAuthModal, toggleStorageItem, applyStorageItemIds } = useAuth();
+  const { items, fetchAutoMetadata, publishUserContent, deleteUserUpload } = useCatalog();
+  const { prefetchProbe, requestPlay } = usePlayback();
+
+  const [type, setType] = useState<ContentType>('movie');
+  const [title, setTitle] = useState('');
+  const [year, setYear] = useState<number>(new Date().getFullYear());
+  const [streamUrl, setStreamUrl] = useState('');
+  const [seriesEpisodes, setSeriesEpisodes] = useState<Array<{ title: string; streamUrl: string }>>([
+    { title: 'Episode 1', streamUrl: '' },
+  ]);
+
+  const [showCustomize, setShowCustomize] = useState(false);
+  const [customLanguage, setCustomLanguage] = useState('');
+  const [customThumbnailUrl, setCustomThumbnailUrl] = useState('');
+  const [autoPreview, setAutoPreview] = useState<AutoMetadataSuggestion | null>(null);
+  const [fetchingMeta, setFetchingMeta] = useState(false);
+  const [uploadingThumb, setUploadingThumb] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [libraryTab, setLibraryTab] = useState<'all' | 'uploads' | 'saved'>('all');
+
+  // Identify existing canonical title matching Title + Release Year (or exact URL)
+  const duplicateMatch = useMemo(() => {
+    const cleanTitle = title.trim();
+    if (!cleanTitle || !Number.isInteger(year)) return null;
+    const key = normalizeDuplicateKey(cleanTitle, year);
+    const cleanUrl = streamUrl.trim();
+    return (
+      items.find(
+        (item) =>
+          normalizeDuplicateKey(item.title, item.year) === key ||
+          (cleanUrl.length > 10 && item.streamUrl.trim() === cleanUrl),
+      ) ?? null
+    );
+  }, [items, streamUrl, title, year]);
+
+  const { allStorageItems, myUploadedItems, savedOnlyItems } = useMemo(() => {
+    if (!user) {
+      return { allStorageItems: [], myUploadedItems: [], savedOnlyItems: [] };
+    }
+    const storageSet = new Set(profile?.storageItemIds ?? []);
+    const uploaded = items.filter((item) => item.uploadedByUid === user.uid);
+    const allSaved = items.filter(
+      (item) => storageSet.has(item.id) || item.uploadedByUid === user.uid,
+    );
+    const savedOnly = allSaved.filter((item) => item.uploadedByUid !== user.uid);
+    return {
+      allStorageItems: allSaved,
+      myUploadedItems: uploaded,
+      savedOnlyItems: savedOnly,
+    };
+  }, [items, profile?.storageItemIds, user]);
+
+  const displayedItems =
+    libraryTab === 'uploads'
+      ? myUploadedItems
+      : libraryTab === 'saved'
+        ? savedOnlyItems
+        : allStorageItems;
+
+  const handleAutoFill = async () => {
+    if (!user) {
+      openAuthModal('user');
+      return;
+    }
+    if (!title.trim()) {
+      toast.error('Enter the movie or series name first.');
+      return;
+    }
+    setFetchingMeta(true);
+    try {
+      const effectiveUrl =
+        type === 'series' ? seriesEpisodes[0]?.streamUrl?.trim() || streamUrl.trim() : streamUrl.trim();
+      const meta = await fetchAutoMetadata(title.trim(), year, type, effectiveUrl || undefined);
+      setAutoPreview(meta);
+      if (!customLanguage.trim() && meta.language) {
+        setCustomLanguage(meta.language);
+      }
+      if (!customThumbnailUrl.trim() && meta.thumbnailUrl) {
+        setCustomThumbnailUrl(meta.thumbnailUrl);
+      }
+      toast.success('Auto-filled poster, IMDb rating, genres & synopsis!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not auto-fetch metadata.');
+    } finally {
+      setFetchingMeta(false);
+    }
+  };
+
+  const handleThumbUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 3 * 1024 * 1024) {
+      toast.error('Image must be under 3 MB.');
+      return;
+    }
+    setUploadingThumb(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read image'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/user/upload-thumbnail', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ dataUrl }),
+      });
+      const data = (await res.json()) as { thumbnailUrl?: string; error?: string };
+      if (!res.ok || !data.thumbnailUrl) {
+        throw new Error(data.error || 'Thumbnail upload failed.');
+      }
+      setCustomThumbnailUrl(data.thumbnailUrl);
+      toast.success('Custom thumbnail uploaded to Telegram Vault');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to upload thumbnail');
+    } finally {
+      setUploadingThumb(false);
+    }
+  };
+
+  const handlePublish = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) {
+      openAuthModal('user');
+      return;
+    }
+
+    const primaryUrl =
+      type === 'series'
+        ? seriesEpisodes[0]?.streamUrl?.trim() || streamUrl.trim()
+        : streamUrl.trim();
+
+    if (!title.trim()) {
+      toast.error('Enter the movie or series name.');
+      return;
+    }
+    if (!primaryUrl) {
+      toast.error('Paste a valid stream URL (.mp4, .m3u8, .mkv, or Seedr CDN link).');
+      return;
+    }
+
+    const builtEpisodes: SeriesEpisode[] | undefined =
+      type === 'series'
+        ? seriesEpisodes
+            .filter((ep) => ep.streamUrl.trim().length > 0)
+            .map((ep, idx) => ({
+              id: `s1-e${idx + 1}`,
+              episodeNumber: idx + 1,
+              title: ep.title.trim() || `Episode ${idx + 1}`,
+              duration: autoPreview?.duration || '45m',
+              streamUrl: ep.streamUrl.trim(),
+            }))
+        : undefined;
+
+    setPublishing(true);
+    try {
+      const res = await publishUserContent({
+        title: title.trim(),
+        type,
+        year,
+        streamUrl: primaryUrl,
+        ...(customLanguage.trim() ? { language: customLanguage.trim() } : {}),
+        ...(customThumbnailUrl.trim() ? { thumbnailUrl: customThumbnailUrl.trim() } : {}),
+        ...(autoPreview?.description ? { description: autoPreview.description } : {}),
+        ...(autoPreview?.genre ? { genre: autoPreview.genre } : {}),
+        ...(autoPreview?.imdb ? { imdb: autoPreview.imdb } : {}),
+        ...(autoPreview?.duration ? { duration: autoPreview.duration } : {}),
+        ...(autoPreview?.industry ? { industry: autoPreview.industry } : {}),
+        ...(builtEpisodes && builtEpisodes.length > 0
+          ? {
+              seasons: [
+                {
+                  seasonNumber: 1,
+                  title: 'Season 1',
+                  episodes: builtEpisodes,
+                },
+              ],
+            }
+          : {}),
+      });
+
+      applyStorageItemIds(res.storageItemIds);
+      toast.success(res.message);
+
+      setTitle('');
+      setStreamUrl('');
+      setSeriesEpisodes([{ title: 'Episode 1', streamUrl: '' }]);
+      setCustomLanguage('');
+      setCustomThumbnailUrl('');
+      setAutoPreview(null);
+      setShowCustomize(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to publish to My Storage.');
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const playCatalogItem = (item: ContentItem) => {
+    requestPlay(
+      item,
+      (chosen, chosenEp) =>
+        onNavigate(
+          `/watch/${chosen.id}?play=browser${chosenEp ? `&ep=${encodeURIComponent(chosenEp.id)}` : ''}`,
+        ),
+      {
+        onViewDetails: (chosen, chosenEp) =>
+          onNavigate(`/watch/${chosen.id}${chosenEp ? `?ep=${encodeURIComponent(chosenEp.id)}` : ''}`),
+      },
+    );
+  };
+
+  return (
+    <main className="min-h-screen pt-24 pb-20 max-w-360 mx-auto px-4 sm:px-6 lg:px-10 space-y-10">
+      {/* 15 PB Free Cloud Storage Hero Bento (60 / 40 Split) */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        <div className="lg:col-span-7 rounded-2xl border border-zinc-800/90 bg-zinc-950 p-6 sm:p-8 flex flex-col justify-between gap-6 shadow-2xl">
+          <div className="space-y-4">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-medium">
+              <Cloud className="w-3.5 h-3.5" />
+              Personal Free Cloud Vault · Backed by Telegram Storage
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-baseline gap-3">
+                <h1 className="font-display text-4xl sm:text-5xl font-bold tracking-tight text-white font-mono-tabular">
+                  {USER_FREE_STORAGE_PB} PB
+                </h1>
+                <span className="px-3 py-1 rounded-lg bg-[#E50914] text-white text-xs sm:text-sm font-bold tracking-wide">
+                  {USER_STORAGE_MULTIPLIER}x BIGGER THAN {USER_BASELINE_STORAGE_TB.toLocaleString()} TB
+                </span>
+              </div>
+              <p className="text-sm sm:text-base font-medium text-amber-300">
+                {(USER_FREE_STORAGE_PB * 1000).toLocaleString()} TB Free Cloud Storage per User (vs standard {USER_BASELINE_STORAGE_TB.toLocaleString()} TB)
+              </p>
+            </div>
+
+            <p className="text-sm text-zinc-400 leading-relaxed max-w-2xl">
+              Just enter any <span className="text-zinc-200 font-medium">Movie or Series Name</span>,{' '}
+              <span className="text-zinc-200 font-medium">Release Year</span>, and{' '}
+              <span className="text-zinc-200 font-medium">Stream URL</span>. Everything else (poster, IMDb, synopsis, genres) auto-fills, saves to your 15 PB My Storage, and shares one clean best-quality copy to Community Uploads without duplicates.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-zinc-900">
+            <div className="inline-flex items-center gap-1.5 text-xs text-zinc-300">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              Auto Best-Copy Duplicate Filter
+            </div>
+            <span className="text-zinc-700" aria-hidden="true">·</span>
+            <div className="inline-flex items-center gap-1.5 text-xs text-zinc-300">
+              <Play className="w-4 h-4 text-[#E50914]" />
+              Browser &amp; VLC Ready
+            </div>
+          </div>
+        </div>
+
+        {/* Right Telemetry Allocation Card */}
+        <div className="lg:col-span-5 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 sm:p-7 flex flex-col justify-between gap-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+                Your Cloud Allocation
+              </p>
+              <h2 className="font-display text-xl font-bold text-white mt-0.5 truncate">
+                {user ? profile?.name || user.displayName || user.email : 'Guest Preview Vault'}
+              </h2>
+            </div>
+            <div className="w-10 h-10 rounded-xl bg-zinc-950 border border-zinc-800 flex items-center justify-center shrink-0">
+              <HardDrive className="w-5 h-5 text-emerald-400" />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-zinc-400">Available Capacity</span>
+              <span className="font-mono-tabular font-semibold text-emerald-400">
+                {USER_FREE_STORAGE_PB}.00 PB Free ({(USER_FREE_STORAGE_PB * 1000).toLocaleString()} TB)
+              </span>
+            </div>
+            <div className="w-full h-2.5 rounded-full bg-zinc-950 border border-zinc-800 overflow-hidden">
+              <div
+                className="h-full bg-emerald-500 rounded-full transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(2, allStorageItems.length * 1.5))}%` }}
+              />
+            </div>
+            <p className="text-[11px] text-zinc-500">
+              Cloud stream metadata, thumbnails &amp; watchable titles synced to Telegram Vault.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="rounded-xl bg-zinc-950/90 border border-zinc-800 p-3">
+              <p className="text-[11px] text-zinc-400">My Vault</p>
+              <p className="font-display text-xl font-bold text-white font-mono-tabular mt-0.5">
+                {allStorageItems.length}
+              </p>
+            </div>
+            <div className="rounded-xl bg-zinc-950/90 border border-zinc-800 p-3">
+              <p className="text-[11px] text-zinc-400">Published</p>
+              <p className="font-display text-xl font-bold text-amber-400 font-mono-tabular mt-0.5">
+                {myUploadedItems.length}
+              </p>
+            </div>
+            <div className="rounded-xl bg-zinc-950/90 border border-zinc-800 p-3">
+              <p className="text-[11px] text-zinc-400">vs 1,000 TB</p>
+              <p className="font-display text-xl font-bold text-emerald-400 font-mono-tabular mt-0.5">
+                {USER_STORAGE_MULTIPLIER}x
+              </p>
+            </div>
+          </div>
+
+          {!user && (
+            <button
+              type="button"
+              onClick={() => openAuthModal('user')}
+              className="w-full min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold cursor-pointer transition-colors"
+            >
+              Sign In Free to Claim {USER_FREE_STORAGE_PB} PB Storage
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Quick Publish Form (Title + Release Year + Stream URL only!) */}
+      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 sm:p-7 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-xl font-bold text-white flex items-center gap-2">
+              <Database className="w-5 h-5 text-[#E50914]" />
+              Quick Upload to 15 PB My Storage &amp; Community
+            </h2>
+            <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
+              Fill only the <span className="text-zinc-200 font-medium">Title</span>,{' '}
+              <span className="text-zinc-200 font-medium">Release Year</span>, and{' '}
+              <span className="text-zinc-200 font-medium">Stream URL</span> — poster &amp; metadata fill automatically.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleAutoFill()}
+            disabled={fetchingMeta || !title.trim()}
+            className="min-h-10 px-3.5 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+          >
+            {fetchingMeta ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+            )}
+            Preview Auto-Fill Details
+          </button>
+        </div>
+
+        <form onSubmit={handlePublish} className="space-y-4">
+          <div className="flex items-center gap-2">
+            {(
+              [
+                { value: 'movie', label: 'Movie', icon: Film },
+                { value: 'series', label: 'Series', icon: Tv },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = type === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setType(opt.value)}
+                  className={`min-h-10 px-4 py-2 rounded-lg text-xs sm:text-sm font-medium border inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[#E50914] border-[#E50914] text-white'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
+            <div className="md:col-span-5">
+              <label htmlFor="user-title-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                1. Movie / Series Name
+              </label>
+              <input
+                id="user-title-input"
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. Vikram, Interstellar, Breaking Bad"
+                className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label htmlFor="user-year-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                2. Release Year
+              </label>
+              <input
+                id="user-year-input"
+                type="number"
+                required
+                min={1900}
+                max={2100}
+                value={year}
+                onChange={(e) => setYear(Number(e.target.value))}
+                className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-zinc-600"
+              />
+            </div>
+
+            {type === 'movie' && (
+              <div className="md:col-span-5">
+                <label htmlFor="user-stream-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                  3. Stream URL (.mp4, .m3u8, .mkv, Seedr CDN)
+                </label>
+                <input
+                  id="user-stream-input"
+                  type="url"
+                  required
+                  value={streamUrl}
+                  onChange={(e) => setStreamUrl(e.target.value)}
+                  placeholder="https://nw34.seedr.cc/ff_get/..."
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                />
+              </div>
+            )}
+          </div>
+
+          {type === 'series' && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-200">
+                  3. Series Episodes (Season 1)
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSeriesEpisodes((prev) => [
+                      ...prev,
+                      { title: `Episode ${prev.length + 1}`, streamUrl: '' },
+                    ])
+                  }
+                  className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Episode
+                </button>
+              </div>
+              <div className="space-y-2">
+                {seriesEpisodes.map((ep, idx) => (
+                  <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <input
+                      type="text"
+                      value={ep.title}
+                      onChange={(e) =>
+                        setSeriesEpisodes((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, title: e.target.value } : row)),
+                        )
+                      }
+                      placeholder={`Episode ${idx + 1}`}
+                      className="sm:col-span-4 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                    />
+                    <input
+                      type="url"
+                      required
+                      value={ep.streamUrl}
+                      onChange={(e) =>
+                        setSeriesEpisodes((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, streamUrl: e.target.value } : row)),
+                        )
+                      }
+                      placeholder="https://... (Episode stream URL)"
+                      className="sm:col-span-8 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Live Duplicate Filter Detection Notice */}
+          {duplicateMatch && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5 text-xs text-amber-200">
+                <p className="font-semibold text-amber-300 flex items-center gap-1.5">
+                  <Info className="w-4 h-4 shrink-0" />
+                  Duplicate Filter Match: &ldquo;{duplicateMatch.title} ({duplicateMatch.year})&rdquo; Already Exists
+                </p>
+                <p>
+                  To keep zero duplicates, publishing keeps only the single best copy on StreamVault (upgrading if your link is higher quality) and saves it into your 15 PB My Storage.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => playCatalogItem(duplicateMatch)}
+                className="min-h-9 px-3.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 fill-zinc-950" />
+                Watch Existing
+              </button>
+            </div>
+          )}
+
+          {/* Auto-Filled Metadata Preview Card */}
+          {autoPreview && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 flex items-start gap-3.5">
+              <div className="w-24 aspect-video rounded-lg overflow-hidden border border-zinc-800 shrink-0 bg-zinc-900">
+                <MediaThumbnail
+                  src={customThumbnailUrl || autoPreview.thumbnailUrl}
+                  alt={autoPreview.title}
+                  title={autoPreview.title}
+                />
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="text-xs font-semibold text-emerald-400">Auto-Detected Details Ready</p>
+                <p className="text-sm font-semibold text-white truncate">
+                  {autoPreview.title} · {autoPreview.year} · IMDb {autoPreview.imdb.toFixed(1)} ·{' '}
+                  {autoPreview.duration}
+                </p>
+                <p className="text-xs text-zinc-400 line-clamp-2">{autoPreview.description}</p>
+              </div>
+            </div>
+          )}
+
+          {/* Optional Customization Accordion (hidden by default to keep 3-field UX) */}
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowCustomize((v) => !v)}
+              className="text-xs font-medium text-zinc-400 hover:text-zinc-200 underline underline-offset-4 cursor-pointer"
+            >
+              {showCustomize
+                ? 'Hide optional audio language & poster options'
+                : 'Optional: Customize audio language or upload poster'}
+            </button>
+
+            {showCustomize && (
+              <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+                <div className="space-y-2">
+                  <label htmlFor="user-lang-input" className="block text-xs font-medium text-zinc-300">
+                    Audio Language (Optional — auto-detected from URL)
+                  </label>
+                  <input
+                    id="user-lang-input"
+                    type="text"
+                    value={customLanguage}
+                    onChange={(e) => setCustomLanguage(e.target.value)}
+                    placeholder="Tamil, Multi Audio (Tam + Tel)..."
+                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setCustomLanguage('Multi Audio')}
+                      className="px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] font-medium cursor-pointer"
+                    >
+                      Multi Audio
+                    </button>
+                    {LANGUAGE_OPTIONS.map((lang) => (
+                      <button
+                        key={lang}
+                        type="button"
+                        onClick={() => setCustomLanguage(lang)}
+                        className="px-2.5 py-1 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-white text-[11px] cursor-pointer"
+                      >
+                        {lang}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <label htmlFor="user-thumb-input" className="block text-xs font-medium text-zinc-300">
+                    Poster / Thumbnail URL (Optional)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="user-thumb-input"
+                      type="text"
+                      value={customThumbnailUrl}
+                      onChange={(e) => setCustomThumbnailUrl(e.target.value)}
+                      placeholder="https://... (auto-fetched if left blank)"
+                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                    />
+                    <label className="min-h-9 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                      {uploadingThumb ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={handleThumbUpload}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <p className="text-xs text-zinc-500">
+              All community uploads appear in the <span className="text-zinc-300">Community Uploads</span> row for every viewer &amp; stay saved in your <span className="text-zinc-300">15 PB My Storage</span>.
+            </p>
+            <button
+              type="submit"
+              disabled={publishing}
+              className="min-h-11 px-6 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
+            >
+              {publishing ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Cloud className="w-4 h-4" />
+              )}
+              {publishing
+                ? 'Auto-filling & Saving...'
+                : user
+                  ? 'Publish to My Storage & Site'
+                  : 'Sign In & Publish Free'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* Personal 15 PB My Cloud Storage Library */}
+      <section className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800 pb-4">
+          <div>
+            <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
+              My Cloud Storage Library
+            </h2>
+            <p className="text-xs sm:text-sm text-zinc-400">
+              Watch your uploaded or saved movies &amp; series anytime in Browser or VLC.
+            </p>
+          </div>
+
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-zinc-900 border border-zinc-800 self-start">
+            {(
+              [
+                { id: 'all', label: `All (${allStorageItems.length})` },
+                { id: 'uploads', label: `My Uploads (${myUploadedItems.length})` },
+                { id: 'saved', label: `Saved (${savedOnlyItems.length})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setLibraryTab(tab.id)}
+                className={`min-h-8 px-3 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                  libraryTab === tab.id
+                    ? 'bg-zinc-100 text-zinc-950 font-semibold'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {!user ? (
+          <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-10 text-center space-y-3">
+            <Cloud className="w-8 h-8 text-zinc-500 mx-auto" />
+            <p className="text-base font-semibold text-white">Sign in to access your 15 PB Cloud Vault</p>
+            <p className="text-xs sm:text-sm text-zinc-400 max-w-md mx-auto">
+              Every registered StreamVault account gets {USER_FREE_STORAGE_PB} PB ({(USER_FREE_STORAGE_PB * 1000).toLocaleString()} TB) free storage to upload &amp; organize movies and series.
+            </p>
+          </div>
+        ) : displayedItems.length === 0 ? (
+          <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-10 text-center space-y-2">
+            <Film className="w-8 h-8 text-zinc-500 mx-auto" />
+            <p className="text-base font-medium text-zinc-200">No titles in this view yet</p>
+            <p className="text-xs sm:text-sm text-zinc-400">
+              Publish any movie or series above with just Title + Year + URL to save it to your 15 PB My Storage.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+            {displayedItems.map((item) => {
+              const isSeries = item.type === 'series';
+              const isOwner = item.uploadedByUid === user.uid;
+              const runtimeLabel = isSeries ? summarizeSeriesDuration(item.seasons) : item.duration;
+              return (
+                <article
+                  key={item.id}
+                  onMouseEnter={() => void prefetchProbe(item)}
+                  className="rounded-2xl border border-zinc-800 bg-zinc-900/50 overflow-hidden flex flex-col group"
+                >
+                  <div
+                    onClick={() => playCatalogItem(item)}
+                    className="relative aspect-video bg-zinc-950 cursor-pointer overflow-hidden"
+                  >
+                    <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                    <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide ${
+                          item.uploadSource === 'community'
+                            ? 'bg-emerald-500/90 text-zinc-950'
+                            : 'bg-zinc-950/85 text-zinc-200 border border-zinc-700'
+                        }`}
+                      >
+                        {item.uploadSource === 'community' ? 'Community' : 'Vault'}
+                      </span>
+                    </div>
+                    <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                      <div className="w-11 h-11 rounded-full bg-[#E50914] text-white flex items-center justify-center shadow-xl">
+                        <Play className="w-5 h-5 fill-white ml-0.5" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 flex-1 flex flex-col justify-between gap-3">
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-semibold text-white truncate">{item.title}</h3>
+                      <p className="text-xs text-zinc-400 flex items-center gap-1.5 truncate">
+                        <span className={isSeries ? 'text-amber-400 font-semibold' : 'text-zinc-300'}>
+                          {isSeries ? 'Series' : 'Movie'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">{item.year}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono-tabular">
+                          <Star className="w-3 h-3 fill-amber-400" />
+                          {item.imdb.toFixed(1)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate">{runtimeLabel}</span>
+                      </p>
+                      <p className="text-[11px] text-zinc-500 truncate">{item.language}</p>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-1 border-t border-zinc-800/80">
+                      <button
+                        type="button"
+                        onClick={() => playCatalogItem(item)}
+                        className="flex-1 min-h-9 px-3 py-1.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-white" />
+                        Watch
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(`/watch/${item.id}`)}
+                        aria-label={`Details for ${item.title}`}
+                        className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 text-xs inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void toggleStorageItem(item.id)}
+                        title="Remove from My Storage"
+                        aria-label={`Remove ${item.title} from My Storage`}
+                        className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-emerald-400 text-xs inline-flex items-center cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                      {isOwner && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await deleteUserUpload(item.id);
+                              toast.success(`Deleted "${item.title}"`);
+                            } catch (err) {
+                              toast.error(err instanceof Error ? err.message : 'Unable to delete');
+                            }
+                          }}
+                          title="Delete community upload"
+                          aria-label={`Delete upload ${item.title}`}
+                          className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-red-950/60 border border-zinc-800 hover:border-red-800 text-zinc-400 hover:text-red-300 text-xs inline-flex items-center cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </main>
+  );
+}

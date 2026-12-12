@@ -64,6 +64,45 @@ export interface ContentItem {
   createdAtMs: number;
   updatedAtMs: number;
   createdBy: string;
+  uploadSource?: 'admin' | 'community';
+  uploadedByUid?: string;
+  uploadedByName?: string;
+}
+
+export interface AutoMetadataSuggestion {
+  title: string;
+  year: number;
+  type: ContentType;
+  imdb: number;
+  duration: string;
+  genre: string[];
+  language: string;
+  industry: string;
+  description: string;
+  thumbnailUrl: string;
+}
+
+export interface UserPublishInput {
+  title: string;
+  type: ContentType;
+  year: number;
+  streamUrl: string;
+  language?: string;
+  thumbnailUrl?: string;
+  description?: string;
+  imdb?: number;
+  duration?: string;
+  genre?: string[];
+  industry?: string;
+  seasons?: SeriesSeason[];
+}
+
+export interface UserPublishResponse {
+  status: 'created' | 'upgraded' | 'deduplicated';
+  item: ContentItem;
+  storageItemIds: string[];
+  persistedToCloud: boolean;
+  message: string;
 }
 
 export interface ContentFormInput {
@@ -89,6 +128,8 @@ export interface UserProfile {
   photoUrl: string;
   role: 'user' | 'admin';
   watchlist: string[];
+  storageItemIds?: string[];
+  storageQuotaPb?: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
