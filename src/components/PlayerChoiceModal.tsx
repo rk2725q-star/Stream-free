@@ -165,6 +165,10 @@ export function PlayerChoiceModal() {
                       src={choiceRequest.content.thumbnailUrl}
                       alt={choiceRequest.content.title}
                       title={choiceRequest.content.title}
+                      year={choiceRequest.content.year}
+                      mediaType={choiceRequest.content.type}
+                      language={choiceRequest.content.language}
+                      variant="compact"
                     />
                   </div>
                   <div className="min-w-0">

@@ -69,6 +69,25 @@ export interface ContentItem {
   uploadedByName?: string;
 }
 
+export interface AutoMetadataCandidate {
+  id: string;
+  title: string;
+  year: number;
+  type: ContentType;
+  imdb: number;
+  duration: string;
+  genre: string[];
+  language: string;
+  industry: string;
+  description: string;
+  thumbnailUrl: string;
+  thumbnailAspect: '16:9' | 'portrait' | 'generated';
+  country?: string;
+  cast?: string[];
+  director?: string;
+  source: 'cinemeta' | 'tvmaze' | 'wikipedia';
+}
+
 export interface AutoMetadataSuggestion {
   title: string;
   year: number;
@@ -80,6 +99,13 @@ export interface AutoMetadataSuggestion {
   industry: string;
   description: string;
   thumbnailUrl: string;
+  thumbnailAspect?: '16:9' | 'portrait' | 'generated';
+  matchConfidence?: 'verified' | 'partial' | 'none';
+  matchedSource?: 'cinemeta' | 'tvmaze' | 'wikipedia' | 'fallback';
+  country?: string;
+  cast?: string[];
+  director?: string;
+  candidates?: AutoMetadataCandidate[];
 }
 
 export interface UserPublishInput {

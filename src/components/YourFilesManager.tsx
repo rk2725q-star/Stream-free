@@ -595,7 +595,14 @@ export function YourFilesManager({
                       }
                       className="relative aspect-video bg-zinc-950 cursor-pointer overflow-hidden"
                     >
-                      <MediaThumbnail src={item.thumbnailUrl} alt={displayName} title={displayName} />
+                      <MediaThumbnail
+                        src={item.thumbnailUrl}
+                        alt={displayName}
+                        title={displayName}
+                        year={item.year}
+                        mediaType={item.type}
+                        language={item.language}
+                      />
                       {selectMode && (
                         <div className="absolute top-2.5 right-2.5 p-1 rounded-md bg-black/75 text-white">
                           {isSelected ? (
@@ -806,7 +813,15 @@ export function YourFilesManager({
                     </span>
                   )}
                   <div className="w-20 aspect-video rounded-md overflow-hidden border border-zinc-800 bg-zinc-950 shrink-0">
-                    <MediaThumbnail src={item.thumbnailUrl} alt={displayName} title={displayName} />
+                    <MediaThumbnail
+                      src={item.thumbnailUrl}
+                      alt={displayName}
+                      title={displayName}
+                      year={item.year}
+                      mediaType={item.type}
+                      language={item.language}
+                      variant="compact"
+                    />
                   </div>
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-white truncate">{displayName}</p>

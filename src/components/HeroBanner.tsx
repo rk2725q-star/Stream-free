@@ -56,6 +56,10 @@ export function HeroBanner({ featured, onPlay, onDetails }: HeroBannerProps) {
             src={active.thumbnailUrl}
             alt={active.title}
             title={active.title}
+            year={active.year}
+            mediaType={active.type}
+            language={active.language}
+            variant="hero"
             className="object-center"
           />
           {/* Measured contrast scrims */}

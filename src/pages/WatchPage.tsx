@@ -294,7 +294,14 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
           </div>
         ) : (
           <div className="relative aspect-video max-h-[78dvh] rounded-2xl overflow-hidden border border-zinc-800 bg-zinc-950 shadow-2xl">
-            <MediaThumbnail src={content.thumbnailUrl} alt={content.title} title={content.title} />
+            <MediaThumbnail
+              src={content.thumbnailUrl}
+              alt={content.title}
+              title={content.title}
+              year={content.year}
+              mediaType={content.type}
+              language={content.language}
+            />
             <div className="absolute inset-0 bg-linear-to-t from-black/90 via-black/40 to-black/25 flex flex-col items-center justify-center gap-3 p-4">
               <button
                 type="button"

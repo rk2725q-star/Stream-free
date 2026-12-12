@@ -1622,11 +1622,12 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
-    const { title, year, type, streamUrl } = req.body as {
+    const { title, year, type, streamUrl, language } = req.body as {
       title?: unknown;
       year?: unknown;
       type?: unknown;
       streamUrl?: unknown;
+      language?: unknown;
     };
     const cleanTitle = typeof title === 'string' ? title.trim() : '';
     const parsedYear = Number(year);
@@ -1644,6 +1645,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       year: parsedYear,
       type: parsedType,
       streamUrlHint: typeof streamUrl === 'string' ? streamUrl.trim() : undefined,
+      languageHint: typeof language === 'string' ? language.trim() : undefined,
     });
     res.json({ metadata });
   });
@@ -1681,8 +1683,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       !body.duration ||
       !Array.isArray(body.genre) ||
       body.genre.length === 0 ||
-      typeof body.thumbnailUrl !== 'string' ||
-      !body.thumbnailUrl.trim();
+      body.thumbnailUrl === undefined;
 
     const autoMeta = needsAutoMeta
       ? await fetchAutoMetadata({
@@ -1690,6 +1691,7 @@ export async function createStreamVaultApp(): Promise<Express> {
           year: rawYear,
           type: rawType,
           streamUrlHint: rawStreamUrl,
+          languageHint: typeof body.language === 'string' ? body.language.trim() : undefined,
         })
       : null;
 
@@ -1701,8 +1703,11 @@ export async function createStreamVaultApp(): Promise<Express> {
       typeof body.industry === 'string' && body.industry.trim()
         ? body.industry.trim().slice(0, 60)
         : autoMeta?.industry || inferIndustryFromLanguage(finalLanguage);
-    const finalThumbnail =
-      typeof body.thumbnailUrl === 'string' && body.thumbnailUrl.trim()
+    const hasExplicitEmptyThumbnail =
+      Object.prototype.hasOwnProperty.call(body, 'thumbnailUrl') && body.thumbnailUrl === '';
+    const finalThumbnail = hasExplicitEmptyThumbnail
+      ? ''
+      : typeof body.thumbnailUrl === 'string' && body.thumbnailUrl.trim()
         ? isValidThumbnailUrl(body.thumbnailUrl.trim())
           ? body.thumbnailUrl.trim()
           : ''

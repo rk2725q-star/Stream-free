@@ -18,6 +18,7 @@ import { toast } from 'sonner';
 import { MediaThumbnail } from '../components/MediaThumbnail';
 import { useCatalog } from '../context/CatalogContext';
 import { getAdminBearerToken, getAdminRequestHeaders, setAdminBearerToken } from '../lib/adminSession';
+import { convertImageFileTo16x9DataUrl } from '../lib/thumbnail16x9';
 import {
   GENRE_OPTIONS,
   INDUSTRY_OPTIONS,
@@ -239,62 +240,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   );
   const featuredCount = useMemo(() => items.filter((i) => i.featured).length, [items]);
 
-  const compressThumbnailToDataUrl = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      const objectUrl = URL.createObjectURL(file);
-      img.onload = () => {
-        try {
-          const maxWidth = 640;
-          const scale = img.width > maxWidth ? maxWidth / img.width : 1;
-          const width = Math.max(1, Math.round(img.width * scale));
-          const height = Math.max(1, Math.round(img.height * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) throw new Error('Canvas unavailable');
-          ctx.drawImage(img, 0, 0, width, height);
-
-          let out = canvas.toDataURL('image/webp', 0.82);
-          if (!out.startsWith('data:image/webp') || out.length > 220000) {
-            out = canvas.toDataURL('image/jpeg', 0.78);
-          }
-          if (out.length > 220000) {
-            out = canvas.toDataURL('image/jpeg', 0.58);
-          }
-          if (out.length > 245000) {
-            reject(new Error('Image is still too large after compression. Choose a smaller image or paste an image URL.'));
-            return;
-          }
-          resolve(out);
-        } catch (err) {
-          reject(err instanceof Error ? err : new Error('Failed to process image'));
-        } finally {
-          URL.revokeObjectURL(objectUrl);
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(objectUrl);
-        reject(new Error('Failed to read image file'));
-      };
-      img.src = objectUrl;
-    });
-  };
-
   const handleFileUpload = async (file: File) => {
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      toast.error('Please upload a PNG, JPEG, or WebP thumbnail image.');
-      return;
-    }
-    if (file.size > 10 * 1024 * 1024) {
-      toast.error('Image must be smaller than 10 MB.');
-      return;
-    }
-
     setUploadingThumb(true);
     try {
-      const compressedDataUrl = await compressThumbnailToDataUrl(file);
+      const normalized = await convertImageFileTo16x9DataUrl(file);
+      const compressedDataUrl = normalized.dataUrl;
       try {
         const res = await fetch('/api/admin/upload-thumbnail', {
           method: 'POST',
@@ -307,9 +257,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           if (data.thumbnailUrl) {
             setForm((prev) => ({ ...prev, thumbnailUrl: data.thumbnailUrl! }));
             toast.success(
-              data.storedIn === 'telegram'
-                ? 'Thumbnail uploaded to Telegram Storage'
-                : 'Thumbnail uploaded',
+              normalized.adaptedTo16x9
+                ? `Auto-fitted to 16:9 (${normalized.outputWidth}x${normalized.outputHeight}) & saved`
+                : data.storedIn === 'telegram'
+                  ? '16:9 thumbnail uploaded to Telegram Storage'
+                  : '16:9 thumbnail uploaded',
             );
             return;
           }
@@ -318,7 +270,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         // Fall back to compressed inline dataUrl
       }
       setForm((prev) => ({ ...prev, thumbnailUrl: compressedDataUrl }));
-      toast.success('Thumbnail prepared');
+      toast.success(
+        normalized.adaptedTo16x9
+          ? `Converted to 16:9 (${normalized.outputWidth}x${normalized.outputHeight})`
+          : '16:9 thumbnail prepared',
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to process thumbnail');
     } finally {
@@ -1924,6 +1880,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       src={form.thumbnailUrl}
                       alt="Thumbnail preview"
                       title={form.title || 'Preview'}
+                      year={form.year}
+                      mediaType={form.type}
+                      language={form.language}
                     />
                   ) : (
                     <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center space-y-2">
@@ -2076,7 +2035,15 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       <td className="py-3 px-5">
                         <div className="flex items-center gap-3 min-w-50">
                           <div className="w-16 aspect-video rounded overflow-hidden bg-zinc-950 border border-zinc-800 shrink-0">
-                            <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                            <MediaThumbnail
+                              src={item.thumbnailUrl}
+                              alt={item.title}
+                              title={item.title}
+                              year={item.year}
+                              mediaType={item.type}
+                              language={item.language}
+                              variant="compact"
+                            />
                           </div>
                           <div className="min-w-0">
                             <p className="font-medium text-zinc-100 truncate">{item.title}</p>

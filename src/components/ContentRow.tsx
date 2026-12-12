@@ -141,7 +141,14 @@ export function ContentRow({
                     isSeries ? 'border-amber-500/35' : 'border-zinc-800/80'
                   }`}
                 >
-                  <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                  <MediaThumbnail
+                    src={item.thumbnailUrl}
+                    alt={item.title}
+                    title={item.title}
+                    year={item.year}
+                    mediaType={item.type}
+                    language={item.language}
+                  />
 
                   {item.uploadSource === 'community' && (
                     <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-emerald-500/90 text-zinc-950 text-[10px] font-bold tracking-wide uppercase">

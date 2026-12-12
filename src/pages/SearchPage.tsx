@@ -260,7 +260,14 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
                     isSeries ? 'border-amber-500/35' : 'border-zinc-800'
                   }`}
                 >
-                  <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                  <MediaThumbnail
+                    src={item.thumbnailUrl}
+                    alt={item.title}
+                    title={item.title}
+                    year={item.year}
+                    mediaType={item.type}
+                    language={item.language}
+                  />
                   <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                     <div className="w-10 h-10 rounded-full bg-[#E50914] text-white flex items-center justify-center">
                       <Play className="w-4 h-4 fill-white ml-0.5" />

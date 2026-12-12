@@ -41,6 +41,7 @@ interface CatalogContextValue {
     year: number,
     type: ContentType,
     streamUrl?: string,
+    language?: string,
   ) => Promise<AutoMetadataSuggestion>;
   publishUserContent: (input: UserPublishInput) => Promise<UserPublishResponse>;
   deleteUserUpload: (id: string) => Promise<void>;
@@ -356,6 +357,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       year: number,
       type: ContentType,
       streamUrl?: string,
+      language?: string,
     ): Promise<AutoMetadataSuggestion> => {
       const res = await fetch('/api/user/auto-metadata', {
         method: 'POST',
@@ -364,7 +366,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
           'Content-Type': 'application/json',
           'X-Requested-With': 'StreamVault',
         },
-        body: JSON.stringify({ title: title.trim(), year, type, streamUrl }),
+        body: JSON.stringify({ title: title.trim(), year, type, streamUrl, language }),
       });
       const data = (await res.json()) as { metadata?: AutoMetadataSuggestion; error?: string };
       if (!res.ok || !data.metadata) {

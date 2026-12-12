@@ -265,7 +265,15 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                             className="w-full flex items-center gap-3 p-2.5 hover:bg-zinc-900 text-left transition-colors cursor-pointer"
                           >
                             <div className="w-16 aspect-video rounded overflow-hidden shrink-0 bg-zinc-900">
-                              <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                              <MediaThumbnail
+                                src={item.thumbnailUrl}
+                                alt={item.title}
+                                title={item.title}
+                                year={item.year}
+                                mediaType={item.type}
+                                language={item.language}
+                                variant="compact"
+                              />
                             </div>
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-medium text-zinc-100 truncate">{item.title}</p>
@@ -349,7 +357,15 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                         className="w-full flex items-center gap-3 p-3 hover:bg-zinc-900 text-left transition-colors cursor-pointer"
                       >
                         <div className="w-16 aspect-video rounded overflow-hidden shrink-0 bg-zinc-900">
-                          <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                          <MediaThumbnail
+                            src={item.thumbnailUrl}
+                            alt={item.title}
+                            title={item.title}
+                            year={item.year}
+                            mediaType={item.type}
+                            language={item.language}
+                            variant="compact"
+                          />
                         </div>
                         <div className="min-w-0">
                           <p className="text-sm font-medium text-zinc-100 truncate">{item.title}</p>

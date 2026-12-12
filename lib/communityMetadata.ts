@@ -1,3 +1,22 @@
+export interface AutoMetadataCandidate {
+  id: string;
+  title: string;
+  year: number;
+  type: 'movie' | 'series';
+  imdb: number;
+  duration: string;
+  genre: string[];
+  language: string;
+  industry: string;
+  description: string;
+  thumbnailUrl: string;
+  thumbnailAspect: '16:9' | 'portrait' | 'generated';
+  country?: string;
+  cast?: string[];
+  director?: string;
+  source: 'cinemeta' | 'tvmaze' | 'wikipedia';
+}
+
 export interface AutoMetadataResult {
   title: string;
   year: number;
@@ -9,6 +28,13 @@ export interface AutoMetadataResult {
   industry: string;
   description: string;
   thumbnailUrl: string;
+  thumbnailAspect: '16:9' | 'portrait' | 'generated';
+  matchConfidence: 'verified' | 'partial' | 'none';
+  matchedSource: 'cinemeta' | 'tvmaze' | 'wikipedia' | 'fallback';
+  country?: string;
+  cast?: string[];
+  director?: string;
+  candidates?: AutoMetadataCandidate[];
 }
 
 const KNOWN_GENRE_KEYWORDS: Array<{ pattern: RegExp; genre: string }> = [
@@ -22,7 +48,7 @@ const KNOWN_GENRE_KEYWORDS: Array<{ pattern: RegExp; genre: string }> = [
   { pattern: /\bromance\b|\bromantic\b/i, genre: 'Romance' },
   { pattern: /\bfantasy\b|\bmytholog/i, genre: 'Fantasy' },
   { pattern: /\badventure\b|\bsurvival\b/i, genre: 'Adventure' },
-  { pattern: /\banimation\b|\banime\b/i, genre: 'Animation' },
+  { pattern: /\banimation\b|\banime\b|\banimated\b/i, genre: 'Animation' },
   { pattern: /\bhistorical\b|\bperiod\b|\bbiographical\b/i, genre: 'Historical' },
   { pattern: /\bdocumentary\b/i, genre: 'Documentary' },
   { pattern: /\bdrama\b/i, genre: 'Drama' },
@@ -39,6 +65,9 @@ const URL_LANG_TOKENS: Array<{ pattern: RegExp; name: string }> = [
   { pattern: /\b(jpn|jap|japanese)\b/i, name: 'Japanese' },
 ];
 
+const WIKI_USER_AGENT = 'StreamVaultApp/2.0 (https://streamvault-gray.vercel.app)';
+const MIN_LANDSCAPE_RATIO = 1.42;
+
 export function normalizeDuplicateKey(title: string, year: number): string {
   const cleaned = title
     .normalize('NFKD')
@@ -50,6 +79,78 @@ export function normalizeDuplicateKey(title: string, year: number): string {
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
   return `${cleaned || 'untitled'}::${Number.isInteger(year) ? year : 0}`;
+}
+
+/** Strict title normalization used to eliminate cross-movie false matches. */
+export function normalizeTitleForMatch(raw: string): string {
+  return raw
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function stripLeadingArticle(normalized: string): string {
+  return normalized.replace(/^(the|a|an)\s+/i, '').trim();
+}
+
+/**
+ * Computes how strictly a candidate title matches the query title.
+ * Returns null if unrelated (for example "How to Train Your Dragon" must NOT match "Dragon").
+ */
+export function scoreTitleMatch(
+  queryTitle: string,
+  candidateTitle: string,
+  yearDiff: number,
+): 'exact' | 'article' | 'prefix' | null {
+  const q = normalizeTitleForMatch(queryTitle);
+  const c = normalizeTitleForMatch(candidateTitle);
+  if (!q || !c) return null;
+  if (q === c) return 'exact';
+
+  const qa = stripLeadingArticle(q);
+  const ca = stripLeadingArticle(c);
+  if (qa && qa === ca) return 'article';
+
+  // Allow subtitle prefix only when exact year matches (e.g. "Suzhal" -> "Suzhal the Vortex")
+  if (yearDiff === 0 && q.length >= 4 && (c.startsWith(`${q} `) || q.startsWith(`${c} `))) {
+    const extraWords = Math.abs(c.split(' ').length - q.split(' ').length);
+    if (extraWords <= 3) return 'prefix';
+  }
+  return null;
+}
+
+function parseReleaseYearRange(
+  releaseInfo: string | undefined,
+  fallbackYear?: string,
+): { startYear: number; endYear: number } | null {
+  const raw = String(releaseInfo || fallbackYear || '').trim();
+  const years = raw.match(/\b(19\d{2}|20\d{2}|2100)\b/g);
+  if (!years || years.length === 0) return null;
+  const startYear = Number(years[0]);
+  const hasOpenRange = /[-–]\s*$/.test(raw);
+  const endYear = years.length > 1 ? Number(years[1]) : hasOpenRange ? new Date().getFullYear() + 1 : startYear;
+  return { startYear, endYear };
+}
+
+function evaluateYearDiff(
+  requestedYear: number,
+  releaseInfo: string | undefined,
+  type: 'movie' | 'series',
+): number | null {
+  const range = parseReleaseYearRange(releaseInfo);
+  if (!range) return null;
+  if (type === 'series') {
+    const startDiff = Math.abs(range.startYear - requestedYear);
+    if (startDiff <= 1) return startDiff;
+    if (requestedYear >= range.startYear && requestedYear <= range.endYear) return 1;
+    return null;
+  }
+  const diff = Math.abs(range.startYear - requestedYear);
+  return diff <= 1 ? diff : null;
 }
 
 export function inferLanguageFromUrl(streamUrl?: string): string | null {
@@ -73,6 +174,9 @@ export function inferLanguageFromUrl(streamUrl?: string): string | null {
   if (found.length === 1) {
     return found[0];
   }
+  if (/\b(tamilmv|moviesda|tamilrockers|tamilyogi)\b/i.test(normalized)) {
+    return 'Tamil';
+  }
   if (/\b(multi|dual)\b/i.test(normalized)) {
     return 'Multi Audio';
   }
@@ -81,15 +185,33 @@ export function inferLanguageFromUrl(streamUrl?: string): string | null {
 
 function inferIndustryFromLangOrText(language: string, textHint = ''): string {
   const combined = `${language} ${textHint}`.toLowerCase();
-  if (combined.includes('tamil')) return 'Tamil (Kollywood)';
-  if (combined.includes('telugu') || combined.includes('telegu')) return 'Telugu (Tollywood)';
-  if (combined.includes('kannada')) return 'Kannada (Karnataka)';
-  if (combined.includes('malayalam')) return 'Malayalam (Mollywood)';
-  if (combined.includes('hindi')) return 'Hindi (Bollywood)';
-  if (combined.includes('english') || combined.includes('american') || combined.includes('british')) {
+  if (/\btamil\b|\bkollywood\b/.test(combined)) return 'Tamil (Kollywood)';
+  if (/\btelugu\b|\btelegu\b|\btollywood\b/.test(combined)) return 'Telugu (Tollywood)';
+  if (/\bkannada\b|\bsandalwood\b/.test(combined)) return 'Kannada (Karnataka)';
+  if (/\bmalayalam\b|\bmollywood\b/.test(combined)) return 'Malayalam (Mollywood)';
+  if (/\bhindi\b|\bbollywood\b/.test(combined)) return 'Hindi (Bollywood)';
+  if (
+    /\benglish\b|\bamerican\b|\bbritish\b|\bunited states\b|\bunited kingdom\b|\baustralia\b|\bcanada\b/.test(
+      combined,
+    )
+  ) {
     return 'Hollywood';
   }
   return 'World Cinema';
+}
+
+function extractIndianLanguageFromText(text: string): string | null {
+  const checks: Array<{ pattern: RegExp; lang: string }> = [
+    { pattern: /\btamil-?language\b|\btamil film\b|\btamil cinema\b|\bindian tamil\b/i, lang: 'Tamil' },
+    { pattern: /\btelugu-?language\b|\btelugu film\b|\bindian telugu\b/i, lang: 'Telugu' },
+    { pattern: /\bmalayalam-?language\b|\bmalayalam film\b|\bindian malayalam\b/i, lang: 'Malayalam' },
+    { pattern: /\bhindi-?language\b|\bhindi film\b|\bindian hindi\b/i, lang: 'Hindi' },
+    { pattern: /\bkannada-?language\b|\bkannada film\b|\bindian kannada\b/i, lang: 'Kannada' },
+  ];
+  for (const item of checks) {
+    if (item.pattern.test(text)) return item.lang;
+  }
+  return null;
 }
 
 function stripHtmlTags(raw: string): string {
@@ -116,21 +238,226 @@ function extractGenresFromText(text: string, fallback: string[] = ['Drama']): st
     if (entry.pattern.test(text) && !matched.includes(entry.genre)) {
       matched.push(entry.genre);
     }
-    if (matched.length >= 3) break;
+    if (matched.length >= 4) break;
   }
   return matched.length > 0 ? matched : fallback;
 }
 
-async function queryTvMaze(title: string, year: number): Promise<Partial<AutoMetadataResult> | null> {
+function parseImageHeaderDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 24) return null;
+  // WebP
+  if (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') {
+    const tag = buf.slice(12, 16).toString();
+    if (tag === 'VP8X' && buf.length >= 30) {
+      return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+    }
+    if (tag === 'VP8 ' && buf.length >= 30) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (tag === 'VP8L' && buf.length >= 25) {
+      const b = buf.readUInt32LE(21);
+      return { width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1 };
+    }
+  }
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    for (let i = 2; i < buf.length - 9; ) {
+      if (buf[i] !== 0xff) break;
+      const marker = buf[i + 1];
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) {
+        return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+      }
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        i += 2;
+        continue;
+      }
+      const len = buf.readUInt16BE(i + 2);
+      if (len < 2) break;
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+async function probeImageRatio(
+  url: string,
+): Promise<{ ok: boolean; ratio?: number }> {
+  if (!url || !/^https:\/\//i.test(url)) return { ok: false };
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Range: 'bytes=0-32767' },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok && res.status !== 206) {
+      await res.body?.cancel().catch(() => undefined);
+      return { ok: false };
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      await res.body?.cancel().catch(() => undefined);
+      return { ok: false };
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const reader = res.body?.getReader();
+    if (reader) {
+      while (total < 32768) {
+        const { value, done } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      await reader.cancel().catch(() => undefined);
+    }
+    const buf = Buffer.concat(chunks);
+    const dims = parseImageHeaderDimensions(buf);
+    if (dims && dims.width > 0 && dims.height > 0) {
+      return { ok: true, ratio: dims.width / dims.height };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+interface CinemetaMetaRaw {
+  id?: string;
+  name?: string;
+  type?: string;
+  releaseInfo?: string;
+  year?: string;
+  imdbRating?: string;
+  runtime?: string;
+  country?: string;
+  language?: string;
+  genres?: string[];
+  description?: string;
+  background?: string;
+  poster?: string;
+  cast?: string[];
+  director?: string[];
+}
+
+async function queryCinemetaCandidates(
+  title: string,
+  year: number,
+  type: 'movie' | 'series',
+): Promise<
+  Array<{
+    meta: CinemetaMetaRaw;
+    titleMatch: 'exact' | 'article' | 'prefix';
+    yearDiff: number;
+    verifiedBgUrl: string;
+    bgRatio?: number;
+    verifiedPosterUrl: string;
+  }>
+> {
+  try {
+    const searchRes = await fetch(
+      `https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(title)}.json`,
+      { signal: AbortSignal.timeout(3800) },
+    );
+    if (!searchRes.ok) return [];
+    const data = (await searchRes.json()) as {
+      metas?: Array<{ id?: string; name?: string; releaseInfo?: string }>;
+    };
+    const rawList = Array.isArray(data.metas) ? data.metas : [];
+
+    const strictMatches = rawList
+      .map((entry) => {
+        if (!entry.id || !entry.name) return null;
+        const yDiff = evaluateYearDiff(year, entry.releaseInfo, type);
+        if (yDiff === null) return null;
+        const tMatch = scoreTitleMatch(title, entry.name, yDiff);
+        if (!tMatch) return null;
+        return { entry, yDiff, tMatch };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => {
+        const tRank = { exact: 0, article: 1, prefix: 2 };
+        return a.yDiff - b.yDiff || tRank[a.tMatch] - tRank[b.tMatch];
+      })
+      .slice(0, 4);
+
+    if (strictMatches.length === 0) return [];
+
+    const enriched = await Promise.all(
+      strictMatches.map(async ({ entry, yDiff, tMatch }) => {
+        try {
+          const metaRes = await fetch(
+            `https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(entry.id!)}.json`,
+            { signal: AbortSignal.timeout(3200) },
+          );
+          if (!metaRes.ok) return null;
+          const payload = (await metaRes.json()) as { meta?: CinemetaMetaRaw };
+          const meta = payload.meta;
+          if (!meta || !meta.name) return null;
+
+          // Double-check year and type on full meta object too
+          const fullYearDiff = evaluateYearDiff(year, meta.releaseInfo || meta.year, type);
+          const effectiveYearDiff = fullYearDiff ?? yDiff;
+          if (effectiveYearDiff > 1) return null;
+
+          const [bgProbe, posterProbe] = await Promise.all([
+            meta.background
+              ? probeImageRatio(meta.background)
+              : Promise.resolve<{ ok: boolean; ratio?: number }>({ ok: false }),
+            meta.poster
+              ? probeImageRatio(meta.poster)
+              : Promise.resolve<{ ok: boolean; ratio?: number }>({ ok: false }),
+          ]);
+
+          const hasLandscapeBg = bgProbe.ok && (!bgProbe.ratio || bgProbe.ratio >= MIN_LANDSCAPE_RATIO);
+          return {
+            meta,
+            titleMatch: tMatch,
+            yearDiff: effectiveYearDiff,
+            verifiedBgUrl: hasLandscapeBg && meta.background ? meta.background : '',
+            bgRatio: bgProbe.ratio,
+            verifiedPosterUrl: posterProbe.ok && meta.poster ? meta.poster : '',
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    return enriched.filter((x): x is NonNullable<typeof x> => Boolean(x));
+  } catch {
+    return [];
+  }
+}
+
+async function queryTvMazeSeries(
+  title: string,
+  year: number,
+): Promise<{
+  title: string;
+  year: number;
+  thumbnailUrl: string;
+  thumbnailAspect: '16:9' | 'portrait';
+  description: string;
+  genre?: string[];
+  duration?: string;
+  language?: string;
+  imdb?: number;
+} | null> {
   try {
     const res = await fetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(title)}`, {
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(3200),
     });
     if (!res.ok) return null;
     const rows = (await res.json()) as Array<{
       show?: {
+        id?: number;
         name?: string;
         premiered?: string;
+        ended?: string | null;
         genres?: string[];
         averageRuntime?: number;
         runtime?: number;
@@ -142,22 +469,53 @@ async function queryTvMaze(title: string, year: number): Promise<Partial<AutoMet
     }>;
     if (!Array.isArray(rows) || rows.length === 0) return null;
 
-    const cleanLower = title.trim().toLowerCase();
-    const ranked = [...rows]
-      .filter((r) => r.show)
-      .sort((a, b) => {
-        const ya = Number((a.show?.premiered || '').slice(0, 4)) || 0;
-        const yb = Number((b.show?.premiered || '').slice(0, 4)) || 0;
-        const diffA = Math.abs(ya - year) + (a.show?.name?.toLowerCase() === cleanLower ? 0 : 2);
-        const diffB = Math.abs(yb - year) + (b.show?.name?.toLowerCase() === cleanLower ? 0 : 2);
-        return diffA - diffB;
-      });
+    const strictMatches = rows
+      .map((row) => {
+        const show = row.show;
+        if (!show?.name) return null;
+        const rangeStr = `${(show.premiered || '').slice(0, 4)}-${(show.ended || '').slice(0, 4)}`;
+        const yDiff = evaluateYearDiff(year, rangeStr, 'series');
+        if (yDiff === null) return null;
+        const tMatch = scoreTitleMatch(title, show.name, yDiff);
+        if (!tMatch) return null;
+        return { show, yDiff, tMatch };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => a.yDiff - b.yDiff);
 
-    const best = ranked[0]?.show;
+    const best = strictMatches[0]?.show;
     if (!best) return null;
 
-    const summary = best.summary ? stripHtmlTags(best.summary).slice(0, 650) : '';
-    const genres = Array.isArray(best.genres) && best.genres.length > 0 ? best.genres.slice(0, 4) : undefined;
+    let landscapeBg = '';
+    if (best.id) {
+      try {
+        const imgRes = await fetch(`https://api.tvmaze.com/shows/${best.id}/images`, {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (imgRes.ok) {
+          const images = (await imgRes.json()) as Array<{
+            type?: string;
+            resolutions?: { original?: { url?: string; width?: number; height?: number } };
+          }>;
+          const bgs = (Array.isArray(images) ? images : []).filter((img) => {
+            const orig = img.resolutions?.original;
+            if (!orig?.url) return false;
+            const w = orig.width || 0;
+            const h = orig.height || 0;
+            return w > 0 && h > 0 && w / h >= MIN_LANDSCAPE_RATIO;
+          });
+          const preferredBg =
+            bgs.find((i) => i.type === 'background') ||
+            bgs.find((i) => i.type === 'banner') ||
+            bgs[0];
+          landscapeBg = preferredBg?.resolutions?.original?.url || '';
+        }
+      } catch {
+        // Fall back to poster if needed
+      }
+    }
+
+    const posterUrl = best.image?.original || best.image?.medium || '';
     const runtimeMin = best.averageRuntime || best.runtime;
     const imdb =
       typeof best.rating?.average === 'number' && best.rating.average > 0
@@ -165,10 +523,12 @@ async function queryTvMaze(title: string, year: number): Promise<Partial<AutoMet
         : undefined;
 
     return {
-      title: best.name?.trim() || title,
-      thumbnailUrl: best.image?.original || best.image?.medium || '',
-      description: summary,
-      genre: genres,
+      title: best.name!.trim(),
+      year: Number((best.premiered || '').slice(0, 4)) || year,
+      thumbnailUrl: landscapeBg || posterUrl,
+      thumbnailAspect: landscapeBg ? '16:9' : 'portrait',
+      description: best.summary ? stripHtmlTags(best.summary).slice(0, 650) : '',
+      genre: Array.isArray(best.genres) && best.genres.length > 0 ? best.genres.slice(0, 4) : undefined,
       duration: runtimeMin ? `${Math.round(runtimeMin)}m / ep` : undefined,
       language: best.language?.trim() || undefined,
       imdb,
@@ -178,105 +538,169 @@ async function queryTvMaze(title: string, year: number): Promise<Partial<AutoMet
   }
 }
 
-async function queryItunesMovie(title: string, year: number): Promise<Partial<AutoMetadataResult> | null> {
-  try {
-    const res = await fetch(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(title)}&media=movie&entity=movie&limit=8`,
-      { signal: AbortSignal.timeout(3500) },
-    );
-    if (!res.ok) return null;
-    const payload = (await res.json()) as {
-      results?: Array<{
-        trackName?: string;
-        releaseDate?: string;
-        primaryGenreName?: string;
-        trackTimeMillis?: number;
-        artworkUrl100?: string;
-        longDescription?: string;
-        shortDescription?: string;
-      }>;
-    };
-    const results = payload.results || [];
-    if (results.length === 0) return null;
-
-    const cleanLower = title.trim().toLowerCase();
-    const ranked = [...results].sort((a, b) => {
-      const ya = Number((a.releaseDate || '').slice(0, 4)) || 0;
-      const yb = Number((b.releaseDate || '').slice(0, 4)) || 0;
-      const namePenaltyA = (a.trackName || '').toLowerCase().includes(cleanLower) ? 0 : 3;
-      const namePenaltyB = (b.trackName || '').toLowerCase().includes(cleanLower) ? 0 : 3;
-      return Math.abs(ya - year) + namePenaltyA - (Math.abs(yb - year) + namePenaltyB);
-    });
-
-    const best = ranked[0];
-    const bestYear = Number((best.releaseDate || '').slice(0, 4)) || 0;
-    if (bestYear && Math.abs(bestYear - year) > 3) return null;
-
-    const poster = best.artworkUrl100 ? best.artworkUrl100.replace(/100x100bb/i, '600x600bb') : '';
-    const desc = (best.longDescription || best.shortDescription || '').trim().slice(0, 650);
-    const mins = best.trackTimeMillis ? best.trackTimeMillis / 60_000 : 0;
-    const genreList = best.primaryGenreName ? [best.primaryGenreName] : undefined;
-
-    return {
-      title: best.trackName?.trim() || title,
-      thumbnailUrl: poster,
-      description: desc,
-      genre: genreList ? extractGenresFromText(`${genreList.join(' ')} ${desc}`, genreList) : undefined,
-      duration: mins > 10 ? formatMinutesToDuration(mins) : undefined,
-    };
-  } catch {
-    return null;
-  }
+interface WikiBatchPage {
+  title: string;
+  extract: string;
+  thumbnailUrl: string;
+  thumbnailAspect: '16:9' | 'portrait';
+  detectedLanguage: string | null;
 }
 
-async function queryWikipediaSummary(
+async function queryWikipediaBatch(
   title: string,
   year: number,
   type: 'movie' | 'series',
-): Promise<Partial<AutoMetadataResult> | null> {
+): Promise<WikiBatchPage[]> {
   const candidates =
     type === 'series'
-      ? [`${title} (${year} TV series)`, `${title} (TV series)`, title]
-      : [`${title} (${year} film)`, `${title} (${year} movie)`, `${title} (film)`, title];
+      ? [
+          `${title} (${year} TV series)`,
+          `${title} (TV series)`,
+          `${title} (Indian TV series)`,
+          title,
+        ]
+      : [
+          `${title} (${year} film)`,
+          `${title} (${year} Indian film)`,
+          `${title} (${year} Tamil film)`,
+          `${title} (${year} Hindi film)`,
+          `${title} (${year} Telugu film)`,
+          `${title} (${year} Malayalam film)`,
+          `${title} (${year} Kannada film)`,
+          `${title} (${year} American film)`,
+        ];
 
-  for (const pageTitle of candidates) {
-    try {
-      const res = await fetch(
-        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageTitle.replace(/\s+/g, '_'))}`,
-        {
-          headers: { Accept: 'application/json', 'User-Agent': 'StreamVault/1.0' },
-          signal: AbortSignal.timeout(2500),
-        },
-      );
-      if (!res.ok) continue;
-      const data = (await res.json()) as {
-        type?: string;
-        title?: string;
-        extract?: string;
-        thumbnail?: { source?: string };
+  try {
+    const url =
+      `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(candidates.join('|'))}` +
+      `&prop=extracts|pageimages&exintro=1&explaintext=1&exsentences=5&piprop=original|thumbnail&pithumbsize=1280&redirects=1&format=json`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': WIKI_USER_AGENT, Accept: 'application/json' },
+      signal: AbortSignal.timeout(2800),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            missing?: string;
+            title?: string;
+            extract?: string;
+            original?: { source?: string; width?: number; height?: number };
+            thumbnail?: { source?: string; width?: number; height?: number };
+          }
+        >;
       };
-      if (data.type === 'disambiguation' || !data.extract) continue;
-      const extract = data.extract.trim();
+    };
+
+    const pages = Object.values(data.query?.pages || {});
+    const verified: WikiBatchPage[] = [];
+
+    for (const page of pages) {
+      if (page.missing !== undefined || !page.title || !page.extract) continue;
+      const extract = page.extract.trim();
       const lower = extract.toLowerCase();
-      const looksRelevant =
-        lower.includes('film') ||
-        lower.includes('movie') ||
-        lower.includes('series') ||
-        lower.includes('television') ||
-        lower.includes(String(year));
-      if (!looksRelevant) continue;
+      if (lower.includes('may refer to:') || lower.includes('disambiguation')) continue;
 
-      return {
-        thumbnailUrl: data.thumbnail?.source || '',
-        description: extract.slice(0, 650),
-        genre: extractGenresFromText(extract),
-        industry: inferIndustryFromLangOrText('', extract),
-      };
-    } catch {
-      // Try next candidate
+      const tMatch = scoreTitleMatch(title, page.title, 0);
+      if (!tMatch) continue;
+
+      const isTvExtract = /\b(television series|tv series|miniseries|web series|streaming series)\b/i.test(extract);
+      const isFilmExtract = /\b(film|motion picture|movie)\b/i.test(extract) && !isTvExtract;
+      if (type === 'movie' && !isFilmExtract) continue;
+      if (type === 'series' && !isTvExtract) continue;
+
+      const yearMatched =
+        extract.includes(String(year)) ||
+        extract.includes(String(year - 1)) ||
+        extract.includes(String(year + 1)) ||
+        page.title.includes(String(year));
+      if (!yearMatched) continue;
+
+      const origW = page.original?.width || page.thumbnail?.width || 0;
+      const origH = page.original?.height || page.thumbnail?.height || 0;
+      const thumbUrl = page.thumbnail?.source || page.original?.source || '';
+      const isLandscape = origW > 0 && origH > 0 && origW / origH >= MIN_LANDSCAPE_RATIO;
+
+      verified.push({
+        title: page.title,
+        extract: extract.slice(0, 650),
+        thumbnailUrl: thumbUrl,
+        thumbnailAspect: isLandscape ? '16:9' : 'portrait',
+        detectedLanguage: extractIndianLanguageFromText(`${page.title} ${extract}`),
+      });
+    }
+
+    return verified;
+  } catch {
+    return [];
+  }
+}
+
+function buildLanguagePreferenceScore(
+  candidate: {
+    country?: string;
+    language?: string;
+    description?: string;
+    cast?: string[];
+    director?: string[];
+    imdb?: number;
+    titleMatch?: 'exact' | 'article' | 'prefix';
+    yearDiff?: number;
+    thumbnailAspect?: '16:9' | 'portrait' | 'generated';
+    searchRank?: number;
+  },
+  hintText: string,
+): number {
+  let score = 0;
+
+  // Title & Year exactness are top priority so 2022 exact titles never lose to 2021/2023 indie/article clones
+  if (candidate.titleMatch === 'exact') score += 60;
+  else if (candidate.titleMatch === 'article') score += 15;
+
+  if (candidate.yearDiff === 0) score += 55;
+  else if (typeof candidate.yearDiff === 'number' && candidate.yearDiff <= 0.5) score += 30;
+
+  // Verified 16:9 artwork & rich catalog completeness
+  if (candidate.thumbnailAspect === '16:9') score += 24;
+  else if (candidate.thumbnailAspect === 'portrait') score += 10;
+
+  if (candidate.description && candidate.description.length > 40) score += 8;
+  if (candidate.cast && candidate.cast.length > 0) score += 5;
+  if (typeof candidate.searchRank === 'number') {
+    score += Math.max(0, 10 - candidate.searchRank * 3);
+  }
+
+  const h = hintText.toLowerCase();
+  const cCountry = (candidate.country || '').toLowerCase();
+  const cLang = (candidate.language || '').toLowerCase();
+  const cDesc = (candidate.description || '').toLowerCase();
+
+  const wantsIndian =
+    /\b(tam|tamil|tel|telugu|telegu|hin|hindi|mal|malayalam|kan|kannada|india|tamilmv|moviesda|tamilrockers)\b/.test(
+      h,
+    );
+  const wantsEnglishOnly =
+    /\b(eng|english)\b/.test(h) &&
+    !/\b(tam|tamil|tel|telugu|telegu|hin|hindi|mal|malayalam|kan|kannada|multi|dual)\b/.test(h);
+
+  if (wantsIndian) {
+    if (cCountry.includes('india')) score += 45;
+    else if (cCountry) score -= 25;
+  } else if (wantsEnglishOnly) {
+    if (/\b(united states|united kingdom|canada|australia|new zealand)\b/.test(cCountry)) score += 40;
+    else if (cCountry.includes('india')) score -= 20;
+  }
+
+  for (const tok of ['tamil', 'telugu', 'hindi', 'malayalam', 'kannada', 'english']) {
+    if (h.includes(tok) && (cLang.includes(tok) || cDesc.includes(tok))) {
+      score += 30;
     }
   }
-  return null;
+
+  score += (candidate.imdb || 0) * 1.2;
+  return score;
 }
 
 export async function fetchAutoMetadata(input: {
@@ -284,56 +708,215 @@ export async function fetchAutoMetadata(input: {
   year: number;
   type: 'movie' | 'series';
   streamUrlHint?: string;
+  languageHint?: string;
 }): Promise<AutoMetadataResult> {
   const cleanTitle = input.title.trim();
   const year = Number.isInteger(input.year) ? input.year : new Date().getFullYear();
   const type = input.type === 'series' ? 'series' : 'movie';
 
-  const [primary, wiki] = await Promise.all([
-    type === 'series' ? queryTvMaze(cleanTitle, year) : queryItunesMovie(cleanTitle, year),
-    queryWikipediaSummary(cleanTitle, year, type),
+  const urlLanguage = inferLanguageFromUrl(input.streamUrlHint);
+  const combinedHint = [input.languageHint || '', urlLanguage || '', input.streamUrlHint || ''].join(' ');
+
+  const [cinemetaHits, tvMazeHit, wikiPages] = await Promise.all([
+    queryCinemetaCandidates(cleanTitle, year, type),
+    type === 'series' ? queryTvMazeSeries(cleanTitle, year) : Promise.resolve(null),
+    queryWikipediaBatch(cleanTitle, year, type),
   ]);
 
-  const urlLanguage = inferLanguageFromUrl(input.streamUrlHint);
-  const language =
-    urlLanguage ||
-    primary?.language ||
-    (wiki?.industry && wiki.industry.includes('Tamil')
-      ? 'Tamil'
-      : wiki?.industry && wiki.industry.includes('Telugu')
-        ? 'Telugu'
-        : wiki?.industry && wiki.industry.includes('Hindi')
-          ? 'Hindi'
-          : wiki?.industry && wiki.industry.includes('Malayalam')
-            ? 'Malayalam'
-            : wiki?.industry && wiki.industry.includes('Kannada')
-              ? 'Kannada'
-              : 'English');
+  const scoredCandidates: Array<{
+    candidate: AutoMetadataCandidate;
+    rankScore: number;
+  }> = [];
 
-  const description =
-    (primary?.description && primary.description.length > 20 ? primary.description : '') ||
-    (wiki?.description && wiki.description.length > 20 ? wiki.description : '') ||
-    `${cleanTitle} (${year}) — Community cloud stream saved in StreamVault 15 PB Vault.`;
+  for (let idx = 0; idx < cinemetaHits.length; idx += 1) {
+    const hit = cinemetaHits[idx];
+    const m = hit.meta;
+    const cYear = parseReleaseYearRange(m.releaseInfo, m.year)?.startYear || year;
+    const country = m.country?.trim() || '';
 
-  const genre =
-    (primary?.genre && primary.genre.length > 0 ? primary.genre : null) ||
-    (wiki?.genre && wiki.genre.length > 0 ? wiki.genre : null) ||
-    extractGenresFromText(description);
+    // Try matching this exact Cinemeta entry with a Wikipedia page (director/keyword overlap) to nail exact regional language
+    const dirTokens = (m.director || []).map((d) => d.toLowerCase());
+    const matchedWiki =
+      wikiPages.find((wp) => dirTokens.some((d) => d && wp.extract.toLowerCase().includes(d))) ||
+      wikiPages.find((wp) => {
+        if (country.toLowerCase().includes('india')) {
+          return wp.detectedLanguage !== null || wp.extract.toLowerCase().includes('indian');
+        }
+        return !wp.extract.toLowerCase().includes('indian');
+      });
 
-  const thumbnailUrl = primary?.thumbnailUrl || wiki?.thumbnailUrl || '';
-  const industry = inferIndustryFromLangOrText(language, `${wiki?.industry || ''} ${description}`);
+    const detectedLang =
+      (input.languageHint && input.languageHint.trim()) ||
+      urlLanguage ||
+      (m.language && m.language.trim()) ||
+      matchedWiki?.detectedLanguage ||
+      (country && !country.toLowerCase().includes('india')
+        ? /\b(united states|united kingdom|canada|australia|ireland|new zealand)\b/i.test(country)
+          ? 'English'
+          : country.split(',')[0].trim()
+        : 'Multi Audio');
 
+    const desc =
+      (m.description && m.description.trim().length > 20 ? m.description.trim() : '') ||
+      (matchedWiki?.extract || '') ||
+      `${m.name || cleanTitle} (${cYear}) — Community stream in StreamVault.`;
+
+    const mins = parseInt((m.runtime || '').replace(/[^\d]/g, ''), 10);
+    const duration =
+      type === 'series'
+        ? mins > 5
+          ? `${mins}m / ep`
+          : tvMazeHit?.duration || '45m / ep'
+        : mins > 10
+          ? formatMinutesToDuration(mins)
+          : '2h 05m';
+
+    const imdbRaw = Number(m.imdbRating);
+    const imdb = Number.isFinite(imdbRaw) && imdbRaw > 0 ? Number(Math.min(10, imdbRaw).toFixed(1)) : 7.2;
+
+    const genres =
+      Array.isArray(m.genres) && m.genres.length > 0
+        ? m.genres.slice(0, 4)
+        : extractGenresFromText(desc);
+
+    let thumbUrl = hit.verifiedBgUrl;
+    let thumbAspect: '16:9' | 'portrait' | 'generated' = hit.verifiedBgUrl ? '16:9' : 'generated';
+    if (!thumbUrl && type === 'series' && tvMazeHit?.thumbnailAspect === '16:9' && tvMazeHit.thumbnailUrl) {
+      thumbUrl = tvMazeHit.thumbnailUrl;
+      thumbAspect = '16:9';
+    }
+    if (!thumbUrl && hit.verifiedPosterUrl) {
+      thumbUrl = hit.verifiedPosterUrl;
+      thumbAspect = 'portrait';
+    }
+
+    const industry = inferIndustryFromLangOrText(
+      detectedLang,
+      `${country} ${matchedWiki?.extract || ''} ${desc}`,
+    );
+
+    const cand: AutoMetadataCandidate = {
+      id: m.id || `cm-${cYear}`,
+      title: (m.name || cleanTitle).trim(),
+      year: cYear,
+      type,
+      imdb,
+      duration,
+      genre: genres,
+      language: detectedLang.slice(0, 80),
+      industry,
+      description: desc.slice(0, 650),
+      thumbnailUrl: thumbUrl,
+      thumbnailAspect: thumbUrl ? thumbAspect : 'generated',
+      country: country || undefined,
+      cast: Array.isArray(m.cast) ? m.cast.slice(0, 3) : undefined,
+      director: Array.isArray(m.director) && m.director[0] ? m.director[0] : undefined,
+      source: 'cinemeta',
+    };
+
+    const rankScore = buildLanguagePreferenceScore(
+      {
+        country: cand.country,
+        language: cand.language,
+        description: cand.description,
+        cast: cand.cast,
+        director: cand.director ? [cand.director] : [],
+        imdb: cand.imdb,
+        titleMatch: hit.titleMatch,
+        yearDiff: hit.yearDiff,
+        thumbnailAspect: cand.thumbnailAspect,
+        searchRank: idx,
+      },
+      combinedHint,
+    );
+    scoredCandidates.push({ candidate: cand, rankScore });
+  }
+
+  scoredCandidates.sort((a, b) => b.rankScore - a.rankScore);
+  const candidates: AutoMetadataCandidate[] = scoredCandidates.map((entry) => entry.candidate);
+
+  // Add TVMaze hit if series wasn't covered by Cinemeta
+  if (type === 'series' && tvMazeHit && candidates.length === 0) {
+    const lang = (input.languageHint && input.languageHint.trim()) || urlLanguage || tvMazeHit.language || 'English';
+    candidates.push({
+      id: `tvmaze-${tvMazeHit.year}`,
+      title: tvMazeHit.title,
+      year: tvMazeHit.year,
+      type: 'series',
+      imdb: tvMazeHit.imdb || 7.4,
+      duration: tvMazeHit.duration || '45m / ep',
+      genre: tvMazeHit.genre || extractGenresFromText(tvMazeHit.description),
+      language: lang.slice(0, 80),
+      industry: inferIndustryFromLangOrText(lang, tvMazeHit.description),
+      description: tvMazeHit.description || `${tvMazeHit.title} (${tvMazeHit.year})`,
+      thumbnailUrl: tvMazeHit.thumbnailUrl,
+      thumbnailAspect: tvMazeHit.thumbnailUrl ? tvMazeHit.thumbnailAspect : 'generated',
+      source: 'tvmaze',
+    });
+  }
+
+  // Add strict Wikipedia hits ONLY if neither Cinemeta nor TVMaze found anything
+  if (candidates.length === 0 && wikiPages.length > 0) {
+    for (const wp of wikiPages.slice(0, 3)) {
+      const lang = (input.languageHint && input.languageHint.trim()) || urlLanguage || wp.detectedLanguage || 'English';
+      candidates.push({
+        id: `wiki-${wp.title}`,
+        title: cleanTitle,
+        year,
+        type,
+        imdb: 7.2,
+        duration: type === 'series' ? '1 Season · 1 Ep' : '2h 05m',
+        genre: extractGenresFromText(wp.extract),
+        language: lang.slice(0, 80),
+        industry: inferIndustryFromLangOrText(lang, wp.extract),
+        description: wp.extract,
+        thumbnailUrl: wp.thumbnailUrl,
+        thumbnailAspect: wp.thumbnailUrl ? wp.thumbnailAspect : 'generated',
+        source: 'wikipedia',
+      });
+    }
+  }
+
+  if (candidates.length > 0) {
+    const best = candidates[0];
+    return {
+      title: cleanTitle,
+      year,
+      type,
+      imdb: best.imdb,
+      duration: best.duration,
+      genre: best.genre,
+      language: best.language,
+      industry: best.industry,
+      description: best.description,
+      thumbnailUrl: best.thumbnailUrl,
+      thumbnailAspect: best.thumbnailAspect,
+      matchConfidence: 'verified',
+      matchedSource: best.source,
+      country: best.country,
+      cast: best.cast,
+      director: best.director,
+      candidates,
+    };
+  }
+
+  // Safe clean fallback when no verified exact title+year+type match exists (never attach a wrong movie poster!)
+  const fallbackLang = (input.languageHint && input.languageHint.trim()) || urlLanguage || 'Multi Audio';
   return {
     title: cleanTitle,
     year,
     type,
-    imdb: primary?.imdb || 7.2,
-    duration: primary?.duration || (type === 'series' ? '1 Season · 1 Ep' : '2h 05m'),
-    genre: genre.slice(0, 4),
-    language: language.slice(0, 80),
-    industry,
-    description,
-    thumbnailUrl,
+    imdb: 7.2,
+    duration: type === 'series' ? '1 Season · 1 Ep' : '2h 05m',
+    genre: ['Drama'],
+    language: fallbackLang.slice(0, 80),
+    industry: inferIndustryFromLangOrText(fallbackLang, ''),
+    description: `${cleanTitle} (${year}) — Community cloud stream saved in StreamVault 15 PB Vault.`,
+    thumbnailUrl: '',
+    thumbnailAspect: 'generated',
+    matchConfidence: 'none',
+    matchedSource: 'fallback',
+    candidates: [],
   };
 }
 

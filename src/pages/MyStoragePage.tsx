@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Cloud,
@@ -23,6 +23,7 @@ import { YourFilesManager } from '../components/YourFilesManager';
 import { useAuth } from '../context/AuthContext';
 import { useCatalog } from '../context/CatalogContext';
 import { usePlayback } from '../context/PlaybackContext';
+import { convertImageFileTo16x9DataUrl } from '../lib/thumbnail16x9';
 import {
   LANGUAGE_OPTIONS,
   USER_BASELINE_STORAGE_TB,
@@ -31,7 +32,19 @@ import {
   normalizeDuplicateKey,
   summarizeSeriesDuration,
 } from '../lib/validation';
-import type { AutoMetadataSuggestion, ContentItem, ContentType, SeriesEpisode } from '../types/streamvault';
+import type {
+  AutoMetadataCandidate,
+  AutoMetadataSuggestion,
+  ContentItem,
+  ContentType,
+  SeriesEpisode,
+} from '../types/streamvault';
+
+function extractUrlLangSignature(url: string): string {
+  const lower = url.toLowerCase();
+  const tokens = ['tam', 'tamil', 'tel', 'telugu', 'hin', 'hindi', 'mal', 'malayalam', 'kan', 'kannada', 'eng', 'english', 'tamilmv', 'moviesda'];
+  return tokens.filter((t) => lower.includes(t)).join(',');
+}
 
 interface MyStoragePageProps {
   onNavigate: (path: string) => void;
@@ -53,12 +66,23 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [showCustomize, setShowCustomize] = useState(false);
   const [customLanguage, setCustomLanguage] = useState('');
   const [customThumbnailUrl, setCustomThumbnailUrl] = useState('');
+  const [thumbnailChoiceMode, setThumbnailChoiceMode] = useState<'auto' | 'custom' | 'none'>('auto');
   const [autoPreview, setAutoPreview] = useState<AutoMetadataSuggestion | null>(null);
+  const [autoPreviewKey, setAutoPreviewKey] = useState('');
   const [fetchingMeta, setFetchingMeta] = useState(false);
   const [uploadingThumb, setUploadingThumb] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [libraryTab, setLibraryTab] = useState<'files' | 'all' | 'uploads' | 'saved'>('files');
+
+  const currentQueryKey = `${type}::${title.trim().toLowerCase()}::${year}`;
+  const isAutoPreviewFresh = Boolean(autoPreview && autoPreviewKey === currentQueryKey);
+  const effectiveStreamUrl =
+    type === 'series' ? seriesEpisodes[0]?.streamUrl?.trim() || streamUrl.trim() : streamUrl.trim();
+  const urlLangSignature = useMemo(
+    () => extractUrlLangSignature(effectiveStreamUrl),
+    [effectiveStreamUrl],
+  );
 
   // Identify existing canonical title matching Title + Release Year (or exact URL)
   const duplicateMatch = useMemo(() => {
@@ -99,6 +123,74 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         ? savedOnlyItems
         : allStorageItems;
 
+  // Automatically pre-fetch verified 16:9 poster & cast preview after Title + Year stop changing
+  useEffect(() => {
+    const cleanTitle = title.trim();
+    if (!user || cleanTitle.length < 2 || !Number.isInteger(year) || year < 1900 || year > 2100) {
+      return;
+    }
+    const queryKey = `${type}::${cleanTitle.toLowerCase()}::${year}`;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setFetchingMeta(true);
+      try {
+        const meta = await fetchAutoMetadata(
+          cleanTitle,
+          year,
+          type,
+          effectiveStreamUrl || undefined,
+          customLanguage.trim() || undefined,
+        );
+        if (cancelled) return;
+        setAutoPreview(meta);
+        setAutoPreviewKey(queryKey);
+        if (thumbnailChoiceMode === 'auto') {
+          setCustomThumbnailUrl('');
+        }
+      } catch {
+        // Silent background preview fallback; explicit button reports errors
+      } finally {
+        if (!cancelled) setFetchingMeta(false);
+      }
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // Trigger re-lookup only when identity or language hint changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, title, year, type, urlLangSignature, customLanguage, fetchAutoMetadata]);
+
+  const applyCandidateChoice = (candidate: AutoMetadataCandidate) => {
+    setThumbnailChoiceMode('auto');
+    setCustomThumbnailUrl('');
+    setAutoPreview((prev) => ({
+      ...(prev ?? {
+        title: title.trim() || candidate.title,
+        year,
+        type,
+      }),
+      title: candidate.title,
+      year: candidate.year,
+      type: candidate.type,
+      imdb: candidate.imdb,
+      duration: candidate.duration,
+      genre: candidate.genre,
+      language: candidate.language,
+      industry: candidate.industry,
+      description: candidate.description,
+      thumbnailUrl: candidate.thumbnailUrl,
+      thumbnailAspect: candidate.thumbnailAspect,
+      matchConfidence: 'verified',
+      matchedSource: candidate.source,
+      country: candidate.country,
+      cast: candidate.cast,
+      director: candidate.director,
+      candidates: prev?.candidates,
+    }));
+  };
+
   const handleAutoFill = async () => {
     if (!user) {
       openAuthModal('user');
@@ -108,19 +200,29 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       toast.error('Enter the movie or series name first.');
       return;
     }
+    const cleanTitle = title.trim();
+    const queryKey = `${type}::${cleanTitle.toLowerCase()}::${year}`;
     setFetchingMeta(true);
     try {
-      const effectiveUrl =
-        type === 'series' ? seriesEpisodes[0]?.streamUrl?.trim() || streamUrl.trim() : streamUrl.trim();
-      const meta = await fetchAutoMetadata(title.trim(), year, type, effectiveUrl || undefined);
+      const meta = await fetchAutoMetadata(
+        cleanTitle,
+        year,
+        type,
+        effectiveStreamUrl || undefined,
+        customLanguage.trim() || undefined,
+      );
       setAutoPreview(meta);
+      setAutoPreviewKey(queryKey);
+      setThumbnailChoiceMode('auto');
+      setCustomThumbnailUrl('');
       if (!customLanguage.trim() && meta.language) {
         setCustomLanguage(meta.language);
       }
-      if (!customThumbnailUrl.trim() && meta.thumbnailUrl) {
-        setCustomThumbnailUrl(meta.thumbnailUrl);
+      if (meta.matchConfidence === 'verified') {
+        toast.success('Matched verified movie details & 16:9 poster!');
+      } else {
+        toast.info('No exact poster match found — clean 16:9 Cinema Card ready!');
       }
-      toast.success('Auto-filled poster, IMDb rating, genres & synopsis!');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not auto-fetch metadata.');
     } finally {
@@ -132,18 +234,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (file.size > 3 * 1024 * 1024) {
-      toast.error('Image must be under 3 MB.');
-      return;
-    }
     setUploadingThumb(true);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read image'));
-        reader.readAsDataURL(file);
-      });
+      const normalized = await convertImageFileTo16x9DataUrl(file);
       const res = await fetch('/api/user/upload-thumbnail', {
         method: 'POST',
         credentials: 'include',
@@ -151,14 +244,19 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           'Content-Type': 'application/json',
           'X-Requested-With': 'StreamVault',
         },
-        body: JSON.stringify({ dataUrl }),
+        body: JSON.stringify({ dataUrl: normalized.dataUrl }),
       });
       const data = (await res.json()) as { thumbnailUrl?: string; error?: string };
       if (!res.ok || !data.thumbnailUrl) {
         throw new Error(data.error || 'Thumbnail upload failed.');
       }
+      setThumbnailChoiceMode('custom');
       setCustomThumbnailUrl(data.thumbnailUrl);
-      toast.success('Custom thumbnail uploaded to Telegram Vault');
+      toast.success(
+        normalized.adaptedTo16x9
+          ? `Converted to exact 16:9 (${normalized.outputWidth}x${normalized.outputHeight}) & saved`
+          : '16:9 custom thumbnail uploaded to Telegram Vault',
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to upload thumbnail');
     } finally {
@@ -173,10 +271,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       return;
     }
 
-    const primaryUrl =
-      type === 'series'
-        ? seriesEpisodes[0]?.streamUrl?.trim() || streamUrl.trim()
-        : streamUrl.trim();
+    const primaryUrl = effectiveStreamUrl;
 
     if (!title.trim()) {
       toast.error('Enter the movie or series name.');
@@ -187,6 +282,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       return;
     }
 
+    const activePreview = isAutoPreviewFresh ? autoPreview : null;
+
     const builtEpisodes: SeriesEpisode[] | undefined =
       type === 'series'
         ? seriesEpisodes
@@ -195,10 +292,19 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
               id: `s1-e${idx + 1}`,
               episodeNumber: idx + 1,
               title: ep.title.trim() || `Episode ${idx + 1}`,
-              duration: autoPreview?.duration || '45m',
+              duration: activePreview?.duration || '45m',
               streamUrl: ep.streamUrl.trim(),
             }))
         : undefined;
+
+    const resolvedThumbToSend =
+      thumbnailChoiceMode === 'none'
+        ? ''
+        : customThumbnailUrl.trim()
+          ? customThumbnailUrl.trim()
+          : activePreview
+            ? activePreview.thumbnailUrl
+            : undefined;
 
     setPublishing(true);
     try {
@@ -209,12 +315,12 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         streamUrl: primaryUrl,
         ...(activeFolderId ? { folderId: activeFolderId } : {}),
         ...(customLanguage.trim() ? { language: customLanguage.trim() } : {}),
-        ...(customThumbnailUrl.trim() ? { thumbnailUrl: customThumbnailUrl.trim() } : {}),
-        ...(autoPreview?.description ? { description: autoPreview.description } : {}),
-        ...(autoPreview?.genre ? { genre: autoPreview.genre } : {}),
-        ...(autoPreview?.imdb ? { imdb: autoPreview.imdb } : {}),
-        ...(autoPreview?.duration ? { duration: autoPreview.duration } : {}),
-        ...(autoPreview?.industry ? { industry: autoPreview.industry } : {}),
+        ...(resolvedThumbToSend !== undefined ? { thumbnailUrl: resolvedThumbToSend } : {}),
+        ...(activePreview?.description ? { description: activePreview.description } : {}),
+        ...(activePreview?.genre ? { genre: activePreview.genre } : {}),
+        ...(activePreview?.imdb ? { imdb: activePreview.imdb } : {}),
+        ...(activePreview?.duration ? { duration: activePreview.duration } : {}),
+        ...(activePreview?.industry ? { industry: activePreview.industry } : {}),
         ...(builtEpisodes && builtEpisodes.length > 0
           ? {
               seasons: [
@@ -236,7 +342,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setSeriesEpisodes([{ title: 'Episode 1', streamUrl: '' }]);
       setCustomLanguage('');
       setCustomThumbnailUrl('');
+      setThumbnailChoiceMode('auto');
       setAutoPreview(null);
+      setAutoPreviewKey('');
       setShowCustomize(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to publish to My Storage.');
@@ -553,23 +661,118 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
             </div>
           )}
 
-          {/* Auto-Filled Metadata Preview Card */}
-          {autoPreview && (
-            <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 flex items-start gap-3.5">
-              <div className="w-24 aspect-video rounded-lg overflow-hidden border border-zinc-800 shrink-0 bg-zinc-900">
-                <MediaThumbnail
-                  src={customThumbnailUrl || autoPreview.thumbnailUrl}
-                  alt={autoPreview.title}
-                  title={autoPreview.title}
-                />
+          {/* Live Auto-Filled 16:9 Match Verification Card */}
+          {isAutoPreviewFresh && autoPreview && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 sm:p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row items-start gap-3.5">
+                <div className="w-full sm:w-44 aspect-video rounded-lg overflow-hidden border border-zinc-800 shrink-0 bg-zinc-900">
+                  <MediaThumbnail
+                    src={
+                      thumbnailChoiceMode === 'none'
+                        ? ''
+                        : customThumbnailUrl || autoPreview.thumbnailUrl
+                    }
+                    alt={autoPreview.title}
+                    title={title.trim() || autoPreview.title}
+                    year={year}
+                    mediaType={type}
+                    language={customLanguage.trim() || autoPreview.language}
+                  />
+                </div>
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide border ${
+                        thumbnailChoiceMode === 'none' || autoPreview.matchConfidence !== 'verified'
+                          ? 'bg-zinc-900 border-zinc-700 text-zinc-300'
+                          : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                      }`}
+                    >
+                      {thumbnailChoiceMode === 'none'
+                        ? 'Clean 16:9 Cinema Card'
+                        : autoPreview.matchConfidence === 'verified'
+                          ? autoPreview.thumbnailAspect === '16:9'
+                            ? 'Verified 16:9 Match'
+                            : 'Verified Smart 16:9 Frame'
+                          : 'Safe 16:9 Cinema Card'}
+                    </span>
+                    {autoPreview.country && (
+                      <span className="text-[11px] text-zinc-400">{autoPreview.country}</span>
+                    )}
+                    {fetchingMeta && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-400" />
+                    )}
+                  </div>
+
+                  <p className="text-sm font-semibold text-white truncate">
+                    {autoPreview.title} · {autoPreview.year} · IMDb {autoPreview.imdb.toFixed(1)} ·{' '}
+                    {autoPreview.duration}
+                  </p>
+                  {(autoPreview.cast?.length || autoPreview.director) && (
+                    <p className="text-[11px] text-zinc-300 truncate">
+                      {autoPreview.cast && autoPreview.cast.length > 0
+                        ? `Cast: ${autoPreview.cast.join(', ')}`
+                        : ''}
+                      {autoPreview.cast?.length && autoPreview.director ? ' · ' : ''}
+                      {autoPreview.director ? `Director: ${autoPreview.director}` : ''}
+                    </p>
+                  )}
+                  <p className="text-xs text-zinc-400 line-clamp-2">{autoPreview.description}</p>
+                </div>
               </div>
-              <div className="min-w-0 flex-1 space-y-1">
-                <p className="text-xs font-semibold text-emerald-400">Auto-Detected Details Ready</p>
-                <p className="text-sm font-semibold text-white truncate">
-                  {autoPreview.title} · {autoPreview.year} · IMDb {autoPreview.imdb.toFixed(1)} ·{' '}
-                  {autoPreview.duration}
-                </p>
-                <p className="text-xs text-zinc-400 line-clamp-2">{autoPreview.description}</p>
+
+              {/* Exact Same-Year Match Switcher & Safe No-Poster Option */}
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-zinc-900">
+                {autoPreview.candidates && autoPreview.candidates.length > 1 && (
+                  <>
+                    <span className="text-[11px] text-zinc-400 mr-1">Switch match:</span>
+                    {autoPreview.candidates.map((cand) => {
+                      const isSelected =
+                        thumbnailChoiceMode === 'auto' &&
+                        cand.thumbnailUrl === autoPreview.thumbnailUrl &&
+                        cand.description === autoPreview.description;
+                      return (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onClick={() => applyCandidateChoice(cand)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-[#E50914]/15 border-[#E50914] text-white font-semibold'
+                              : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          {cand.title}
+                          {cand.country ? ` · ${cand.country.split(',')[0]}` : ''}
+                          {cand.cast?.[0] ? ` (${cand.cast[0]})` : ''}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+
+                {thumbnailChoiceMode !== 'none' &&
+                  (customThumbnailUrl || autoPreview.thumbnailUrl) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThumbnailChoiceMode('none');
+                        setCustomThumbnailUrl('');
+                      }}
+                      className="px-2.5 py-1 rounded-md text-[11px] bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-zinc-200 cursor-pointer ml-auto"
+                    >
+                      Wrong image? Use 16:9 Cinema Card instead
+                    </button>
+                  )}
+                {thumbnailChoiceMode === 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => setThumbnailChoiceMode('auto')}
+                    className="px-2.5 py-1 rounded-md text-[11px] bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 cursor-pointer ml-auto"
+                  >
+                    Restore Auto Poster
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -630,8 +833,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       id="user-thumb-input"
                       type="text"
                       value={customThumbnailUrl}
-                      onChange={(e) => setCustomThumbnailUrl(e.target.value)}
-                      placeholder="https://... (auto-fetched if left blank)"
+                      onChange={(e) => {
+                        setCustomThumbnailUrl(e.target.value);
+                        setThumbnailChoiceMode(e.target.value.trim() ? 'custom' : 'auto');
+                      }}
+                      placeholder="https://... (auto-fetched 16:9 if blank)"
                       className="flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
                     />
                     <label className="min-h-9 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0">
@@ -746,7 +952,14 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     onClick={() => playCatalogItem(item)}
                     className="relative aspect-video bg-zinc-950 cursor-pointer overflow-hidden"
                   >
-                    <MediaThumbnail src={item.thumbnailUrl} alt={item.title} title={item.title} />
+                    <MediaThumbnail
+                      src={item.thumbnailUrl}
+                      alt={item.title}
+                      title={item.title}
+                      year={item.year}
+                      mediaType={item.type}
+                      language={item.language}
+                    />
                     <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
                       <span
                         className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide ${
