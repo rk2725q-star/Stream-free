@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Eye,
   Layers,
+  Loader2,
   Play,
   Plus,
   RefreshCw,
@@ -74,6 +75,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   const [repairInput, setRepairInput] = useState('');
   const [repairBusy, setRepairBusy] = useState(false);
   const [reportNotice, setReportNotice] = useState<string | null>(null);
+  const [downloadingTorrentBusy, setDownloadingTorrentBusy] = useState(false);
 
   const content = useMemo(
     () =>
@@ -570,12 +572,97 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                   })()}`}
                   target="_blank"
                   rel="noreferrer"
+                  onClick={(e) => {
+                    const isTorrentLike =
+                      effectiveProbe?.kind === 'seedr_downloading' ||
+                      effectiveProbe?.kind === 'seedr_unconfigured' ||
+                      /^magnet:/i.test(resolvedStreamUrl) ||
+                      /\.torrent(\?|$)|attachment\.php/i.test(resolvedStreamUrl);
+                    if (!isTorrentLike) return;
+                    e.preventDefault();
+                    if (effectiveProbe?.kind === 'seedr_unconfigured') {
+                      startBrowserLandscape();
+                      toast.info('Connect your free Seedr Cloud in the player to download or stream.');
+                      return;
+                    }
+                    if (downloadingTorrentBusy) return;
+                    const p = new URLSearchParams();
+                    if (activeEpisode) p.set('ep', activeEpisode.id);
+                    if (activeMirrorId) p.set('mirror', activeMirrorId);
+                    const q = p.toString();
+                    const downloadHref = `/api/download/${encodeURIComponent(content.id)}${q ? `?${q}` : ''}`;
+                    void (async () => {
+                      setDownloadingTorrentBusy(true);
+                      const toastId = toast.loading('Preparing Seedr Cloud download...');
+                      try {
+                        for (let attempt = 0; attempt < 20; attempt++) {
+                          const qs = new URLSearchParams({ contentId: content.id });
+                          if (activeEpisode) qs.set('ep', activeEpisode.id);
+                          if (effectiveProbe?.kind === 'seedr_downloading') {
+                            if (effectiveProbe.folderId) qs.set('folderId', String(effectiveProbe.folderId));
+                            if (effectiveProbe.torrentId) qs.set('torrentId', String(effectiveProbe.torrentId));
+                            if (effectiveProbe.targetName) qs.set('targetName', effectiveProbe.targetName);
+                          }
+                          const res = await fetch(`/api/torrent/status?${qs.toString()}`, {
+                            credentials: 'include',
+                          });
+                          const statusData = (await res.json()) as {
+                            status?: string;
+                            progress?: number;
+                            streamUrl?: string;
+                            message?: string;
+                          };
+                          if (statusData.status === 'ready' && statusData.streamUrl) {
+                            clearProbeCacheForContent(content.id);
+                            setStreamProbe({
+                              kind: /\.m3u8(\?|$)/i.test(statusData.streamUrl) ? 'hls' : 'video',
+                              directUrl: statusData.streamUrl,
+                              proxyUrl: `/api/stream-proxy/${encodeURIComponent(content.id)}${q ? `?${q}` : ''}`,
+                            });
+                            toast.success('Download ready — starting now!', { id: toastId });
+                            window.open(downloadHref, '_blank', 'noopener,noreferrer');
+                            return;
+                          }
+                          if (statusData.status === 'unconfigured') {
+                            toast.error('Connect Seedr Cloud in player or Admin Console first.', {
+                              id: toastId,
+                            });
+                            startBrowserLandscape();
+                            return;
+                          }
+                          if (statusData.status === 'error') {
+                            toast.error(statusData.message || 'Seedr torrent conversion failed.', {
+                              id: toastId,
+                            });
+                            return;
+                          }
+                          const pct =
+                            typeof statusData.progress === 'number'
+                              ? ` (${Math.round(statusData.progress)}%)`
+                              : '';
+                          toast.loading(`Converting torrent in Seedr Cloud${pct}...`, { id: toastId });
+                          await new Promise((r) => setTimeout(r, 2500));
+                        }
+                        toast.info('Still converting in Seedr Cloud — try Download again shortly.', {
+                          id: toastId,
+                        });
+                      } finally {
+                        setDownloadingTorrentBusy(false);
+                      }
+                    })();
+                  }}
                   className="w-full min-h-11 py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
-                  <Download className="w-4 h-4 text-emerald-400" />
-                  {activeEpisode
-                    ? `Download Ep ${activeEpisode.episodeNumber} Direct`
-                    : 'Download Movie Direct'}
+                  {downloadingTorrentBusy ? (
+                    <Loader2 className="w-4 h-4 text-emerald-400 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4 text-emerald-400" />
+                  )}
+                  {downloadingTorrentBusy
+                    ? 'Preparing Torrent Download...'
+                    : activeEpisode
+                      ? `Download Ep ${activeEpisode.episodeNumber} Direct`
+                      : 'Download Movie Direct'}
                 </a>
               )}
 

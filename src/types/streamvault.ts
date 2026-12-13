@@ -44,7 +44,22 @@ export type StreamProbeResult =
       audioTracks?: StreamAudioTrack[];
     }
   | { kind: 'embed'; embedUrl: string; directUrl?: string }
-  | { kind: 'webpage'; pageUrl: string; directUrl?: string };
+  | { kind: 'webpage'; pageUrl: string; directUrl?: string }
+  | {
+      kind: 'seedr_downloading';
+      progress: number;
+      torrentId?: number;
+      folderId?: number;
+      targetName?: string;
+      message?: string;
+      directUrl?: string;
+    }
+  | {
+      kind: 'seedr_unconfigured';
+      magnetUri: string;
+      message?: string;
+      directUrl?: string;
+    };
 
 export interface BackupStreamSource {
   id: string;

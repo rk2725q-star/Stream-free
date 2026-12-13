@@ -356,7 +356,9 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           const res = await fetch(`/api/stream-probe/${encodeURIComponent(content.id)}${epQuery}`);
           if (!res.ok) throw new Error('Probe failed');
           const data = (await res.json()) as StreamProbeResult;
-          probeCacheRef.current.set(key, data);
+          if (data.kind !== 'seedr_downloading' && data.kind !== 'seedr_unconfigured') {
+            probeCacheRef.current.set(key, data);
+          }
           return data;
         } catch {
           const isHls = /\.m3u8(\?.*)?$/i.test(targetStreamUrl);
@@ -455,6 +457,54 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       }
 
       const data = await prefetchProbe(content, ep);
+      if (data.kind === 'seedr_unconfigured') {
+        toast.error(
+          data.message ||
+            'Connect Seedr Cloud (Admin Console or 1-Click in My Storage) to stream torrent/magnet links in VLC.',
+        );
+        return;
+      }
+      if (data.kind === 'seedr_downloading') {
+        const toastId = toast.loading(
+          `Seedr Cloud converting torrent (${data.progress}%) — opening VLC when ready...`,
+        );
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          await new Promise((r) => setTimeout(r, 2500));
+          const qs = new URLSearchParams({ contentId: content.id });
+          if (data.folderId) qs.set('folderId', String(data.folderId));
+          if (data.torrentId) qs.set('torrentId', String(data.torrentId));
+          if (data.targetName) qs.set('targetName', data.targetName);
+          try {
+            const stRes = await fetch(`/api/torrent/status?${qs.toString()}`, {
+              credentials: 'include',
+            });
+            if (!stRes.ok) continue;
+            const st = (await stRes.json()) as {
+              status?: 'ready' | 'downloading' | 'error';
+              streamUrl?: string;
+              progress?: number;
+            };
+            if (st.status === 'ready' && st.streamUrl) {
+              toast.dismiss(toastId);
+              clearProbeCacheForContent(content.id);
+              triggerImmediateVlc(st.streamUrl, defaultProxy);
+              return;
+            }
+            if (typeof st.progress === 'number') {
+              toast.loading(
+                `Seedr Cloud converting torrent (${st.progress}%) — opening VLC when ready...`,
+                { id: toastId },
+              );
+            }
+          } catch {
+            // Continue polling
+          }
+        }
+        toast.dismiss(toastId);
+        toast.info('Seedr is still downloading this large torrent — retry Open in VLC in a few seconds.');
+        return;
+      }
+
       const direct = normalizeAbsoluteStreamUrl(('directUrl' in data && data.directUrl) || fallbackUrl);
       const resolvedProxy = ('proxyUrl' in data && data.proxyUrl) || defaultProxy;
       if (!/^https?:\/\//i.test(direct)) {
@@ -482,7 +532,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       setPendingVlcPrompt(promptPayload);
       window.location.href = uri;
     },
-    [prefetchProbe, recordPlayView],
+    [clearProbeCacheForContent, prefetchProbe, recordPlayView],
   );
 
   const requestPlay = useCallback(

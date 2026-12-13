@@ -84,7 +84,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     removePrivateStorageItem,
   } = useAuth();
   const { items, fetchAutoMetadata, publishUserContent, deleteUserUpload } = useCatalog();
-  const { prefetchProbe, requestPlay } = usePlayback();
+  const { prefetchProbe, requestPlay, triggerVlcUri } = usePlayback();
 
   const [type, setType] = useState<ContentType>('movie');
   const [title, setTitle] = useState('');
@@ -105,6 +105,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [detectedSizeBytes, setDetectedSizeBytes] = useState<number | undefined>(undefined);
   const [sourceMagnet, setSourceMagnet] = useState<string | undefined>(undefined);
   const [torrentNotice, setTorrentNotice] = useState<TorrentResolveNotice | null>(null);
+  const [seedrPairBusy, setSeedrPairBusy] = useState(false);
+  const [seedrUserCode, setSeedrUserCode] = useState('');
+  const [seedrDeviceCode, setSeedrDeviceCode] = useState('');
+  const [seedrVerifyUrl, setSeedrVerifyUrl] = useState('https://www.seedr.cc/devices');
+  const lastTorrentFileRef = React.useRef<{ base64: string; name: string } | null>(null);
   const [customThumbnailUrl, setCustomThumbnailUrl] = useState('');
   const [thumbnailChoiceMode, setThumbnailChoiceMode] = useState<'auto' | 'custom' | 'none'>('auto');
   const [autoPreview, setAutoPreview] = useState<AutoMetadataSuggestion | null>(null);
@@ -302,7 +307,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     setPrintChoice('auto');
     setUrlDetectedPrint('unknown');
     setPrintVerifyHighlight(false);
-    setDetectedSizeBytes(undefined);
+    // Preserve Seedr/torrent size when converting magnet:? into Seedr ff_get CDN URL
+    if (!/seedr\.cc\/ff_get\//i.test(effectiveStreamUrl)) {
+      setDetectedSizeBytes(undefined);
+    }
   }, [effectiveStreamUrl]);
 
   const inspectOrResolveInput = async (rawValue: string) => {
@@ -369,6 +377,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         reader.onerror = () => reject(new Error('Failed to read .torrent file'));
         reader.readAsDataURL(file);
       });
+      lastTorrentFileRef.current = { base64: dataUrl, name: file.name };
       const res = await fetch('/api/torrent/resolve', {
         method: 'POST',
         credentials: 'include',
@@ -694,6 +703,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setPrintVerifyHighlight(false);
       setDetectedSizeBytes(undefined);
       setSourceMagnet(undefined);
+      lastTorrentFileRef.current = null;
       setTorrentNotice(null);
       setCustomThumbnailUrl('');
       setThumbnailChoiceMode('auto');
@@ -1128,8 +1138,112 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       />
                     </div>
                   )}
+                  {torrentNotice.status === 'unconfigured' && user && (
+                    <div className="space-y-2 pt-1">
+                      {!seedrUserCode ? (
+                        <button
+                          type="button"
+                          disabled={seedrPairBusy}
+                          onClick={async () => {
+                            setSeedrPairBusy(true);
+                            try {
+                              const r = await fetch('/api/user/seedr/device/start', {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'StreamVault' },
+                              });
+                              const d = (await r.json()) as {
+                                deviceCode?: string;
+                                userCode?: string;
+                                verificationUrl?: string;
+                                error?: string;
+                              };
+                              if (!r.ok || !d.deviceCode || !d.userCode) {
+                                throw new Error(d.error || 'Could not start Seedr pairing');
+                              }
+                              setSeedrDeviceCode(d.deviceCode);
+                              setSeedrUserCode(d.userCode);
+                              setSeedrVerifyUrl(d.verificationUrl || 'https://www.seedr.cc/devices');
+                            } catch (err) {
+                              toast.error(err instanceof Error ? err.message : 'Seedr pairing failed');
+                            } finally {
+                              setSeedrPairBusy(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {seedrPairBusy ? 'Generating Code...' : '1-Click Connect Free Seedr Cloud'}
+                        </button>
+                      ) : (
+                        <div className="rounded-lg border border-zinc-700 bg-zinc-950/90 p-2.5 flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] text-zinc-200">
+                            Open{' '}
+                            <a
+                              href={seedrVerifyUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-amber-300 underline font-semibold"
+                            >
+                              seedr.cc/devices
+                            </a>{' '}
+                            &amp; enter <strong className="font-mono text-sm text-white">{seedrUserCode}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={seedrPairBusy}
+                            onClick={async () => {
+                              setSeedrPairBusy(true);
+                              try {
+                                const r = await fetch('/api/user/seedr/device/poll', {
+                                  method: 'POST',
+                                  credentials: 'include',
+                                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'StreamVault' },
+                                  body: JSON.stringify({ deviceCode: seedrDeviceCode }),
+                                });
+                                const d = (await r.json()) as { authorized?: boolean; error?: string };
+                                if (!d.authorized) {
+                                  toast.info(d.error || 'Waiting for code approval on seedr.cc/devices...');
+                                  return;
+                                }
+                                setSeedrUserCode('');
+                                toast.success('Seedr Cloud linked! Converting your torrent now...');
+                                if (lastTorrentFileRef.current) {
+                                  const res2 = await fetch('/api/torrent/resolve', {
+                                    method: 'POST',
+                                    credentials: 'include',
+                                    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'StreamVault' },
+                                    body: JSON.stringify({
+                                      torrentBase64: lastTorrentFileRef.current.base64,
+                                      fileName: lastTorrentFileRef.current.name,
+                                    }),
+                                  });
+                                  const d2 = await res2.json();
+                                  if (res2.ok) applyResolvedTorrentResponse(d2);
+                                } else if (torrentNotice.magnetUri) {
+                                  await inspectOrResolveInput(torrentNotice.magnetUri);
+                                }
+                              } finally {
+                                setSeedrPairBusy(false);
+                              }
+                            }}
+                            className="px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs cursor-pointer ml-auto"
+                          >
+                            {seedrPairBusy ? 'Checking...' : '2. Verify & Convert Torrent'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {torrentNotice.status === 'ready' && torrentNotice.streamUrl && (
                     <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => triggerVlcUri(torrentNotice.streamUrl!, title.trim() || torrentNotice.fileName)}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Play in VLC
+                      </button>
                       <a
                         href={torrentNotice.streamUrl}
                         download={torrentNotice.fileName || 'video'}
@@ -1141,7 +1255,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         Download Directly
                       </a>
                       <span className="text-[11px] text-emerald-300/90">
-                        Or click &ldquo;Publish to My Storage &amp; Site&rdquo; below to stream online anytime.
+                        Or click &ldquo;Publish to My Storage &amp; Site&rdquo; below to watch in Browser!
                       </span>
                     </div>
                   )}

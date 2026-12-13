@@ -67,26 +67,28 @@ export interface SeedrKvStore {
 export class SeedrCloudClient {
   private kv: SeedrKvStore;
   private cachedToken: SeedrTokenState | null = null;
-  private loadedFromKv = false;
+  private lastKvTryAt = 0;
 
   constructor(kv: SeedrKvStore) {
     this.kv = kv;
   }
 
   private async loadToken(): Promise<SeedrTokenState | null> {
-    if (this.cachedToken && this.cachedToken.accessToken) {
+    if (this.cachedToken && (this.cachedToken.accessToken || this.cachedToken.refreshToken)) {
       return this.cachedToken;
     }
-    if (!this.loadedFromKv && this.kv.isReady()) {
-      this.loadedFromKv = true;
+    if (this.kv.isReady() && Date.now() - this.lastKvTryAt > 2000) {
+      this.lastKvTryAt = Date.now();
       try {
         const res = await this.kv.kvGet<SeedrTokenState>(SEEDR_KV_KEY);
-        if (res.data && typeof res.data.accessToken === 'string') {
+        if (res.error) {
+          this.lastKvTryAt = 0; // Retry next request on transient KV failure
+        } else if (res.data && (typeof res.data.accessToken === 'string' || typeof res.data.refreshToken === 'string')) {
           this.cachedToken = res.data;
           return this.cachedToken;
         }
       } catch {
-        // Ignore transient KV error
+        this.lastKvTryAt = 0;
       }
     }
 
@@ -100,7 +102,7 @@ export class SeedrCloudClient {
 
   private async saveToken(token: SeedrTokenState): Promise<void> {
     this.cachedToken = token;
-    this.loadedFromKv = true;
+    this.lastKvTryAt = Date.now();
     if (this.kv.isReady()) {
       await this.kv.kvPut(SEEDR_KV_KEY, token).catch(() => undefined);
     }
@@ -108,7 +110,7 @@ export class SeedrCloudClient {
 
   public async clearAuth(): Promise<void> {
     this.cachedToken = null;
-    this.loadedFromKv = true;
+    this.lastKvTryAt = Date.now();
     if (this.kv.isReady()) {
       await this.kv.kvPut(SEEDR_KV_KEY, null).catch(() => undefined);
     }
@@ -365,7 +367,7 @@ export class SeedrCloudClient {
     targetName: string,
   ): { id: number; name: string; size?: number } | null {
     const folders = Array.isArray(root.folders) ? root.folders : [];
-    if (folders.length === 0 || !targetName.trim()) return null;
+    if (folders.length === 0) return null;
     const normTarget = normalizeTitleForMatch(targetName);
     const words = normTarget.split(' ').filter((w) => w.length >= 2);
 
@@ -375,14 +377,14 @@ export class SeedrCloudClient {
     for (const f of folders) {
       if (typeof f.id !== 'number' || !f.name) continue;
       const normF = normalizeTitleForMatch(f.name);
-      if (normF === normTarget || normF.includes(normTarget) || normTarget.includes(normF)) {
+      if (normTarget && (normF === normTarget || normF.includes(normTarget) || normTarget.includes(normF))) {
         return { id: f.id, name: f.name, size: f.size };
       }
       if (words.length > 0) {
         const fWords = new Set(normF.split(' '));
         const overlap = words.filter((w) => fWords.has(w)).length;
         const score = overlap / Math.max(1, words.length);
-        if (score >= 0.75 && overlap > bestOverlap) {
+        if (score >= 0.5 && overlap > bestOverlap) {
           bestOverlap = overlap;
           best = { id: f.id, name: f.name, size: f.size };
         }
@@ -428,13 +430,21 @@ export class SeedrCloudClient {
       }
     }
 
-    const active = (root.torrents || []).find(
-      (t) =>
-        (params.torrentId && t.id === params.torrentId) ||
-        (params.targetName &&
-          t.name &&
-          normalizeTitleForMatch(t.name) === normalizeTitleForMatch(params.targetName)),
-    );
+    const normTarget = params.targetName ? normalizeTitleForMatch(params.targetName) : '';
+    const targetWords = normTarget.split(' ').filter((w) => w.length >= 2);
+    const torrents = Array.isArray(root.torrents) ? root.torrents : [];
+    const active =
+      torrents.find((t) => params.torrentId && t.id === params.torrentId) ||
+      torrents.find((t) => {
+        if (!t.name || !normTarget) return false;
+        const normT = normalizeTitleForMatch(t.name);
+        if (normT === normTarget || normT.includes(normTarget) || normTarget.includes(normT)) return true;
+        if (targetWords.length === 0) return false;
+        const tWords = new Set(normT.split(' '));
+        const hits = targetWords.filter((w) => tWords.has(w)).length;
+        return hits / targetWords.length >= 0.5;
+      }) ||
+      (torrents.length === 1 ? torrents[0] : undefined);
 
     if (active) {
       const progressNum = Math.min(99, Math.max(0, Math.round(Number(active.progress || 0))));
@@ -447,10 +457,30 @@ export class SeedrCloudClient {
       };
     }
 
+    // Check most recently updated folder if torrent finished right between folder & torrent polls
+    const recentFolder = [...(root.folders || [])]
+      .filter((f) => typeof f.id === 'number')
+      .sort((a, b) => (Date.parse(b.last_update || '') || 0) - (Date.parse(a.last_update || '') || 0))[0];
+    if (recentFolder?.id && Date.now() - (Date.parse(recentFolder.last_update || '') || 0) < 180_000) {
+      const picked = await this.pickBestVideoFileInFolder(recentFolder.id);
+      if (picked) {
+        const direct = await this.fetchDirectStreamUrl(picked.folderFileId);
+        return {
+          status: 'ready',
+          streamUrl: direct.url,
+          fileName: picked.name,
+          sizeBytes: picked.size,
+          folderId: recentFolder.id,
+        };
+      }
+    }
+
     return {
       status: 'downloading',
-      progress: 100,
-      message: 'Finalizing files in Seedr Cloud...',
+      torrentId: params.torrentId,
+      progress: 5,
+      fileName: params.targetName,
+      message: 'Fetching torrent peers in Seedr Cloud...',
     };
   }
 

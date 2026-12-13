@@ -204,6 +204,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [probing, setProbing] = useState(preloadedProbe ? false : true);
   const [useProxySource, setUseProxySource] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [seedrLinkBusy, setSeedrLinkBusy] = useState(false);
+  const [seedrDeviceCode, setSeedrDeviceCode] = useState<string | null>(null);
+  const [seedrUserCode, setSeedrUserCode] = useState<string | null>(null);
+  const [seedrVerifyUrl, setSeedrVerifyUrl] = useState('https://www.seedr.cc/devices');
+  const [seedrPairMsg, setSeedrPairMsg] = useState<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(false);
@@ -439,12 +444,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   }, [isExpanded]);
 
   useEffect(() => {
-    if (preloadedProbe) {
+    if (preloadedProbe && retryNonce === 0) {
       setProbe(preloadedProbe);
       setProbing(false);
       setUseProxySource(preloadedProbe.kind === 'hls');
     }
-  }, [preloadedProbe]);
+  }, [preloadedProbe, retryNonce]);
 
   useEffect(() => {
     setNextEpDismissed(false);
@@ -454,7 +459,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setAudioTracks([]);
     setSubtitleTracks([]);
 
-    if (preloadedProbe || probingExternal) {
+    if ((preloadedProbe && retryNonce === 0) || probingExternal) {
       setProbing(probingExternal);
       return;
     }
@@ -499,6 +504,84 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     };
   }, [content.id, effectiveStreamUrl, epQuery, preloadedProbe, probingExternal, retryNonce]);
 
+  const seedrDownloadingProbe = probe?.kind === 'seedr_downloading' ? probe : null;
+
+  useEffect(() => {
+    if (!seedrDownloadingProbe) return;
+    let cancelled = false;
+    const pollTorrent = async () => {
+      try {
+        const qs = new URLSearchParams({ contentId: content.id });
+        if (episode?.id) qs.set('ep', episode.id);
+        if (seedrDownloadingProbe.folderId) qs.set('folderId', String(seedrDownloadingProbe.folderId));
+        if (seedrDownloadingProbe.torrentId) qs.set('torrentId', String(seedrDownloadingProbe.torrentId));
+        if (seedrDownloadingProbe.targetName) qs.set('targetName', seedrDownloadingProbe.targetName);
+        const res = await fetch(`/api/torrent/status?${qs.toString()}`, {
+          credentials: 'include',
+        });
+        const data = (await res.json()) as {
+          status?: string;
+          progress?: number;
+          streamUrl?: string;
+          message?: string;
+        };
+        if (cancelled) return;
+        if (data.status === 'ready' && data.streamUrl) {
+          toast.success('Seedr Cloud stream ready — playing now!');
+          setProbe({
+            kind: /\.m3u8(\?|$)/i.test(data.streamUrl) ? 'hls' : 'video',
+            directUrl: data.streamUrl,
+            proxyUrl: `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`,
+          });
+          setRetryNonce((n) => n + 1);
+          return;
+        }
+        if (data.status === 'unconfigured') {
+          setProbe({
+            kind: 'seedr_unconfigured',
+            magnetUri: effectiveStreamUrl,
+            message: data.message,
+          });
+          return;
+        }
+        if (data.status === 'error') {
+          setStreamError(data.message || 'Seedr Cloud conversion failed. Try VLC or repair link.');
+          return;
+        }
+        setProbe((prev) =>
+          prev?.kind === 'seedr_downloading'
+            ? {
+                ...prev,
+                progress:
+                  typeof data.progress === 'number'
+                    ? Math.max(prev.progress, data.progress)
+                    : prev.progress,
+                message: data.message || prev.message,
+              }
+            : prev,
+        );
+      } catch {
+        // Keep polling on transient network errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void pollTorrent();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    content.id,
+    effectiveStreamUrl,
+    epQuery,
+    episode?.id,
+    seedrDownloadingProbe?.folderId,
+    seedrDownloadingProbe?.targetName,
+    seedrDownloadingProbe?.torrentId,
+    Boolean(seedrDownloadingProbe),
+  ]);
+
   useEffect(() => {
     if (probe?.kind === 'embed' && !startedRef.current) {
       startedRef.current = true;
@@ -508,7 +591,14 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
 
   useEffect(() => {
     if (probing || !probe) return;
-    if (probe.kind === 'embed' || probe.kind === 'webpage') return;
+    if (
+      probe.kind === 'embed' ||
+      probe.kind === 'webpage' ||
+      probe.kind === 'seedr_downloading' ||
+      probe.kind === 'seedr_unconfigured'
+    ) {
+      return;
+    }
 
     const video = videoRef.current;
     if (!video) return;
@@ -786,7 +876,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (probe?.kind === 'embed' || probe?.kind === 'webpage') {
+      if (
+        probe?.kind === 'embed' ||
+        probe?.kind === 'webpage' ||
+        probe?.kind === 'seedr_downloading' ||
+        probe?.kind === 'seedr_unconfigured'
+      ) {
         if (e.key === 'Escape' && isExpanded) void exitLandscapeFullscreen(false);
         return;
       }
@@ -1207,6 +1302,217 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             sandbox="allow-scripts allow-same-origin allow-presentation allow-forms"
             className="w-full h-full border-0 bg-black"
           />
+        </div>
+      </div>
+    );
+  }
+
+  const startUserSeedrPairing = async () => {
+    setSeedrLinkBusy(true);
+    setSeedrPairMsg(null);
+    try {
+      const res = await fetch('/api/user/seedr/device/start', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'StreamVault' },
+      });
+      const data = (await res.json()) as {
+        deviceCode?: string;
+        userCode?: string;
+        verificationUrl?: string;
+        error?: string;
+      };
+      if (res.status === 401) {
+        setSeedrPairMsg('Sign in first (top menu) to link your free Seedr Cloud account.');
+        toast.info('Please sign in first to link your free Seedr Cloud account.');
+        return;
+      }
+      if (!res.ok || !data.deviceCode || !data.userCode) {
+        throw new Error(data.error || 'Could not start Seedr pairing');
+      }
+      setSeedrDeviceCode(data.deviceCode);
+      setSeedrUserCode(data.userCode);
+      setSeedrVerifyUrl(data.verificationUrl || 'https://www.seedr.cc/devices');
+      setSeedrPairMsg(
+        `Enter code ${data.userCode} at seedr.cc/devices, then tap "Verify & Play".`,
+      );
+    } catch (err) {
+      setSeedrPairMsg(err instanceof Error ? err.message : 'Seedr pairing failed');
+    } finally {
+      setSeedrLinkBusy(false);
+    }
+  };
+
+  const pollUserSeedrPairing = async () => {
+    if (!seedrDeviceCode) return;
+    setSeedrLinkBusy(true);
+    setSeedrPairMsg(null);
+    try {
+      const res = await fetch('/api/user/seedr/device/poll', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ deviceCode: seedrDeviceCode }),
+      });
+      const data = (await res.json()) as {
+        connected?: boolean;
+        pending?: boolean;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Could not verify Seedr code');
+      if (data.connected) {
+        setSeedrDeviceCode(null);
+        setSeedrUserCode(null);
+        setSeedrPairMsg(null);
+        toast.success('Seedr Cloud linked! Converting torrent now...');
+        setRetryNonce((n) => n + 1);
+      } else {
+        setSeedrPairMsg('Still waiting — submit the code on seedr.cc/devices first, then tap Verify.');
+      }
+    } catch (err) {
+      setSeedrPairMsg(err instanceof Error ? err.message : 'Verification failed');
+    } finally {
+      setSeedrLinkBusy(false);
+    }
+  };
+
+  if (probe?.kind === 'seedr_downloading') {
+    const pct = Math.max(4, Math.min(99, Math.round(probe.progress || 0)));
+    return (
+      <div className="relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-800 shadow-2xl flex flex-col items-center justify-center p-6 text-center gap-4">
+        <img
+          src={content.thumbnailUrl}
+          alt=""
+          className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm pointer-events-none"
+        />
+        {isExpanded && (
+          <button
+            type="button"
+            onClick={() => void exitLandscapeFullscreen(false)}
+            className="absolute top-3 right-3 z-20 min-h-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+            Exit
+          </button>
+        )}
+        <div className="relative z-10 w-full max-w-md space-y-3 bg-black/60 backdrop-blur-md border border-zinc-800 rounded-xl p-5">
+          <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-400">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Seedr Cloud Torrent Conversion · {pct}%
+          </div>
+          <p className="text-xs sm:text-sm text-zinc-200">
+            {probe.message || 'Converting torrent in Seedr Cloud — playback starts automatically once ready.'}
+          </p>
+          <div className="w-full h-2 rounded-full bg-zinc-800 overflow-hidden">
+            <div
+              className="h-full bg-[#E50914] transition-all duration-500"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            {onOpenVlc && (
+              <button
+                type="button"
+                onClick={onOpenVlc}
+                className="min-h-10 px-4 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                Queue VLC Auto-Launch
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="min-h-10 px-3.5 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 text-xs font-medium cursor-pointer"
+            >
+              Check Now
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (probe?.kind === 'seedr_unconfigured') {
+    return (
+      <div className="relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-800 shadow-2xl flex flex-col items-center justify-center p-6 text-center gap-4">
+        <img
+          src={content.thumbnailUrl}
+          alt=""
+          className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm pointer-events-none"
+        />
+        {isExpanded && (
+          <button
+            type="button"
+            onClick={() => void exitLandscapeFullscreen(false)}
+            className="absolute top-3 right-3 z-20 min-h-10 px-3 py-1.5 rounded-lg bg-black/80 border border-zinc-700 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+            Exit
+          </button>
+        )}
+        <div className="relative z-10 w-full max-w-md space-y-3 bg-black/70 backdrop-blur-md border border-zinc-800 rounded-xl p-5">
+          <p className="text-sm sm:text-base font-semibold text-white">
+            Connect Free Seedr Cloud to Stream Torrents
+          </p>
+          <p className="text-xs text-zinc-300 leading-relaxed">
+            {probe.message ||
+              'This title uses a torrent/magnet source. Connect your free Seedr Cloud in 1 click (or link global Seedr in Admin) to stream in Browser, VLC, and Download.'}
+          </p>
+          {seedrUserCode ? (
+            <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-3 space-y-2.5 text-left">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-zinc-300">Pairing Code:</span>
+                <span className="font-mono text-base font-bold tracking-widest text-emerald-300">
+                  {seedrUserCode}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href={seedrVerifyUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex-1 min-h-10 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Open seedr.cc/devices
+                </a>
+                <button
+                  type="button"
+                  disabled={seedrLinkBusy}
+                  onClick={() => void pollUserSeedrPairing()}
+                  className="flex-1 min-h-10 px-3 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {seedrLinkBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Verify & Play
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={seedrLinkBusy}
+                onClick={() => void startUserSeedrPairing()}
+                className="min-h-11 px-4 py-2.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {seedrLinkBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                1-Click Connect Free Seedr
+              </button>
+              <button
+                type="button"
+                onClick={() => void copyDirectUrl()}
+                className="min-h-11 px-4 py-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copy Magnet
+              </button>
+            </div>
+          )}
+          {seedrPairMsg && <p className="text-xs text-amber-300">{seedrPairMsg}</p>}
         </div>
       </div>
     );
