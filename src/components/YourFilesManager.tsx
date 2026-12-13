@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth, type UserFileManagerAction } from '../context/AuthContext';
+import { usePlayback } from '../context/PlaybackContext';
 import { summarizeSeriesDuration } from '../lib/validation';
 import type {
   ContentItem,
@@ -49,6 +50,7 @@ export function YourFilesManager({
   onOpenWatchPage,
 }: YourFilesManagerProps) {
   const { profile, mutateUserFiles } = useAuth();
+  const { downloadContent } = usePlayback();
 
   const fileSystem: UserPrivateFileSystem = useMemo(
     () => profile?.fileSystem ?? { folders: [], files: [] },
@@ -672,16 +674,15 @@ export function YourFilesManager({
                           Play
                         </button>
                         {!/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(item.streamUrl) && (
-                          <a
-                            href={`/api/download/${encodeURIComponent(item.id)}`}
-                            target="_blank"
-                            rel="noreferrer"
+                          <button
+                            type="button"
+                            onClick={() => void downloadContent(item)}
                             title={`Download ${displayName}`}
                             aria-label={`Download ${displayName}`}
-                            className="px-2 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-emerald-400 inline-flex items-center gap-1"
+                            className="px-2 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-emerald-400 inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Download className="w-3 h-3" />
-                          </a>
+                          </button>
                         )}
                         <button
                           type="button"

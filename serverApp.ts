@@ -4094,6 +4094,20 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
     if (/^magnet:\?xt=urn:btih:/i.test(resolvedUrl)) {
+      const wantsHtml = String(req.headers.accept || '').includes('text/html');
+      if (wantsHtml) {
+        const backPath = `/watch/${encodeURIComponent(id)}`;
+        res.status(503).setHeader('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Torrent Download Needs Engine</title></head>
+<body style="margin:0;min-height:100vh;background:#09090b;color:#f4f4f5;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px;">
+<div style="max-width:440px;width:100%;background:#18181b;border:1px solid #27272a;border-radius:16px;padding:24px;text-align:center;">
+<h2 style="margin:0 0 8px;font-size:18px;color:#fff;">24/7 Torrent Engine Not Linked</h2>
+<p style="margin:0 0 18px;font-size:13px;line-height:1.5;color:#a1a1aa;">Telegram itself cannot convert raw .torrent / magnet links without a connected torrent server. Connect your 24/7 Torrent Engine URL in Admin Console, or upload/forward this movie to Telegram Vault.</p>
+<a href="${backPath}" style="display:inline-block;padding:10px 18px;border-radius:10px;background:#e50914;color:#fff;text-decoration:none;font-size:13px;font-weight:600;">Back to Title Page</a>
+</div></body></html>`);
+        return;
+      }
       res.status(503).json({
         error: 'Torrent is buffering in Custom Torrent Engine (or Engine URL is not linked yet). Please retry shortly.',
       });

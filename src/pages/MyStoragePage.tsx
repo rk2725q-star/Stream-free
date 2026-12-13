@@ -93,7 +93,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     removePrivateStorageItem,
   } = useAuth();
   const { items, fetchAutoMetadata, publishUserContent, deleteUserUpload } = useCatalog();
-  const { prefetchProbe, requestPlay, triggerVlcUri } = usePlayback();
+  const { prefetchProbe, requestPlay, triggerVlcUri, downloadContent } = usePlayback();
 
   const [type, setType] = useState<ContentType>('movie');
   const [title, setTitle] = useState('');
@@ -2045,16 +2045,15 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         Watch
                       </button>
                       {!/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(item.streamUrl) && (
-                        <a
-                          href={`/api/download/${encodeURIComponent(item.id)}`}
-                          target="_blank"
-                          rel="noreferrer"
+                        <button
+                          type="button"
+                          onClick={() => void downloadContent(item)}
                           title={`Download ${item.title}`}
                           aria-label={`Download ${item.title}`}
-                          className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-emerald-400 text-xs inline-flex items-center"
+                          className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-emerald-400 text-xs inline-flex items-center cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
-                        </a>
+                        </button>
                       )}
                       <button
                         type="button"

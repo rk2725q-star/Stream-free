@@ -40,6 +40,7 @@ export function PlayerChoiceModal() {
     getCachedProbe,
     prefetchProbe,
     launchVlc,
+    downloadContent,
   } = usePlayback();
 
   const [preparingVlc, setPreparingVlc] = useState(false);
@@ -398,17 +399,18 @@ export function PlayerChoiceModal() {
                     {!/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(
                       selectedEpisode?.streamUrl || choiceRequest.content.streamUrl,
                     ) && (
-                      <a
-                        href={`/api/download/${encodeURIComponent(choiceRequest.content.id)}${
-                          selectedEpisode ? `?ep=${encodeURIComponent(selectedEpisode.id)}` : ''
-                        }`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:text-emerald-300"
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadContent(choiceRequest.content, {
+                            episode: selectedEpisode,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
                       >
                         <Download className="w-3.5 h-3.5" />
                         Download
-                      </a>
+                      </button>
                     )}
                     {choiceRequest.onViewDetails && (
                       <button

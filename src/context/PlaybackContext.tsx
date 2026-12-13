@@ -267,6 +267,10 @@ interface PlaybackContextValue {
   prefetchProbe: (content: ContentItem, episode?: SeriesEpisode) => Promise<StreamProbeResult>;
   clearProbeCacheForContent: (contentId: string) => void;
   launchVlc: (content: ContentItem, episode?: SeriesEpisode) => Promise<void>;
+  downloadContent: (
+    content: ContentItem,
+    options?: { episode?: SeriesEpisode; mirrorId?: string | null },
+  ) => Promise<void>;
   triggerVlcUri: (targetUrl: string, title?: string) => void;
   requestPlay: (
     content: ContentItem,
@@ -462,10 +466,17 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
 
       const data = await prefetchProbe(content, ep);
       if (data.kind === 'torrent_engine_unconfigured') {
-        toast.error(
-          data.message ||
-            'Torrent Engine is not linked yet. Upload/forward the video in Telegram Vault or connect your own Torrent Engine URL in Admin Console.',
-        );
+        try {
+          await navigator.clipboard.writeText(data.magnetUri || fallbackUrl);
+          toast.info(
+            '24/7 Torrent Engine not connected in Admin yet — Magnet link copied! Connect a 24/7 Torrent Engine or pick this movie via Telegram Vault to stream in VLC.',
+          );
+        } catch {
+          toast.error(
+            data.message ||
+              'Torrent Engine is not linked yet. Connect your 24/7 Torrent Engine in Admin Console or upload via Telegram Vault to stream in VLC.',
+          );
+        }
         return;
       }
       if (data.kind === 'torrent_buffering') {
@@ -577,6 +588,100 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
   const closeChoiceModal = useCallback(() => setChoiceRequest(null), []);
   const dismissVlcPrompt = useCallback(() => setPendingVlcPrompt(null), []);
 
+  const downloadContent = useCallback(
+    async (
+      content: ContentItem,
+      options?: { episode?: SeriesEpisode; mirrorId?: string | null },
+    ) => {
+      const ep = resolveDefaultEpisode(content, options?.episode);
+      const mirrorId =
+        options?.mirrorId !== undefined ? options.mirrorId : readStoredUserMirror(content.id);
+      const p = new URLSearchParams();
+      if (ep) p.set('ep', ep.id);
+      if (mirrorId) p.set('mirror', mirrorId);
+      const q = p.toString();
+      const downloadHref = `/api/download/${encodeURIComponent(content.id)}${q ? `?${q}` : ''}`;
+
+      const rawUrl =
+        (mirrorId && content.backupSources?.find((b) => b.id === mirrorId)?.streamUrl) ||
+        ep?.streamUrl ||
+        content.streamUrl;
+
+      const looksTorrent =
+        /^magnet:/i.test(rawUrl) || /\.torrent(\?|$)|attachment\.php/i.test(rawUrl);
+
+      const probe = await prefetchProbe(content, ep);
+      if (probe.kind === 'torrent_engine_unconfigured') {
+        try {
+          await navigator.clipboard.writeText(probe.magnetUri || rawUrl);
+          toast.info(
+            'Torrent Engine not connected in Admin Console yet — Magnet link copied! Connect a 24/7 Torrent Engine URL or import the movie in Telegram Vault for direct download.',
+          );
+        } catch {
+          toast.error(
+            probe.message ||
+              'Torrent Engine not connected yet — connect TORRENT_ENGINE_URL in Admin Console or use Telegram Vault.',
+          );
+        }
+        return;
+      }
+
+      if (probe.kind === 'torrent_buffering' || looksTorrent) {
+        if (probe.kind === 'video' || probe.kind === 'hls') {
+          window.open(downloadHref, '_blank', 'noopener,noreferrer');
+          return;
+        }
+        const toastId = toast.loading('Buffering torrent for download...');
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          const qs = new URLSearchParams({ contentId: content.id });
+          if (ep) qs.set('ep', ep.id);
+          if (probe.kind === 'torrent_buffering') {
+            if (probe.infoHash) qs.set('infoHash', probe.infoHash);
+            if (typeof probe.fileIdx === 'number') qs.set('fileIdx', String(probe.fileIdx));
+            if (probe.targetName) qs.set('targetName', probe.targetName);
+          }
+          try {
+            const stRes = await fetch(`/api/torrent/status?${qs.toString()}`, {
+              credentials: 'include',
+            });
+            const st = (await stRes.json()) as {
+              status?: string;
+              progress?: number;
+              streamUrl?: string;
+              message?: string;
+            };
+            if (st.status === 'ready' && st.streamUrl) {
+              clearProbeCacheForContent(content.id);
+              toast.success('Download ready — starting now!', { id: toastId });
+              window.open(downloadHref, '_blank', 'noopener,noreferrer');
+              return;
+            }
+            if (st.status === 'unconfigured') {
+              toast.error('Connect a 24/7 Torrent Engine in Admin Console or use Telegram Vault.', {
+                id: toastId,
+              });
+              return;
+            }
+            if (st.status === 'error') {
+              toast.error(st.message || 'Torrent download failed.', { id: toastId });
+              return;
+            }
+            const pct = typeof st.progress === 'number' ? ` (${Math.round(st.progress)}%)` : '';
+            toast.loading(`Buffering torrent in Engine${pct}...`, { id: toastId });
+          } catch {
+            // Keep polling softly
+          }
+          await new Promise((r) => setTimeout(r, 2500));
+        }
+        toast.info('Torrent still connecting to peers — retry Download shortly.', { id: toastId });
+        return;
+      }
+
+      window.open(downloadHref, '_blank', 'noopener,noreferrer');
+    },
+    [clearProbeCacheForContent, prefetchProbe],
+  );
+
   return (
     <PlaybackContext.Provider
       value={{
@@ -590,6 +695,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         prefetchProbe,
         clearProbeCacheForContent,
         launchVlc,
+        downloadContent,
         triggerVlcUri,
         requestPlay,
       }}
