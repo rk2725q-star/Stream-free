@@ -10,9 +10,12 @@ import { telegramStorage } from './lib/telegramStorage.js';
 import {
   QUALITY_RANK,
   fetchAutoMetadata,
+  inferPrintTypeFromTextOrUrl,
   inferQualityFromTextOrUrl,
   normalizeDuplicateKey,
+  parseSizeBytesFromTextOrUrl,
   scoreCommunityCopyQuality,
+  type PrintType,
   type StreamQuality,
 } from './lib/communityMetadata.js';
 import {
@@ -480,12 +483,15 @@ interface ServerContentItem {
   genre: string[];
   language: string;
   industry: string;
+  collections?: string[];
   description: string;
   thumbnailUrl: string;
   streamUrl: string;
   seasons?: ServerSeriesSeason[];
   featured: boolean;
   quality?: StreamQuality;
+  printType?: PrintType;
+  privateOnly?: boolean;
   sizeBytes?: number;
   sourceMagnet?: string;
   views: number;
@@ -654,8 +660,26 @@ function validateServerContentPayload(
     rawQuality === 'SD' || rawQuality === 'HD' || rawQuality === 'FHD' || rawQuality === '4K'
       ? (rawQuality as StreamQuality)
       : inferQualityFromTextOrUrl(streamUrl) || undefined;
+  const rawPrintType = typeof b.printType === 'string' ? b.printType.trim().toUpperCase() : '';
+  const urlPrint = inferPrintTypeFromTextOrUrl(streamUrl);
+  const printType: PrintType | undefined =
+    rawPrintType === 'HQ' || urlPrint.printType === 'HQ'
+      ? 'HQ'
+      : rawPrintType === 'HD' || urlPrint.printType === 'HD'
+        ? 'HD'
+        : undefined;
+  const privateOnly = printType === 'HQ' || Boolean(b.privateOnly);
+  const collections = Array.isArray(b.collections)
+    ? b.collections
+        .filter((c): c is string => typeof c === 'string' && c.trim().length > 0 && c.trim().length <= 40)
+        .map((c) => c.trim())
+        .slice(0, 6)
+    : undefined;
   const rawSize = Number(b.sizeBytes);
-  const sizeBytes = Number.isFinite(rawSize) && rawSize > 0 ? Math.round(rawSize) : undefined;
+  const sizeBytes =
+    Number.isFinite(rawSize) && rawSize > 0
+      ? Math.round(rawSize)
+      : parseSizeBytesFromTextOrUrl(streamUrl);
   const rawSourceMagnet = typeof b.sourceMagnet === 'string' ? b.sourceMagnet.trim() : '';
   const sourceMagnet =
     rawSourceMagnet && /^magnet:\?xt=urn:btih:/i.test(rawSourceMagnet) && rawSourceMagnet.length <= 4000
@@ -672,10 +696,13 @@ function validateServerContentPayload(
       genre,
       language,
       industry,
+      ...(collections && collections.length > 0 ? { collections } : {}),
       description,
       thumbnailUrl: thumbRaw,
       streamUrl,
       ...(quality ? { quality } : {}),
+      ...(printType ? { printType } : {}),
+      ...(privateOnly ? { privateOnly: true } : {}),
       ...(sizeBytes ? { sizeBytes } : {}),
       ...(sourceMagnet ? { sourceMagnet } : {}),
       ...(seasons ? { seasons } : {}),
@@ -902,10 +929,20 @@ class CatalogStore {
     this.etag = `W/"v${this.items.length}-${hash}"`;
   }
 
+  private getPublicItems(): ServerContentItem[] {
+    return this.items.filter((i) => !i.privateOnly && i.printType !== 'HQ');
+  }
+
+  public getPrivateItemsForUser(uid: string): ServerContentItem[] {
+    return this.items.filter(
+      (i) => (i.privateOnly || i.printType === 'HQ') && i.uploadedByUid === uid,
+    );
+  }
+
   private broadcast(): void {
     const payload = `event: catalog\ndata: ${JSON.stringify({
       version: this.version,
-      items: this.items,
+      items: this.getPublicItems(),
     })}\n\n`;
     for (const client of this.sseClients) {
       try {
@@ -921,7 +958,7 @@ class CatalogStore {
     res.write(
       `event: catalog\ndata: ${JSON.stringify({
         version: this.version,
-        items: this.items,
+        items: this.getPublicItems(),
       })}\n\n`,
     );
   }
@@ -931,7 +968,7 @@ class CatalogStore {
   }
 
   public getSnapshot(): { version: number; etag: string; items: ServerContentItem[] } {
-    return { version: this.version, etag: this.etag, items: this.items };
+    return { version: this.version, etag: this.etag, items: this.getPublicItems() };
   }
 
   public getById(id: string): ServerContentItem | null {
@@ -983,18 +1020,68 @@ class CatalogStore {
     uploader: { uid: string; name: string },
     checkUrlAlive: (url: string) => Promise<boolean>,
   ): Promise<{
-    status: 'created' | 'upgraded' | 'deduplicated' | 'skipped_lower_quality';
+    status: 'created' | 'upgraded' | 'deduplicated' | 'skipped_lower_quality' | 'saved_private_hq';
     item: ServerContentItem;
     persistedToCloud: boolean;
     removedDuplicateCount?: number;
+    previousSizeBytes?: number;
   }> {
     await this.ensureSyncedBeforeWrite();
     const incomingKey = normalizeDuplicateKey(payload.title, payload.year);
     const cleanIncomingUrl = payload.streamUrl.trim();
+    const isTheatreHq = payload.printType === 'HQ' || payload.privateOnly === true;
+
+    // Theatre / HQ prints stay strictly inside the uploader's private 15 PB My Storage — never public
+    if (isTheatreHq) {
+      const ownExisting = this.items.find(
+        (it) =>
+          (it.privateOnly || it.printType === 'HQ') &&
+          it.uploadedByUid === uploader.uid &&
+          (normalizeDuplicateKey(it.title, it.year) === incomingKey ||
+            it.streamUrl.trim() === cleanIncomingUrl),
+      );
+      if (ownExisting) {
+        return {
+          status: 'saved_private_hq',
+          item: ownExisting,
+          persistedToCloud: true,
+        };
+      }
+      const now = Date.now();
+      const privateItem: ServerContentItem = {
+        id: sanitizeSlugId(payload.title),
+        ...payload,
+        printType: 'HQ',
+        privateOnly: true,
+        quality: payload.quality || inferQualityFromTextOrUrl(payload.streamUrl) || 'SD',
+        featured: false,
+        views: 0,
+        weeklyViews: 0,
+        dailyViews: 0,
+        lastViewedAtMs: now,
+        createdAtMs: now,
+        updatedAtMs: now,
+        createdBy: uploader.name,
+        uploadSource: 'community',
+        uploadedByUid: uploader.uid,
+        uploadedByName: uploader.name,
+      };
+      this.items = [privateItem, ...this.items];
+      this.version += 1;
+      this.recomputeEtag();
+      this.flushNow();
+      // Do NOT broadcast private HQ uploads to public catalog SSE feed
+      const persistedToCloud = await this.pushToTelegramNow();
+      if (this.isTelegramEnabled() && !persistedToCloud) {
+        throw new Error(this.lastTelegramError || 'Failed to save upload to Telegram storage.');
+      }
+      return { status: 'saved_private_hq', item: privateItem, persistedToCloud };
+    }
 
     const matchingIndices: number[] = [];
     for (let i = 0; i < this.items.length; i += 1) {
       const it = this.items[i];
+      if (it.privateOnly || it.printType === 'HQ') continue;
       if (
         normalizeDuplicateKey(it.title, it.year) === incomingKey ||
         it.streamUrl.trim() === cleanIncomingUrl
@@ -1032,18 +1119,36 @@ class CatalogStore {
       const existingQRank = QUALITY_RANK[existingQuality];
       const incomingQRank = QUALITY_RANK[incomingQuality];
 
-      const existingScore = scoreCommunityCopyQuality({ ...existing, quality: existingQuality });
+      const existingSizeBytes =
+        existing.sizeBytes || parseSizeBytesFromTextOrUrl(existing.streamUrl) || 0;
+      const incomingSizeBytes =
+        payload.sizeBytes || parseSizeBytesFromTextOrUrl(cleanIncomingUrl) || 0;
+
+      const existingScore = scoreCommunityCopyQuality({
+        ...existing,
+        quality: existingQuality,
+        sizeBytes: existingSizeBytes || undefined,
+      });
       const incomingScore = scoreCommunityCopyQuality({
         ...payload,
         quality: incomingQuality,
+        sizeBytes: incomingSizeBytes || undefined,
         uploadSource: 'community',
       });
 
       const isLowerQualityThanExisting = existingAlive && incomingQRank < existingQRank;
+      const isLargerSameTierBitrate =
+        existingAlive &&
+        incomingAlive &&
+        incomingQRank === existingQRank &&
+        incomingSizeBytes > 0 &&
+        existingSizeBytes > 0 &&
+        incomingSizeBytes > existingSizeBytes * 1.02;
       const shouldUpgrade =
         !isLowerQualityThanExisting &&
         ((!existingAlive && incomingAlive) ||
           incomingQRank > existingQRank ||
+          isLargerSameTierBitrate ||
           (incomingAlive === existingAlive && incomingScore > existingScore));
 
       if (shouldUpgrade) {
@@ -1051,9 +1156,15 @@ class CatalogStore {
           ...existing,
           streamUrl: payload.streamUrl,
           quality: incomingQuality,
-          sizeBytes: payload.sizeBytes ?? existing.sizeBytes,
+          printType: payload.printType ?? existing.printType ?? 'HD',
+          privateOnly: false,
+          sizeBytes: (incomingSizeBytes || existingSizeBytes) || undefined,
           sourceMagnet: payload.sourceMagnet ?? existing.sourceMagnet,
           seasons: payload.seasons ?? existing.seasons,
+          collections:
+            payload.collections && payload.collections.length > 0
+              ? payload.collections
+              : existing.collections,
           language:
             payload.language.length > existing.language.length ? payload.language : existing.language,
           thumbnailUrl: payload.thumbnailUrl || existing.thumbnailUrl,
@@ -1087,6 +1198,7 @@ class CatalogStore {
           item: upgraded,
           persistedToCloud,
           removedDuplicateCount: strayDuplicateIds.size,
+          previousSizeBytes: existingSizeBytes || undefined,
         };
       }
 
@@ -1116,6 +1228,8 @@ class CatalogStore {
       id: sanitizeSlugId(payload.title),
       ...payload,
       quality: resolvedQuality,
+      printType: payload.printType ?? 'HD',
+      privateOnly: false,
       featured: false,
       views: 0,
       weeklyViews: 0,
@@ -1633,10 +1747,14 @@ export async function createStreamVaultApp(): Promise<Express> {
   app.get('/api/auth/me', async (req: Request, res: Response) => {
     const user = await getRequestUser(req);
     if (!user) {
-      res.json({ user: null, profile: null, watchHistory: [] });
+      res.json({ user: null, profile: null, watchHistory: [], privateStorageItems: [] });
       return;
     }
-    res.json(userStore.sanitizePublic(user));
+    await catalogStore.ensureFresh();
+    res.json({
+      ...userStore.sanitizePublic(user),
+      privateStorageItems: catalogStore.getPrivateItemsForUser(user.uid),
+    });
   });
 
   app.post('/api/auth/register', verifyCsrfOrigin, async (req: Request, res: Response) => {
@@ -1751,22 +1869,27 @@ export async function createStreamVaultApp(): Promise<Express> {
   async function detectQualityFromStreamUrl(url: string): Promise<{
     quality: StreamQuality | null;
     source: 'url' | 'hls' | 'header' | 'torrent' | null;
+    printType?: PrintType | 'unknown';
+    printLabel?: string | null;
     sizeBytes?: number;
   }> {
     const trimmed = url.trim();
-    if (!trimmed) return { quality: null, source: null };
+    if (!trimmed) return { quality: null, source: null, printType: 'unknown', printLabel: null };
     if (/^magnet:/i.test(trimmed)) {
       const mag = parseMagnetUri(trimmed);
+      const pr = inferPrintTypeFromTextOrUrl(trimmed);
       return {
         quality: mag?.quality || inferQualityFromTextOrUrl(trimmed),
         source: mag?.quality ? 'torrent' : null,
+        printType: mag?.printType || pr.printType,
+        printLabel: mag?.printLabel ?? pr.label,
         sizeBytes: mag?.sizeBytes,
       };
     }
     const textQuality = inferQualityFromTextOrUrl(trimmed);
-    if (textQuality) {
-      return { quality: textQuality, source: 'url' };
-    }
+    const textPrint = inferPrintTypeFromTextOrUrl(trimmed);
+    let urlSizeBytes = parseSizeBytesFromTextOrUrl(trimmed);
+
     try {
       const { response, finalUrl } = await fetchWithSafeRedirects(trimmed, {
         method: 'GET',
@@ -1782,7 +1905,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         ? Number(totalMatch[1])
         : clHeader && !crHeader
           ? Number(clHeader)
-          : undefined;
+          : urlSizeBytes;
 
       const bodyChunks: Uint8Array[] = [];
       let readLen = 0;
@@ -1797,35 +1920,81 @@ export async function createStreamVaultApp(): Promise<Express> {
         await reader.cancel().catch(() => undefined);
       }
 
-      const dispQuality = inferQualityFromTextOrUrl(`${disp} ${finalUrl}`);
+      const dispPrint =
+        textPrint.printType !== 'unknown'
+          ? textPrint
+          : inferPrintTypeFromTextOrUrl(`${disp} ${finalUrl}`);
+
+      const dispQuality = textQuality || inferQualityFromTextOrUrl(`${disp} ${finalUrl}`);
       if (dispQuality) {
-        return { quality: dispQuality, source: 'header', sizeBytes };
+        return {
+          quality: dispQuality,
+          source: textQuality ? 'url' : 'header',
+          printType: dispPrint.printType,
+          printLabel: dispPrint.label,
+          sizeBytes,
+        };
       }
 
       const sampleText = Buffer.concat(bodyChunks).toString('utf8');
       if (ct.includes('mpegurl') || sampleText.trimStart().startsWith('#EXTM3U')) {
         const resMatches = Array.from(sampleText.matchAll(/RESOLUTION=\d+x(\d+)/gi));
         const maxH = resMatches.reduce((m, r) => Math.max(m, Number(r[1]) || 0), 0);
-        if (maxH >= 2000) return { quality: '4K', source: 'hls' };
-        if (maxH >= 1000) return { quality: 'FHD', source: 'hls' };
-        if (maxH >= 680) return { quality: 'HD', source: 'hls' };
-        if (maxH > 0) return { quality: 'SD', source: 'hls' };
+        if (maxH >= 2000) return { quality: '4K', source: 'hls', printType: dispPrint.printType, printLabel: dispPrint.label };
+        if (maxH >= 1000) return { quality: 'FHD', source: 'hls', printType: dispPrint.printType, printLabel: dispPrint.label };
+        if (maxH >= 680) return { quality: 'HD', source: 'hls', printType: dispPrint.printType, printLabel: dispPrint.label };
+        if (maxH > 0) return { quality: 'SD', source: 'hls', printType: dispPrint.printType, printLabel: dispPrint.label };
       }
 
       if (ct.includes('text/html')) {
         const htmlQuality = inferQualityFromTextOrUrl(sampleText.slice(0, 6000));
-        if (htmlQuality) return { quality: htmlQuality, source: 'header' };
+        const htmlPrint =
+          dispPrint.printType !== 'unknown'
+            ? dispPrint
+            : inferPrintTypeFromTextOrUrl(sampleText.slice(0, 6000));
+        if (htmlQuality) {
+          return {
+            quality: htmlQuality,
+            source: 'header',
+            printType: htmlPrint.printType,
+            printLabel: htmlPrint.label,
+            sizeBytes,
+          };
+        }
       }
 
       if (sizeBytes && Number.isFinite(sizeBytes) && sizeBytes > 250 * 1024 * 1024) {
-        if (sizeBytes >= 4.5e9) return { quality: '4K', source: 'header', sizeBytes };
-        if (sizeBytes >= 1.45e9) return { quality: 'FHD', source: 'header', sizeBytes };
-        if (sizeBytes >= 750e6) return { quality: 'HD', source: 'header', sizeBytes };
-        return { quality: 'SD', source: 'header', sizeBytes };
+        const sizeQuality: StreamQuality =
+          sizeBytes >= 4.5e9
+            ? '4K'
+            : sizeBytes >= 1.45e9
+              ? 'FHD'
+              : sizeBytes >= 750e6
+                ? 'HD'
+                : 'SD';
+        return {
+          quality: sizeQuality,
+          source: 'header',
+          printType: dispPrint.printType,
+          printLabel: dispPrint.label,
+          sizeBytes,
+        };
       }
-      return { quality: null, source: null, sizeBytes };
+      return {
+        quality: textQuality,
+        source: textQuality ? 'url' : null,
+        printType: dispPrint.printType,
+        printLabel: dispPrint.label,
+        sizeBytes,
+      };
     } catch {
-      return { quality: null, source: null };
+      return {
+        quality: textQuality,
+        source: textQuality ? 'url' : null,
+        printType: textPrint.printType,
+        printLabel: textPrint.label,
+        sizeBytes: urlSizeBytes,
+      };
     }
   }
 
@@ -1862,12 +2031,27 @@ export async function createStreamVaultApp(): Promise<Express> {
         streamUrlHint: cleanStream || undefined,
         languageHint: typeof language === 'string' ? language.trim() : undefined,
       }),
-      cleanStream ? detectQualityFromStreamUrl(cleanStream) : Promise.resolve({ quality: null, source: null }),
+      cleanStream
+        ? detectQualityFromStreamUrl(cleanStream)
+        : Promise.resolve({
+            quality: null,
+            source: null,
+            printType: undefined,
+            printLabel: undefined,
+            sizeBytes: undefined,
+          }),
     ]);
 
     if (!metadata.quality && probedQuality.quality) {
       metadata.quality = probedQuality.quality;
       metadata.qualitySource = probedQuality.source;
+    }
+    if ((!metadata.printType || metadata.printType === 'unknown') && probedQuality.printType) {
+      metadata.printType = probedQuality.printType;
+      metadata.printLabel = probedQuality.printLabel ?? null;
+    }
+    if (!metadata.sizeBytes && probedQuality.sizeBytes) {
+      metadata.sizeBytes = probedQuality.sizeBytes;
     }
     res.json({ metadata });
   });
@@ -1933,7 +2117,11 @@ export async function createStreamVaultApp(): Promise<Express> {
       !body.industry ||
       body.thumbnailUrl === undefined;
 
-    const needsQualityDetect = typeof body.quality !== 'string' || !body.quality.trim();
+    const needsQualityDetect =
+      typeof body.quality !== 'string' ||
+      !body.quality.trim() ||
+      !resolvedSizeBytes ||
+      typeof body.printType !== 'string';
     const [autoMeta, probedQuality] = await Promise.all([
       needsAutoMeta
         ? fetchAutoMetadata({
@@ -1946,7 +2134,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         : Promise.resolve(null),
       needsQualityDetect
         ? detectQualityFromStreamUrl(sourceMagnet || rawStreamUrl)
-        : Promise.resolve({ quality: null, source: null, sizeBytes: undefined }),
+        : Promise.resolve({ quality: null, source: null, printType: undefined, printLabel: undefined, sizeBytes: undefined }),
     ]);
 
     const finalLanguage =
@@ -1957,6 +2145,21 @@ export async function createStreamVaultApp(): Promise<Express> {
       typeof body.industry === 'string' && body.industry.trim()
         ? body.industry.trim().slice(0, 60)
         : autoMeta?.industry || inferIndustryFromLanguage(finalLanguage);
+    const finalCollections =
+      Array.isArray(body.collections) && body.collections.length > 0
+        ? body.collections
+        : autoMeta?.collections;
+    const bodyPrint =
+      typeof body.printType === 'string' && (body.printType === 'HD' || body.printType === 'HQ')
+        ? body.printType
+        : undefined;
+    const resolvedPrintType: PrintType | undefined =
+      bodyPrint ||
+      (probedQuality.printType === 'HQ' || autoMeta?.printType === 'HQ'
+        ? 'HQ'
+        : probedQuality.printType === 'HD' || autoMeta?.printType === 'HD'
+          ? 'HD'
+          : undefined);
     const hasExplicitEmptyThumbnail =
       Object.prototype.hasOwnProperty.call(body, 'thumbnailUrl') && body.thumbnailUrl === '';
     const finalThumbnail = hasExplicitEmptyThumbnail
@@ -2017,6 +2220,7 @@ export async function createStreamVaultApp(): Promise<Express> {
             : autoMeta?.genre || ['Drama'],
         language: finalLanguage,
         industry: finalIndustry,
+        ...(finalCollections && finalCollections.length > 0 ? { collections: finalCollections } : {}),
         description:
           typeof body.description === 'string' && body.description.trim()
             ? body.description.trim()
@@ -2024,6 +2228,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         thumbnailUrl: finalThumbnail,
         streamUrl: rawStreamUrl,
         ...(resolvedQuality ? { quality: resolvedQuality } : {}),
+        ...(resolvedPrintType ? { printType: resolvedPrintType, privateOnly: resolvedPrintType === 'HQ' } : {}),
         ...(resolvedSizeBytes ? { sizeBytes: resolvedSizeBytes } : {}),
         ...(sourceMagnet ? { sourceMagnet } : {}),
         ...(normalizedSeasons ? { seasons: normalizedSeasons } : {}),
@@ -2046,14 +2251,20 @@ export async function createStreamVaultApp(): Promise<Express> {
       const targetFolderId = typeof body.folderId === 'string' && body.folderId.trim() ? body.folderId.trim() : null;
       const storageState = await userStore.addStorageItem(user.uid, result.item.id, targetFolderId);
       const qLabel = result.item.quality || 'HD';
+      const newSizeLabel = result.item.sizeBytes ? `${(result.item.sizeBytes / 1e9).toFixed(2)} GB` : '';
+      const prevSizeLabel = result.previousSizeBytes ? `${(result.previousSizeBytes / 1e9).toFixed(2)} GB` : '';
       const message =
-        result.status === 'created'
-          ? `Published (${qLabel}) to your 15 PB My Storage & Community Uploads!`
-          : result.status === 'upgraded'
-            ? `Upgraded Public Community to best ${qLabel} copy & removed older lower-quality copies!`
-            : result.status === 'skipped_lower_quality'
-              ? `Auto-skipped lower quality for Public Community — kept existing ${qLabel} copy & linked to your 15 PB My Storage!`
-              : `Already on StreamVault (${qLabel}) — kept single best copy & saved to your 15 PB My Storage!`;
+        result.status === 'saved_private_hq'
+          ? 'Saved Theatre / HQ Print privately to your 15 PB My Storage (hidden from Public Community — only HD prints appear publicly).'
+          : result.status === 'created'
+            ? `Published (${qLabel}${newSizeLabel ? ` · ${newSizeLabel}` : ''}) to your 15 PB My Storage & Community Uploads!`
+            : result.status === 'upgraded'
+              ? newSizeLabel && prevSizeLabel
+                ? `Upgraded Public Community to higher-bitrate ${qLabel} (${newSizeLabel}, replacing ${prevSizeLabel})!`
+                : `Upgraded Public Community to best ${qLabel} copy & removed older lower-quality copies!`
+              : result.status === 'skipped_lower_quality'
+                ? `Auto-skipped lower quality for Public Community — kept existing ${qLabel} copy & linked to your 15 PB My Storage!`
+                : `Already on StreamVault (${qLabel}${newSizeLabel ? ` · ${newSizeLabel}` : ''}) — kept single best copy & saved to your 15 PB My Storage!`;
 
       res.status(result.status === 'created' ? 201 : 200).json({
         status: result.status,
@@ -2691,6 +2902,8 @@ export async function createStreamVaultApp(): Promise<Express> {
               streamUrl: input,
               quality: detected.quality,
               qualitySource: detected.source,
+              printType: detected.printType,
+              printLabel: detected.printLabel,
               sizeBytes: detected.sizeBytes,
             });
             return;
@@ -2714,6 +2927,8 @@ export async function createStreamVaultApp(): Promise<Express> {
             streamUrl: input,
             quality: detected.quality,
             qualitySource: detected.source,
+            printType: detected.printType,
+            printLabel: detected.printLabel,
             sizeBytes: detected.sizeBytes,
           });
           return;

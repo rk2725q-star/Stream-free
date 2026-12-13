@@ -34,7 +34,13 @@ export function HomePage({ onNavigate }: HomePageProps) {
     if (selectedType === 'all' && selectedIndustry === 'all') return organized;
     const filtered = items.filter((item) => {
       if (selectedType !== 'all' && item.type !== selectedType) return false;
-      if (selectedIndustry !== 'all' && item.industry !== selectedIndustry) return false;
+      if (
+        selectedIndustry !== 'all' &&
+        item.industry !== selectedIndustry &&
+        !(item.collections ?? []).includes(selectedIndustry)
+      ) {
+        return false;
+      }
       return true;
     });
     return organizeCatalog(filtered);

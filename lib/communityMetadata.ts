@@ -1,11 +1,59 @@
 export type StreamQuality = 'SD' | 'HD' | 'FHD' | '4K';
 
+export type PrintType = 'HD' | 'HQ';
+
 export const QUALITY_RANK: Record<StreamQuality, number> = {
   SD: 1,
   HD: 2,
   FHD: 3,
   '4K': 4,
 };
+
+const THEATRE_PRINT_RE =
+  /\b(hq|hqrip|hq-?cam|hq-?dvd|predvd|pre-?dvd|hdcam|hd-?cam|camrip|cam-?rip|cam|telesync|hdts|ts-?rip|telecine|dvdscr|screener|line\s*audio|clean\s*audio|s-?print|theatre|theater|v2\s*hq)\b/i;
+
+const TRUE_HD_PRINT_RE =
+  /\b(web-?dl|webrip|web-?hd|hdrip|hd-?rip|bluray|blu-?ray|bdrip|brrip|hdtv|remux|truehd|amzn|netflix|\bnf\b|dsnp|hotstar|zee5|sonyliv|aha|sunnxt|jiocinema|jiohotstar|atvp)\b/i;
+
+/** Detects whether a torrent/stream filename is a True HD release or a Theatre/HQ cam/PreDVD print. */
+export function inferPrintTypeFromTextOrUrl(input?: string): {
+  printType: PrintType | 'unknown';
+  label: string | null;
+} {
+  if (!input) return { printType: 'unknown', label: null };
+  let decoded = input;
+  try {
+    decoded = decodeURIComponent(input);
+  } catch {
+    // Keep raw text
+  }
+  const normalized = decoded.replace(/[._+[\]()-]+/g, ' ');
+  if (THEATRE_PRINT_RE.test(normalized)) {
+    return { printType: 'HQ', label: 'Theatre / HQ Print (CAM / PreDVD)' };
+  }
+  if (TRUE_HD_PRINT_RE.test(normalized)) {
+    return { printType: 'HD', label: 'True HD Print (WEB-DL / HDRip / BluRay)' };
+  }
+  return { printType: 'unknown', label: null };
+}
+
+export function parseSizeBytesFromTextOrUrl(input?: string): number | undefined {
+  if (!input) return undefined;
+  let decoded = input;
+  try {
+    decoded = decodeURIComponent(input);
+  } catch {
+    // Keep raw text
+  }
+  const m = /(\d+(?:\.\d+)?)\s*(gb|mb|tb)\b/i.exec(decoded);
+  if (!m) return undefined;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return undefined;
+  const unit = m[2].toLowerCase();
+  if (unit === 'tb') return Math.round(val * 1e12);
+  if (unit === 'gb') return Math.round(val * 1e9);
+  return Math.round(val * 1e6);
+}
 
 export function inferQualityFromTextOrUrl(input?: string): StreamQuality | null {
   if (!input) return null;
@@ -33,6 +81,7 @@ export interface AutoMetadataCandidate {
   genre: string[];
   language: string;
   industry: string;
+  collections?: string[];
   description: string;
   thumbnailUrl: string;
   thumbnailAspect: '16:9' | 'portrait' | 'generated';
@@ -51,11 +100,15 @@ export interface AutoMetadataResult {
   genre: string[];
   language: string;
   industry: string;
+  collections?: string[];
   description: string;
   thumbnailUrl: string;
   thumbnailAspect: '16:9' | 'portrait' | 'generated';
   quality?: StreamQuality | null;
   qualitySource?: 'url' | 'hls' | 'header' | 'torrent' | null;
+  printType?: PrintType | 'unknown';
+  printLabel?: string | null;
+  sizeBytes?: number;
   matchConfidence: 'verified' | 'partial' | 'none';
   matchedSource: 'cinemeta' | 'tvmaze' | 'wikipedia' | 'fallback';
   country?: string;
@@ -387,6 +440,30 @@ function extractGenresFromText(text: string, fallback: string[] = ['Drama']): st
     if (matched.length >= 4) break;
   }
   return matched.length > 0 ? matched : fallback;
+}
+
+function inferCollectionsFromMetadata(opts: {
+  title: string;
+  description?: string;
+  wikiExtract?: string;
+}): string[] {
+  const combined = `${opts.title} ${opts.wikiExtract || ''} ${opts.description || ''}`;
+  const cols: string[] = [];
+  if (
+    /marvel cinematic universe|\bmcu\b|produced by marvel studios|marvel studios film|\bphase (one|two|three|four|five|six)\b|\b(wakanda|asgard|tony stark|thanos|avengers|peter parker|doctor strange|shang-chi)\b/i.test(
+      combined,
+    )
+  ) {
+    cols.push('MCU');
+  }
+  if (
+    /dc extended universe|\bdceu\b|dc universe \(dcu\)|\bdc studios\b|\bdc films\b|based on dc comics|\bjustice league\b|\b(gotham|arkham|metropolis|krypton|bruce wayne|clark kent|diana prince|arthur curry|shazam|black adam)\b/i.test(
+      combined,
+    )
+  ) {
+    cols.push('DC');
+  }
+  return cols;
 }
 
 function normalizeGenresList(rawGenres: string[] | undefined, fallbackText: string): string[] {
@@ -869,6 +946,7 @@ async function queryWikipediaBatch(
           `${title} (${year} Malayalam film)`,
           `${title} (${year} Kannada film)`,
           `${title} (${year} American film)`,
+          `${title} (film)`,
           title,
         ];
 
@@ -1018,6 +1096,8 @@ export async function fetchAutoMetadata(input: {
 
   const urlLanguage = inferLanguageFromUrl(input.streamUrlHint);
   const urlQuality = inferQualityFromTextOrUrl(input.streamUrlHint);
+  const urlPrint = inferPrintTypeFromTextOrUrl(input.streamUrlHint);
+  const urlSizeBytes = parseSizeBytesFromTextOrUrl(input.streamUrlHint);
   const combinedHint = [input.languageHint || '', urlLanguage || '', input.streamUrlHint || ''].join(' ');
 
   const [cinemetaHits, tvMazeHit, initialWikiPages] = await Promise.all([
@@ -1112,6 +1192,12 @@ export async function fetchAutoMetadata(input: {
       fallbackText: `${matchedWiki?.extract || ''} ${desc}`,
     });
 
+    const collections = inferCollectionsFromMetadata({
+      title: m.name || cleanTitle,
+      description: desc,
+      wikiExtract: matchedWiki?.extract,
+    });
+
     const cand: AutoMetadataCandidate = {
       id: m.id || `cm-${cYear}`,
       title: (m.name || cleanTitle).trim(),
@@ -1122,6 +1208,7 @@ export async function fetchAutoMetadata(input: {
       genre: genres,
       language: detectedLang.slice(0, 80),
       industry,
+      ...(collections.length > 0 ? { collections } : {}),
       description: desc.slice(0, 650),
       thumbnailUrl: thumbUrl,
       thumbnailAspect: thumbUrl ? thumbAspect : 'generated',
@@ -1215,11 +1302,15 @@ export async function fetchAutoMetadata(input: {
       genre: best.genre,
       language: best.language,
       industry: best.industry,
+      ...(best.collections && best.collections.length > 0 ? { collections: best.collections } : {}),
       description: best.description,
       thumbnailUrl: best.thumbnailUrl,
       thumbnailAspect: best.thumbnailAspect,
       quality: urlQuality,
       qualitySource: urlQuality ? (/^magnet:/i.test(input.streamUrlHint || '') ? 'torrent' : 'url') : null,
+      printType: urlPrint.printType,
+      printLabel: urlPrint.label,
+      ...(urlSizeBytes ? { sizeBytes: urlSizeBytes } : {}),
       matchConfidence: 'verified',
       matchedSource: best.source,
       country: best.country,
@@ -1249,6 +1340,9 @@ export async function fetchAutoMetadata(input: {
     thumbnailAspect: 'generated',
     quality: urlQuality,
     qualitySource: urlQuality ? (/^magnet:/i.test(input.streamUrlHint || '') ? 'torrent' : 'url') : null,
+    printType: urlPrint.printType,
+    printLabel: urlPrint.label,
+    ...(urlSizeBytes ? { sizeBytes: urlSizeBytes } : {}),
     matchConfidence: 'none',
     matchedSource: 'fallback',
     candidates: [],
@@ -1258,6 +1352,7 @@ export async function fetchAutoMetadata(input: {
 export function scoreCommunityCopyQuality(item: {
   uploadSource?: 'admin' | 'community';
   quality?: StreamQuality;
+  sizeBytes?: number;
   thumbnailUrl?: string;
   streamUrl?: string;
   language?: string;
@@ -1266,17 +1361,26 @@ export function scoreCommunityCopyQuality(item: {
 }): number {
   if (item.uploadSource !== 'community') return 10000;
   const resolvedQuality = item.quality || inferQualityFromTextOrUrl(item.streamUrl) || 'HD';
-  let score = QUALITY_RANK[resolvedQuality] * 100;
+  // 1,000 pts per quality band (SD=1000, HD=2000, FHD=3000, 4K=4000) so size bonus stays strictly within its quality tier
+  let score = QUALITY_RANK[resolvedQuality] * 1000;
+  const effectiveBytes =
+    typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes) && item.sizeBytes > 0
+      ? item.sizeBytes
+      : parseSizeBytesFromTextOrUrl(item.streamUrl) || 0;
+  if (effectiveBytes > 0) {
+    // 40 pts per GB (2.0GB = +80, 2.5GB = +100, 3.0GB = +120; capped at 800 so it never crosses tiers)
+    score += Math.min(800, Math.round((effectiveBytes / 1e9) * 40));
+  }
   const url = (item.streamUrl || '').toLowerCase();
-  if (/\.(mp4|m3u8)(\?|$)/i.test(url)) score += 12;
-  else if (/\.mkv(\?|$)/i.test(url) || url.includes('/ff_get/')) score += 6;
+  if (/\.(mp4|m3u8)(\?|$)/i.test(url)) score += 4;
+  else if (/\.mkv(\?|$)/i.test(url) || url.includes('/ff_get/')) score += 2;
   const lang = `${item.language || ''} ${url}`.toLowerCase();
-  if (/multi|dual|\+|%2b/.test(lang)) score += 5;
-  if (item.thumbnailUrl && item.thumbnailUrl.trim().length > 0) score += 3;
+  if (/multi|dual|\+|%2b/.test(lang)) score += 2;
+  if (item.thumbnailUrl && item.thumbnailUrl.trim().length > 0) score += 2;
   if (item.description && item.description.trim().length > 45) score += 1;
   if (Array.isArray(item.seasons)) {
     const epCount = item.seasons.reduce((sum, s) => sum + (s.episodes?.length || 0), 0);
-    score += Math.min(20, epCount * 2);
+    score += Math.min(10, epCount);
   }
   return score;
 }

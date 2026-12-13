@@ -43,13 +43,26 @@ export function organizeCatalog(items: ContentItem[]): OrganizedCatalog {
   // IMDb Top Rated
   const imdbTopRated = [...items].sort((a, b) => b.imdb - a.imdb);
 
-  // By Industry (auto-organized from admin-selected industry, or inferred from language on legacy docs)
+  // By Industry & Universe Collections (e.g. "Hollywood" + "MCU" / "DC" both listed cleanly)
   const industryMap = new Map<string, ContentItem[]>();
+  const addToIndustryGroup = (groupKey: string, item: ContentItem) => {
+    const list = industryMap.get(groupKey) ?? [];
+    if (!list.some((existing) => existing.id === item.id)) {
+      list.push(item);
+      industryMap.set(groupKey, list);
+    }
+  };
   for (const item of latestUploads) {
     const industryName = (item.industry && item.industry.trim()) || inferIndustryFromLanguage(item.language);
-    const list = industryMap.get(industryName) ?? [];
-    list.push(item);
-    industryMap.set(industryName, list);
+    addToIndustryGroup(industryName, item);
+    if (Array.isArray(item.collections)) {
+      for (const col of item.collections) {
+        const cleanCol = col.trim();
+        if (cleanCol && cleanCol !== industryName) {
+          addToIndustryGroup(cleanCol, item);
+        }
+      }
+    }
   }
   const byIndustry = Array.from(industryMap.entries())
     .sort(([, aList], [, bList]) => bList.length - aList.length)

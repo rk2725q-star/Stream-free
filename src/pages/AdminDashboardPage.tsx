@@ -23,6 +23,7 @@ import { useCatalog } from '../context/CatalogContext';
 import { getAdminBearerToken, getAdminRequestHeaders, setAdminBearerToken } from '../lib/adminSession';
 import { convertImageFileTo16x9DataUrl } from '../lib/thumbnail16x9';
 import {
+  COLLECTION_OPTIONS,
   GENRE_OPTIONS,
   INDUSTRY_OPTIONS,
   LANGUAGE_OPTIONS,
@@ -71,6 +72,7 @@ const EMPTY_FORM: ContentFormInput = {
   genre: ['Thriller'],
   language: 'Tamil',
   industry: 'Tamil (Kollywood)',
+  collections: [],
   description: '',
   thumbnailUrl: '',
   streamUrl: '',
@@ -804,6 +806,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         forceAll || !adminTouchedFields.has('industry')
           ? meta.industry || inferIndustryFromLanguage(nextLang)
           : prev.industry;
+      const nextCollections =
+        forceAll || !adminTouchedFields.has('collections')
+          ? meta.collections ?? []
+          : prev.collections ?? [];
       const nextGenres =
         (forceAll || !adminTouchedFields.has('genre')) && Array.isArray(meta.genre) && meta.genre.length > 0
           ? meta.genre.slice(0, 8)
@@ -828,6 +834,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         ...prev,
         language: nextLang,
         industry: nextIndustry,
+        collections: nextCollections,
         genre: nextGenres,
         imdb: nextImdb,
         duration: nextDuration,
@@ -849,6 +856,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
             genre: cand.genre,
             language: cand.language,
             industry: cand.industry,
+            collections: cand.collections,
             description: cand.description,
             thumbnailUrl: cand.thumbnailUrl,
             thumbnailAspect: cand.thumbnailAspect,
@@ -862,6 +870,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       ...prev,
       language: cand.language || prev.language,
       industry: cand.industry || prev.industry,
+      collections: cand.collections ?? [],
       genre: cand.genre && cand.genre.length > 0 ? cand.genre.slice(0, 8) : prev.genre,
       imdb: cand.imdb || prev.imdb,
       duration:
@@ -1193,7 +1202,16 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     setActiveSeasonIdx(0);
     setAdminAutoMeta(null);
     setAdminTouchedFields(
-      new Set(['language', 'industry', 'genre', 'imdb', 'duration', 'description', 'thumbnailUrl']),
+      new Set([
+        'language',
+        'industry',
+        'collections',
+        'genre',
+        'imdb',
+        'duration',
+        'description',
+        'thumbnailUrl',
+      ]),
     );
     setForm({
       title: item.title,
@@ -1205,6 +1223,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       genre: item.genre,
       language: item.language,
       industry: item.industry || inferIndustryFromLanguage(item.language),
+      collections: item.collections ?? [],
       description: item.description,
       thumbnailUrl: item.thumbnailUrl,
       streamUrl: item.streamUrl,
@@ -2226,6 +2245,39 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         }`}
                       >
                         {ind}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 mt-2.5 pt-2.5 border-t border-zinc-900">
+                  <span className="text-[11px] font-medium text-zinc-400">
+                    Universe Collections (Listed alongside Industry):
+                  </span>
+                  {COLLECTION_OPTIONS.map((col) => {
+                    const picked = (form.collections ?? []).includes(col);
+                    return (
+                      <button
+                        key={col}
+                        type="button"
+                        onClick={() => {
+                          markAdminFieldTouched('collections');
+                          setForm((p) => {
+                            const curr = p.collections ?? [];
+                            return {
+                              ...p,
+                              collections: curr.includes(col)
+                                ? curr.filter((c) => c !== col)
+                                : [...curr, col],
+                            };
+                          });
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer ${
+                          picked
+                            ? 'bg-sky-500 border-sky-400 text-zinc-950'
+                            : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {col}
                       </button>
                     );
                   })}

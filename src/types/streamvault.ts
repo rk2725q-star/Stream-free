@@ -2,6 +2,8 @@ export type ContentType = 'movie' | 'series';
 
 export type StreamQuality = 'SD' | 'HD' | 'FHD' | '4K';
 
+export type PrintType = 'HD' | 'HQ';
+
 export type PlaybackMode = 'ask' | 'browser' | 'vlc';
 
 export interface SeriesEpisode {
@@ -54,12 +56,15 @@ export interface ContentItem {
   genre: string[];
   language: string;
   industry: string;
+  collections?: string[];
   description: string;
   thumbnailUrl: string;
   streamUrl: string;
   seasons?: SeriesSeason[];
   featured: boolean;
   quality?: StreamQuality;
+  printType?: PrintType;
+  privateOnly?: boolean;
   sizeBytes?: number;
   sourceMagnet?: string;
   views: number;
@@ -84,6 +89,7 @@ export interface AutoMetadataCandidate {
   genre: string[];
   language: string;
   industry: string;
+  collections?: string[];
   description: string;
   thumbnailUrl: string;
   thumbnailAspect: '16:9' | 'portrait' | 'generated';
@@ -102,11 +108,15 @@ export interface AutoMetadataSuggestion {
   genre: string[];
   language: string;
   industry: string;
+  collections?: string[];
   description: string;
   thumbnailUrl: string;
   thumbnailAspect?: '16:9' | 'portrait' | 'generated';
   quality?: StreamQuality | null;
   qualitySource?: 'url' | 'hls' | 'header' | 'torrent' | null;
+  printType?: PrintType | 'unknown';
+  printLabel?: string | null;
+  sizeBytes?: number;
   matchConfidence?: 'verified' | 'partial' | 'none';
   matchedSource?: 'cinemeta' | 'tvmaze' | 'wikipedia' | 'fallback';
   country?: string;
@@ -131,11 +141,13 @@ export interface UserPublishInput {
   duration?: string;
   genre?: string[];
   industry?: string;
+  collections?: string[];
+  printType?: PrintType;
   seasons?: SeriesSeason[];
 }
 
 export interface UserPublishResponse {
-  status: 'created' | 'upgraded' | 'deduplicated' | 'skipped_lower_quality';
+  status: 'created' | 'upgraded' | 'deduplicated' | 'skipped_lower_quality' | 'saved_private_hq';
   item: ContentItem;
   storageItemIds: string[];
   fileSystem?: UserPrivateFileSystem;
@@ -152,6 +164,7 @@ export interface ContentFormInput {
   genre: string[];
   language: string;
   industry: string;
+  collections?: string[];
   description: string;
   thumbnailUrl: string;
   streamUrl: string;

@@ -28,6 +28,7 @@ import { useCatalog } from '../context/CatalogContext';
 import { usePlayback } from '../context/PlaybackContext';
 import { convertImageFileTo16x9DataUrl } from '../lib/thumbnail16x9';
 import {
+  COLLECTION_OPTIONS,
   GENRE_OPTIONS,
   INDUSTRY_OPTIONS,
   LANGUAGE_OPTIONS,
@@ -36,6 +37,8 @@ import {
   USER_FREE_STORAGE_PB,
   USER_STORAGE_MULTIPLIER,
   computeVaultUsageStats,
+  formatBytesCompact,
+  inferClientPrintType,
   normalizeDuplicateKey,
   summarizeSeriesDuration,
 } from '../lib/validation';
@@ -44,6 +47,7 @@ import type {
   AutoMetadataSuggestion,
   ContentItem,
   ContentType,
+  PrintType,
   SeriesEpisode,
   StreamQuality,
 } from '../types/streamvault';
@@ -71,7 +75,15 @@ interface MyStoragePageProps {
 }
 
 export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
-  const { user, profile, openAuthModal, toggleStorageItem, applyStorageItemIds } = useAuth();
+  const {
+    user,
+    profile,
+    privateStorageItems,
+    openAuthModal,
+    toggleStorageItem,
+    applyStorageItemIds,
+    removePrivateStorageItem,
+  } = useAuth();
   const { items, fetchAutoMetadata, publishUserContent, deleteUserUpload } = useCatalog();
   const { prefetchProbe, requestPlay } = usePlayback();
 
@@ -87,7 +99,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [customLanguage, setCustomLanguage] = useState('');
   const [customIndustry, setCustomIndustry] = useState('');
   const [customGenres, setCustomGenres] = useState<string[]>([]);
+  const [customCollections, setCustomCollections] = useState<string[]>([]);
   const [qualityChoice, setQualityChoice] = useState<'auto' | StreamQuality>('auto');
+  const [printChoice, setPrintChoice] = useState<'auto' | PrintType>('auto');
+  const [urlDetectedPrint, setUrlDetectedPrint] = useState<'HD' | 'HQ' | 'unknown'>('unknown');
+  const [printVerifyHighlight, setPrintVerifyHighlight] = useState(false);
   const [detectedSizeBytes, setDetectedSizeBytes] = useState<number | undefined>(undefined);
   const [sourceMagnet, setSourceMagnet] = useState<string | undefined>(undefined);
   const [torrentNotice, setTorrentNotice] = useState<TorrentResolveNotice | null>(null);
@@ -125,13 +141,20 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     );
   }, [items, streamUrl, title, year]);
 
+  const combinedUserItems = useMemo(() => {
+    const map = new Map<string, ContentItem>();
+    for (const item of privateStorageItems) map.set(item.id, item);
+    for (const item of items) map.set(item.id, item);
+    return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }, [items, privateStorageItems]);
+
   const { allStorageItems, myUploadedItems, savedOnlyItems } = useMemo(() => {
     if (!user) {
       return { allStorageItems: [], myUploadedItems: [], savedOnlyItems: [] };
     }
     const storageSet = new Set(profile?.storageItemIds ?? []);
-    const uploaded = items.filter((item) => item.uploadedByUid === user.uid);
-    const allSaved = items.filter(
+    const uploaded = combinedUserItems.filter((item) => item.uploadedByUid === user.uid);
+    const allSaved = combinedUserItems.filter(
       (item) => storageSet.has(item.id) || item.uploadedByUid === user.uid,
     );
     const savedOnly = allSaved.filter((item) => item.uploadedByUid !== user.uid);
@@ -140,7 +163,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       myUploadedItems: uploaded,
       savedOnlyItems: savedOnly,
     };
-  }, [items, profile?.storageItemIds, user]);
+  }, [combinedUserItems, profile?.storageItemIds, user]);
 
   const displayedItems =
     libraryTab === 'uploads'
@@ -192,11 +215,17 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     }
 
     if (data.kind === 'torrent' && data.parsed) {
-      const p = data.parsed;
+      const p = data.parsed as typeof data.parsed & {
+        printType?: 'HD' | 'HQ' | 'unknown';
+      };
       if (p.title) setTitle(p.title);
       if (p.year) setYear(p.year);
       if (p.language && !customLanguage.trim()) setCustomLanguage(p.language);
       if (p.quality) setQualityChoice(p.quality);
+      if (p.printType === 'HD' || p.printType === 'HQ') {
+        setUrlDetectedPrint(p.printType);
+        setPrintChoice('auto');
+      }
       if (p.sizeBytes) setDetectedSizeBytes(p.sizeBytes);
       setSourceMagnet(p.magnetUri);
 
@@ -245,9 +274,38 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
     if (data.kind === 'direct_url') {
       setTorrentNotice(null);
-      if (data.sizeBytes) setDetectedSizeBytes(data.sizeBytes);
+      const d = data as { printType?: 'HD' | 'HQ' | 'unknown'; sizeBytes?: number };
+      if (d.sizeBytes) setDetectedSizeBytes(d.sizeBytes);
+      if (d.printType === 'HD' || d.printType === 'HQ') {
+        setUrlDetectedPrint(d.printType);
+      }
     }
   };
+
+  const localUrlPrint = useMemo(
+    () => inferClientPrintType(effectiveStreamUrl),
+    [effectiveStreamUrl],
+  );
+  const autoDetectedPrint: 'HD' | 'HQ' | 'unknown' =
+    localUrlPrint !== 'unknown'
+      ? localUrlPrint
+      : urlDetectedPrint !== 'unknown'
+        ? urlDetectedPrint
+        : isAutoPreviewFresh && autoPreview?.printType && autoPreview.printType !== 'unknown'
+          ? autoPreview.printType
+          : 'unknown';
+  const effectivePrintType: 'HD' | 'HQ' | 'unknown' =
+    printChoice !== 'auto' ? printChoice : autoDetectedPrint;
+  const displaySizeLabel = formatBytesCompact(
+    detectedSizeBytes ?? (isAutoPreviewFresh ? autoPreview?.sizeBytes : undefined),
+  );
+
+  useEffect(() => {
+    setPrintChoice('auto');
+    setUrlDetectedPrint('unknown');
+    setPrintVerifyHighlight(false);
+    setDetectedSizeBytes(undefined);
+  }, [effectiveStreamUrl]);
 
   const inspectOrResolveInput = async (rawValue: string) => {
     const val = rawValue.trim();
@@ -445,6 +503,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       genre: candidate.genre,
       language: candidate.language,
       industry: candidate.industry,
+      collections: candidate.collections,
       description: candidate.description,
       thumbnailUrl: candidate.thumbnailUrl,
       thumbnailAspect: candidate.thumbnailAspect,
@@ -547,6 +606,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       toast.error('Paste a valid stream URL (.mp4, .m3u8, .mkv, or Seedr CDN link).');
       return;
     }
+    if (effectivePrintType === 'unknown') {
+      setPrintVerifyHighlight(true);
+      toast.error('Verify whether this link is a Real HD Print or Theatre / HQ Print before publishing.');
+      return;
+    }
 
     const activePreview = isAutoPreviewFresh ? autoPreview : null;
 
@@ -581,6 +645,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       const effectiveIndustry = customIndustry.trim() || activePreview?.industry;
       const effectiveGenres =
         customGenres.length > 0 ? customGenres : activePreview?.genre;
+      const effectiveCollections =
+        customCollections.length > 0 ? customCollections : activePreview?.collections;
       const res = await publishUserContent({
         title: title.trim(),
         type,
@@ -589,7 +655,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         ...(activeFolderId ? { folderId: activeFolderId } : {}),
         ...(customLanguage.trim() ? { language: customLanguage.trim() } : {}),
         ...(effectiveQuality ? { quality: effectiveQuality } : {}),
-        ...(detectedSizeBytes ? { sizeBytes: detectedSizeBytes } : {}),
+        printType: effectivePrintType,
+        ...(detectedSizeBytes || activePreview?.sizeBytes
+          ? { sizeBytes: detectedSizeBytes || activePreview?.sizeBytes }
+          : {}),
         ...(sourceMagnet ? { sourceMagnet } : {}),
         ...(resolvedThumbToSend !== undefined ? { thumbnailUrl: resolvedThumbToSend } : {}),
         ...(activePreview?.description ? { description: activePreview.description } : {}),
@@ -597,6 +666,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         ...(activePreview?.imdb ? { imdb: activePreview.imdb } : {}),
         ...(activePreview?.duration ? { duration: activePreview.duration } : {}),
         ...(effectiveIndustry ? { industry: effectiveIndustry } : {}),
+        ...(effectiveCollections && effectiveCollections.length > 0
+          ? { collections: effectiveCollections }
+          : {}),
         ...(builtEpisodes && builtEpisodes.length > 0
           ? {
               seasons: [
@@ -610,7 +682,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           : {}),
       });
 
-      applyStorageItemIds(res.storageItemIds, res.fileSystem);
+      applyStorageItemIds(res.storageItemIds, res.fileSystem, res.item);
       toast.success(res.message);
 
       setTitle('');
@@ -619,7 +691,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setCustomLanguage('');
       setCustomIndustry('');
       setCustomGenres([]);
+      setCustomCollections([]);
       setQualityChoice('auto');
+      setPrintChoice('auto');
+      setUrlDetectedPrint('unknown');
+      setPrintVerifyHighlight(false);
       setDetectedSizeBytes(undefined);
       setSourceMagnet(undefined);
       setTorrentNotice(null);
@@ -895,6 +971,45 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       className="hidden"
                     />
                   </label>
+                  <div className="space-y-2 md:col-span-2 pt-2 border-t border-zinc-900/70">
+                    <span className="block text-xs font-medium text-zinc-300">
+                      Universe Collections (Listed alongside Hollywood / Industry — Auto-detected for MCU &amp; DC)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCustomCollections([])}
+                        className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                          customCollections.length === 0
+                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
+                            : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Auto
+                      </button>
+                      {COLLECTION_OPTIONS.map((col) => {
+                        const picked = customCollections.includes(col);
+                        return (
+                          <button
+                            key={col}
+                            type="button"
+                            onClick={() =>
+                              setCustomCollections((prev) =>
+                                prev.includes(col) ? prev.filter((c) => c !== col) : [...prev, col],
+                              )
+                            }
+                            className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                              picked
+                                ? 'bg-sky-500 border-sky-400 text-zinc-950 font-bold'
+                                : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                            }`}
+                          >
+                            {col}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -945,9 +1060,89 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
               )}
             </div>
             <span className="text-[11px] text-zinc-500">
-              Public Community auto-keeps best 1080p/720p &amp; skips lower-quality duplicates.
+              {displaySizeLabel ? `Detected Size: ${displaySizeLabel} · ` : ''}
+              Higher bitrate/GB copies win within the same quality tier; HQ theatre prints stay private.
             </span>
           </div>
+
+          {/* Print Type Verification Prompt (True HD vs Theatre / HQ Print) */}
+          {effectiveStreamUrl.length > 0 && (
+            <div
+              className={`rounded-xl border p-3.5 text-xs space-y-2.5 transition-colors ${
+                effectivePrintType === 'HD'
+                  ? 'border-emerald-500/35 bg-emerald-950/15 text-emerald-200'
+                  : effectivePrintType === 'HQ'
+                    ? 'border-amber-500/40 bg-amber-950/20 text-amber-200'
+                    : printVerifyHighlight
+                      ? 'border-[#E50914] bg-[#E50914]/10 text-zinc-100 ring-2 ring-[#E50914]/30'
+                      : 'border-amber-500/45 bg-amber-950/15 text-zinc-100'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold flex items-center gap-2">
+                  <ShieldCheck
+                    className={`w-4 h-4 shrink-0 ${
+                      effectivePrintType === 'HD'
+                        ? 'text-emerald-400'
+                        : effectivePrintType === 'HQ'
+                          ? 'text-amber-400'
+                          : 'text-amber-300'
+                    }`}
+                  />
+                  <span>
+                    {effectivePrintType === 'HD'
+                      ? autoDetectedPrint === 'HD'
+                        ? 'Auto-Verified: Real HD Print (WEB-DL / HDRip / BluRay) — Publishes to Public + My Storage'
+                        : 'Verified by You: Real HD Print — Publishes to Public Community + My Storage'
+                      : effectivePrintType === 'HQ'
+                        ? autoDetectedPrint === 'HQ'
+                          ? 'Detected Theatre / HQ Print (PreDVD / CAM / HQ) — Private to Your 15 PB My Storage Only'
+                          : 'Marked as Theatre / HQ Print — Private to Your 15 PB My Storage Only (Hidden from Public)'
+                        : 'Verify Print Quality Required (Could not auto-detect from URL)'}
+                  </span>
+                </div>
+                {effectivePrintType !== 'unknown' && (
+                  <button
+                    type="button"
+                    onClick={() => setPrintChoice(effectivePrintType === 'HD' ? 'HQ' : 'HD')}
+                    className="text-[11px] underline underline-offset-4 text-zinc-300 hover:text-white cursor-pointer"
+                  >
+                    Switch to {effectivePrintType === 'HD' ? 'Theatre / HQ Print' : 'Real HD Print'}
+                  </button>
+                )}
+              </div>
+
+              {effectivePrintType === 'unknown' && (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-zinc-300">
+                    Public Community only lists verified HD prints (no Theatre / HQ prints). Confirm what type of print this link contains:
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPrintChoice('HD');
+                        setPrintVerifyHighlight(false);
+                      }}
+                      className="min-h-10 px-3 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/50 text-emerald-200 font-semibold text-xs text-left cursor-pointer transition-colors"
+                    >
+                      Real HD Print (WEB-DL / HDRip / BluRay)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPrintChoice('HQ');
+                        setPrintVerifyHighlight(false);
+                      }}
+                      className="min-h-10 px-3 py-2 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/50 text-amber-200 font-semibold text-xs text-left cursor-pointer transition-colors"
+                    >
+                      Theatre / HQ Print (CAM / PreDVD — Private Only)
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Torrent / Seedr Cloud Resolution Banner */}
           {torrentNotice && (
@@ -967,7 +1162,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                   <Magnet className="w-4 h-4 shrink-0 mt-0.5" />
                 )}
                 <div className="min-w-0 flex-1 space-y-2">
-                  <p className="font-medium break-words">{torrentNotice.message}</p>
+                  <p className="font-medium wrap-break-word">{torrentNotice.message}</p>
                   {torrentNotice.status === 'downloading' && (
                     <div className="w-full h-1.5 rounded-full bg-zinc-950 overflow-hidden">
                       <div
@@ -1111,17 +1306,18 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     {(qualityChoice !== 'auto' || autoPreview.quality) && (
                       <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-zinc-900 border border-zinc-700 text-amber-300">
                         {qualityChoice !== 'auto' ? qualityChoice : autoPreview.quality}
+                        {displaySizeLabel ? ` · ${displaySizeLabel}` : ''}
                       </span>
                     )}
                     {autoPreview.country && (
-                      <span className="text-[11px] text-zinc-400 break-words">{autoPreview.country}</span>
+                      <span className="text-[11px] text-zinc-400 wrap-break-word">{autoPreview.country}</span>
                     )}
                     {fetchingMeta && (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-400" />
                     )}
                   </div>
 
-                  <p className="text-sm font-semibold text-white break-words line-clamp-2">
+                  <p className="text-sm font-semibold text-white wrap-break-word line-clamp-2">
                     {autoPreview.title} · {autoPreview.year} · IMDb {autoPreview.imdb.toFixed(1)} ·{' '}
                     {autoPreview.duration}
                   </p>
@@ -1129,6 +1325,14 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <span className="px-2 py-0.5 rounded bg-[#E50914]/15 border border-[#E50914]/35 text-[#ff858b] text-[10px] font-semibold">
                       {customIndustry.trim() || autoPreview.industry}
                     </span>
+                    {(customCollections.length > 0 ? customCollections : autoPreview.collections ?? []).map((col) => (
+                      <span
+                        key={col}
+                        className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[10px] font-bold"
+                      >
+                        {col}
+                      </span>
+                    ))}
                     {(customGenres.length > 0 ? customGenres : autoPreview.genre).map((g) => (
                       <span
                         key={g}
@@ -1139,7 +1343,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     ))}
                   </div>
                   {(autoPreview.cast?.length || autoPreview.director) && (
-                    <p className="text-[11px] text-zinc-300 break-words line-clamp-2">
+                    <p className="text-[11px] text-zinc-300 wrap-break-word line-clamp-2">
                       {autoPreview.cast && autoPreview.cast.length > 0
                         ? `Cast: ${autoPreview.cast.join(', ')}`
                         : ''}
@@ -1147,7 +1351,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       {autoPreview.director ? `Director: ${autoPreview.director}` : ''}
                     </p>
                   )}
-                  <p className="text-xs text-zinc-400 break-words line-clamp-2">{autoPreview.description}</p>
+                  <p className="text-xs text-zinc-400 wrap-break-word line-clamp-2">{autoPreview.description}</p>
                 </div>
               </div>
 
@@ -1366,6 +1570,45 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       })}
                     </div>
                   </div>
+                  <div className="space-y-2 md:col-span-2 pt-2 border-t border-zinc-900/70">
+                    <span className="block text-xs font-medium text-zinc-300">
+                      Universe Collections (Listed alongside Hollywood / Industry — Auto-detected for MCU &amp; DC)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCustomCollections([])}
+                        className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                          customCollections.length === 0
+                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
+                            : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Auto
+                      </button>
+                      {COLLECTION_OPTIONS.map((col) => {
+                        const picked = customCollections.includes(col);
+                        return (
+                          <button
+                            key={col}
+                            type="button"
+                            onClick={() =>
+                              setCustomCollections((prev) =>
+                                prev.includes(col) ? prev.filter((c) => c !== col) : [...prev, col],
+                              )
+                            }
+                            className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                              picked
+                                ? 'bg-sky-500 border-sky-400 text-zinc-950 font-bold'
+                                : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                            }`}
+                          >
+                            {col}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -1433,7 +1676,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           </div>
         ) : libraryTab === 'files' ? (
           <YourFilesManager
-            items={items}
+            items={combinedUserItems}
             currentFolderId={activeFolderId}
             onFolderChange={setActiveFolderId}
             onPlayItem={playCatalogItem}
@@ -1474,12 +1717,18 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
                       <span
                         className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide ${
-                          item.uploadSource === 'community'
-                            ? 'bg-emerald-500/90 text-zinc-950'
-                            : 'bg-zinc-950/85 text-zinc-200 border border-zinc-700'
+                          item.privateOnly || item.printType === 'HQ'
+                            ? 'bg-amber-500/90 text-zinc-950'
+                            : item.uploadSource === 'community'
+                              ? 'bg-emerald-500/90 text-zinc-950'
+                              : 'bg-zinc-950/85 text-zinc-200 border border-zinc-700'
                         }`}
                       >
-                        {item.uploadSource === 'community' ? 'Community' : 'Vault'}
+                        {item.privateOnly || item.printType === 'HQ'
+                          ? 'Private HQ'
+                          : item.uploadSource === 'community'
+                            ? 'Community'
+                            : 'Vault'}
                       </span>
                     </div>
                     <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
@@ -1553,6 +1802,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                           onClick={async () => {
                             try {
                               await deleteUserUpload(item.id);
+                              removePrivateStorageItem(item.id);
                               toast.success(`Deleted "${item.title}"`);
                             } catch (err) {
                               toast.error(err instanceof Error ? err.message : 'Unable to delete');

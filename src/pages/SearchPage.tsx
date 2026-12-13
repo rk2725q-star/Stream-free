@@ -38,6 +38,9 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
     const set = new Set<string>(INDUSTRY_OPTIONS);
     for (const item of items) {
       if (item.industry) set.add(item.industry);
+      for (const col of item.collections ?? []) {
+        if (col.trim()) set.add(col.trim());
+      }
     }
     return Array.from(set);
   }, [items]);
@@ -65,13 +68,20 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
     return items.filter((item) => {
       if (typeFilter !== 'all' && item.type !== typeFilter) return false;
       if (genreFilter !== 'all' && !item.genre.includes(genreFilter)) return false;
-      if (industryFilter !== 'all' && item.industry !== industryFilter) return false;
+      if (
+        industryFilter !== 'all' &&
+        item.industry !== industryFilter &&
+        !(item.collections ?? []).includes(industryFilter)
+      ) {
+        return false;
+      }
       if (yearFilter !== 'all' && String(item.year) !== yearFilter) return false;
       if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
         item.description.toLowerCase().includes(q) ||
         item.industry.toLowerCase().includes(q) ||
+        (item.collections ?? []).some((c) => c.toLowerCase().includes(q)) ||
         item.genre.some((g) => g.toLowerCase().includes(q)) ||
         String(item.year).includes(q) ||
         item.language.toLowerCase().includes(q)

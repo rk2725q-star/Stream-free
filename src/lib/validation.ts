@@ -60,6 +60,35 @@ export const INDUSTRY_OPTIONS = [
   'World Cinema',
 ] as const;
 
+export const COLLECTION_OPTIONS = ['MCU', 'DC'] as const;
+
+const CLIENT_THEATRE_PRINT_RE =
+  /\b(hq|hqrip|hq-?cam|hq-?dvd|predvd|pre-?dvd|hdcam|hd-?cam|camrip|cam-?rip|cam|telesync|hdts|ts-?rip|telecine|dvdscr|screener|line\s*audio|clean\s*audio|s-?print|theatre|theater|v2\s*hq)\b/i;
+
+const CLIENT_TRUE_HD_PRINT_RE =
+  /\b(web-?dl|webrip|web-?hd|hdrip|hd-?rip|bluray|blu-?ray|bdrip|brrip|hdtv|remux|truehd|amzn|netflix|\bnf\b|dsnp|hotstar|zee5|sonyliv|aha|sunnxt|jiocinema|jiohotstar|atvp)\b/i;
+
+export function inferClientPrintType(input?: string): 'HD' | 'HQ' | 'unknown' {
+  if (!input) return 'unknown';
+  let decoded = input;
+  try {
+    decoded = decodeURIComponent(input);
+  } catch {
+    // Keep raw
+  }
+  const normalized = decoded.replace(/[._+[\]()-]+/g, ' ');
+  if (CLIENT_THEATRE_PRINT_RE.test(normalized)) return 'HQ';
+  if (CLIENT_TRUE_HD_PRINT_RE.test(normalized)) return 'HD';
+  return 'unknown';
+}
+
+export function formatBytesCompact(bytes?: number): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null;
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+  if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
 export function inferIndustryFromLanguage(language?: string): string {
   const lang = (language || '').trim().toLowerCase();
   if (lang.includes('tamil')) return 'Tamil (Kollywood)';

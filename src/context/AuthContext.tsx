@@ -24,6 +24,7 @@ interface AuthContextValue {
   user: AuthUser | null;
   profile: UserProfile | null;
   watchHistory: WatchProgress[];
+  privateStorageItems: ContentItem[];
   authModalOpen: boolean;
   authModalTab: 'user' | 'admin';
   setAuthModalOpen: (open: boolean) => void;
@@ -33,7 +34,12 @@ interface AuthContextValue {
   logout: () => Promise<void>;
   toggleWatchlist: (contentId: string) => Promise<void>;
   toggleStorageItem: (contentId: string) => Promise<void>;
-  applyStorageItemIds: (storageItemIds: string[], fileSystem?: UserPrivateFileSystem) => void;
+  applyStorageItemIds: (
+    storageItemIds: string[],
+    fileSystem?: UserPrivateFileSystem,
+    privateItem?: ContentItem,
+  ) => void;
+  removePrivateStorageItem: (contentId: string) => void;
   mutateUserFiles: (payload: UserFileManagerAction) => Promise<UserPrivateFileSystem>;
   saveWatchProgress: (content: ContentItem, position: number, durationSec: number) => Promise<void>;
   getLocalProgress: (contentId: string) => number;
@@ -45,6 +51,7 @@ interface AuthMePayload {
   user: AuthUser | null;
   profile: UserProfile | null;
   watchHistory: WatchProgress[];
+  privateStorageItems?: ContentItem[];
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -52,6 +59,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [watchHistory, setWatchHistory] = useState<WatchProgress[]>([]);
+  const [privateStorageItems, setPrivateStorageItems] = useState<ContentItem[]>([]);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalTab, setAuthModalTab] = useState<'user' | 'admin'>('user');
 
@@ -64,6 +72,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(data.user ?? null);
     setProfile(data.profile ?? null);
     setWatchHistory(Array.isArray(data.watchHistory) ? data.watchHistory : []);
+    if (Array.isArray(data.privateStorageItems)) {
+      setPrivateStorageItems(data.privateStorageItems);
+    } else if (!data.user) {
+      setPrivateStorageItems([]);
+    }
   }, []);
 
   useEffect(() => {
@@ -140,6 +153,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
     setProfile(null);
     setWatchHistory([]);
+    setPrivateStorageItems([]);
     toast.success('Signed out');
   }, []);
 
@@ -183,7 +197,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const applyStorageItemIds = useCallback(
-    (storageItemIds: string[], fileSystem?: UserPrivateFileSystem) => {
+    (
+      storageItemIds: string[],
+      fileSystem?: UserPrivateFileSystem,
+      privateItem?: ContentItem,
+    ) => {
       setProfile((prev) =>
         prev
           ? {
@@ -194,9 +212,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             }
           : prev,
       );
+      if (privateItem && (privateItem.privateOnly || privateItem.printType === 'HQ')) {
+        setPrivateStorageItems((prev) => [
+          privateItem,
+          ...prev.filter((i) => i.id !== privateItem.id),
+        ]);
+      }
     },
     [],
   );
+
+  const removePrivateStorageItem = useCallback((contentId: string) => {
+    setPrivateStorageItems((prev) => prev.filter((i) => i.id !== contentId));
+  }, []);
 
   const toggleStorageItem = useCallback(
     async (contentId: string) => {
@@ -330,6 +358,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         profile,
         watchHistory,
+        privateStorageItems,
         authModalOpen,
         authModalTab,
         setAuthModalOpen,
@@ -340,6 +369,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         toggleWatchlist,
         toggleStorageItem,
         applyStorageItemIds,
+        removePrivateStorageItem,
         mutateUserFiles,
         saveWatchProgress,
         getLocalProgress,

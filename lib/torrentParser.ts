@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import {
   inferLanguageFromUrl,
+  inferPrintTypeFromTextOrUrl,
   inferQualityFromTextOrUrl,
+  type PrintType,
   type StreamQuality,
 } from './communityMetadata.js';
 
@@ -16,6 +18,8 @@ export interface ParsedTorrentInfo {
   year?: number;
   language?: string | null;
   quality?: StreamQuality | null;
+  printType?: PrintType | 'unknown';
+  printLabel?: string | null;
 }
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|webm|avi|mov|m4v|ts|m2ts)$/i;
@@ -43,6 +47,8 @@ export function extractReleaseDetailsFromName(
   year?: number;
   language?: string | null;
   quality?: StreamQuality | null;
+  printType?: PrintType | 'unknown';
+  printLabel?: string | null;
   sizeBytes?: number;
 } {
   let cleaned = rawName.trim();
@@ -53,6 +59,7 @@ export function extractReleaseDetailsFromName(
   }
 
   const quality = inferQualityFromTextOrUrl(cleaned);
+  const printInfo = inferPrintTypeFromTextOrUrl(cleaned);
   const language = inferLanguageFromUrl(cleaned);
 
   // Extract size from name if xl= bytes wasn't supplied
@@ -105,6 +112,8 @@ export function extractReleaseDetailsFromName(
     year,
     language,
     quality,
+    printType: printInfo.printType,
+    printLabel: printInfo.label,
     sizeBytes: resolvedSize,
   };
 }
@@ -150,6 +159,8 @@ export function parseMagnetUri(rawMagnet: string): ParsedTorrentInfo | null {
     year: meta.year,
     language: meta.language,
     quality: meta.quality,
+    printType: meta.printType,
+    printLabel: meta.printLabel,
   };
 }
 
@@ -314,5 +325,7 @@ export function parseTorrentBuffer(buf: Buffer): ParsedTorrentInfo {
     year: meta.year,
     language: meta.language,
     quality: meta.quality,
+    printType: meta.printType,
+    printLabel: meta.printLabel,
   };
 }

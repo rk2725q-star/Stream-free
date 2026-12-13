@@ -464,13 +464,15 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       }
 
       const published = data.item;
-      recentDeletesRef.current.delete(published.id);
-      recentWritesRef.current.set(published.id, { item: published, at: Date.now() });
-      setServerItems((prev) => {
-        const next = [published, ...prev.filter((i) => i.id !== published.id)];
-        writeCachedCatalog(next);
-        return next;
-      });
+      if (!published.privateOnly && published.printType !== 'HQ') {
+        recentDeletesRef.current.delete(published.id);
+        recentWritesRef.current.set(published.id, { item: published, at: Date.now() });
+        setServerItems((prev) => {
+          const next = [published, ...prev.filter((i) => i.id !== published.id)];
+          writeCachedCatalog(next);
+          return next;
+        });
+      }
 
       return {
         status: data.status,

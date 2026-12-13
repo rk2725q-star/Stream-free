@@ -33,7 +33,7 @@ interface WatchPageProps {
 
 export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPageProps) {
   const { items, loading, recordPlayView } = useCatalog();
-  const { profile, toggleWatchlist, toggleStorageItem } = useAuth();
+  const { profile, privateStorageItems, toggleWatchlist, toggleStorageItem } = useAuth();
   const { playbackMode, setPlaybackMode, getCachedProbe, prefetchProbe, launchVlc, requestPlay } = usePlayback();
 
   const playerRef = useRef<VideoPlayerHandle | null>(null);
@@ -51,8 +51,11 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   const [probingStream, setProbingStream] = useState(false);
 
   const content = useMemo(
-    () => items.find((item) => item.id === contentId) ?? null,
-    [items, contentId],
+    () =>
+      items.find((item) => item.id === contentId) ??
+      privateStorageItems.find((item) => item.id === contentId) ??
+      null,
+    [items, privateStorageItems, contentId],
   );
 
   const seasons = useMemo(() => {
