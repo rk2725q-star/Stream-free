@@ -115,6 +115,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [sourceMagnet, setSourceMagnet] = useState<string | undefined>(undefined);
   const [torrentNotice, setTorrentNotice] = useState<TorrentResolveNotice | null>(null);
   const [tgVaultOpen, setTgVaultOpen] = useState(false);
+  const [tgVaultTarget, setTgVaultTarget] = useState<'movie' | number>('movie');
+  const [tgVaultFilter, setTgVaultFilter] = useState('');
   const [tgVaultLoading, setTgVaultLoading] = useState(false);
   const [tgVaultVideos, setTgVaultVideos] = useState<EnrichedVaultVideo[]>([]);
   const [customThumbnailUrl, setCustomThumbnailUrl] = useState('');
@@ -209,11 +211,44 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     };
     streamUrl?: string;
     quality?: StreamQuality | null;
+    printType?: 'HD' | 'HQ' | 'unknown';
     sizeBytes?: number;
+    found?: boolean;
+    fileName?: string;
+    title?: string;
+    year?: number;
     error?: string;
     needsTorrentFileOrMagnet?: boolean;
     fallbackTitle?: string;
   }) => {
+    if (data.kind === 'telegram_vault') {
+      if (data.found && data.streamUrl) {
+        setStreamUrl(data.streamUrl);
+        if (data.title && !title.trim()) setTitle(data.title);
+        if (data.year) setYear(data.year);
+        if (data.quality) setQualityChoice(data.quality);
+        if (data.printType === 'HD' || data.printType === 'HQ') {
+          setUrlDetectedPrint(data.printType);
+          setPrintChoice('auto');
+        }
+        if (data.sizeBytes) setDetectedSizeBytes(data.sizeBytes);
+        setTorrentNotice({
+          status: 'ready',
+          message: `Telegram Vault video ready (${data.fileName || 'Telegram media'}) — streams 24/7 across Browser, VLC & Download!`,
+          fileName: data.fileName,
+          streamUrl: data.streamUrl,
+        });
+      } else {
+        setTorrentNotice({
+          status: 'error',
+          message:
+            data.error ||
+            'Video not found in your Telegram Vault channel. Forward/leech it there and pick it via Telegram Vault.',
+        });
+      }
+      return;
+    }
+
     if (data.kind === 'blocked_torrent_url') {
       if (data.fallbackTitle && !title.trim()) setTitle(data.fallbackTitle);
       setTorrentNotice({
@@ -325,16 +360,21 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const inspectOrResolveInput = async (rawValue: string) => {
     const val = rawValue.trim();
     if (!user || !val) return;
+    const isTelegramLink =
+      /^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)\d+/i.test(val) ||
+      /^https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/\d+|[A-Za-z0-9_]{3,64})\/\d+/i.test(val);
     const isTorrentOrMagnet =
       /^magnet:\?xt=urn:btih:/i.test(val) || /\.torrent(\?|$)|attachment\.php/i.test(val);
-    if (!isTorrentOrMagnet) {
+    if (!isTorrentOrMagnet && !isTelegramLink) {
       setTorrentNotice(null);
       return;
     }
 
     setTorrentNotice({
       status: 'resolving',
-      message: 'Parsing torrent metadata & checking Custom Torrent Engine...',
+      message: isTelegramLink
+        ? 'Checking Telegram Vault channel file metadata...'
+        : 'Parsing torrent metadata & checking Custom Torrent Engine...',
     });
     try {
       const res = await fetch('/api/torrent/resolve', {
@@ -407,16 +447,15 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     }
   };
 
-  const loadTelegramVaultVideos = async () => {
+  const fetchTelegramVaultVideos = async (force = false) => {
     if (!user) {
       openAuthModal('user');
       return;
     }
-    setTgVaultOpen((v) => !v);
-    if (tgVaultOpen && tgVaultVideos.length > 0) return;
+    if (!force && tgVaultVideos.length > 0) return;
     setTgVaultLoading(true);
     try {
-      const res = await fetch('/api/tg/videos', { credentials: 'include' });
+      const res = await fetch('/api/tg/videos?limit=60', { credentials: 'include' });
       const data = (await res.json()) as {
         connected?: boolean;
         videos?: EnrichedVaultVideo[];
@@ -434,6 +473,144 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setTgVaultLoading(false);
     }
   };
+
+  const openTelegramVaultPicker = async (target: 'movie' | number = 'movie') => {
+    if (!user) {
+      openAuthModal('user');
+      return;
+    }
+    const isSameTargetOpen = tgVaultOpen && tgVaultTarget === target;
+    if (isSameTargetOpen) {
+      setTgVaultOpen(false);
+      return;
+    }
+    setTgVaultTarget(target);
+    setTgVaultOpen(true);
+    await fetchTelegramVaultVideos(false);
+  };
+
+  const handleSelectTelegramVideo = (v: EnrichedVaultVideo) => {
+    if (typeof tgVaultTarget === 'number') {
+      const targetIdx = tgVaultTarget;
+      setSeriesEpisodes((prev) =>
+        prev.map((row, idx) =>
+          idx === targetIdx
+            ? {
+                ...row,
+                streamUrl: v.streamUrl,
+                title:
+                  row.title === `Episode ${idx + 1}` && v.suggestedTitle
+                    ? `${v.suggestedTitle} · Ep ${idx + 1}`
+                    : row.title,
+              }
+            : row,
+        ),
+      );
+    } else {
+      setStreamUrl(v.streamUrl);
+    }
+    if (v.suggestedTitle && !title.trim()) setTitle(v.suggestedTitle);
+    if (v.suggestedYear) setYear(v.suggestedYear);
+    if (v.quality) setQualityChoice(v.quality);
+    if (v.printType === 'HD' || v.printType === 'HQ') {
+      setUrlDetectedPrint(v.printType);
+      setPrintChoice('auto');
+    }
+    setDetectedSizeBytes(v.sizeBytes);
+    setTorrentNotice({
+      status: 'ready',
+      message: `Telegram Vault video selected (${v.fileName}) — streams 24/7 with HTTP 206 seeking across Browser, VLC & Download!`,
+      fileName: v.fileName,
+      streamUrl: v.streamUrl,
+    });
+    setTgVaultOpen(false);
+    toast.success(`Selected "${v.fileName}" from Telegram Vault!`);
+  };
+
+  const filteredTelegramVideos = useMemo(() => {
+    const q = tgVaultFilter.trim().toLowerCase();
+    if (!q) return tgVaultVideos;
+    return tgVaultVideos.filter(
+      (v) =>
+        v.fileName.toLowerCase().includes(q) ||
+        (v.suggestedTitle && v.suggestedTitle.toLowerCase().includes(q)),
+    );
+  }, [tgVaultFilter, tgVaultVideos]);
+
+  const renderTelegramVaultDrawer = () => (
+    <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5">
+          <Cloud className="w-3.5 h-3.5 text-sky-400" />
+          Telegram Vault Channel Videos ($0 Serverless Streaming)
+          {typeof tgVaultTarget === 'number' ? ` · Episode ${tgVaultTarget + 1}` : ''}
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={tgVaultLoading}
+            onClick={() => void fetchTelegramVaultVideos(true)}
+            className="text-[11px] text-sky-300 hover:text-white cursor-pointer disabled:opacity-50"
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => setTgVaultOpen(false)}
+            className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+
+      {tgVaultVideos.length > 4 && (
+        <input
+          type="search"
+          value={tgVaultFilter}
+          onChange={(e) => setTgVaultFilter(e.target.value)}
+          placeholder="Filter Telegram Vault videos by movie or episode name..."
+          className="w-full px-3 py-1.5 rounded-lg bg-zinc-950/90 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-sky-500/50"
+        />
+      )}
+
+      {tgVaultLoading ? (
+        <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-300">
+          <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+          Loading videos from your Telegram Vault channel...
+        </div>
+      ) : tgVaultVideos.length === 0 ? (
+        <p className="text-xs text-zinc-400 leading-relaxed">
+          No video files found in your Telegram Vault channel yet. Forward or leech any movie/episode (up to 2 GB) into your connected StreamVault Private Storage channel on Telegram, then click Refresh.
+        </p>
+      ) : filteredTelegramVideos.length === 0 ? (
+        <p className="text-xs text-zinc-400">No Telegram Vault videos match &ldquo;{tgVaultFilter}&rdquo;.</p>
+      ) : (
+        <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+          {filteredTelegramVideos.map((v) => (
+            <button
+              key={v.messageId}
+              type="button"
+              onClick={() => handleSelectTelegramVideo(v)}
+              className="w-full text-left px-3 py-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+            >
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-white truncate">{v.fileName}</p>
+                <p className="text-[11px] text-zinc-400">
+                  {formatBytesCompact(v.sizeBytes)}
+                  {v.quality ? ` · ${v.quality}` : ''}
+                  {v.printType && v.printType !== 'unknown' ? ` · ${v.printType}` : ''}
+                </p>
+              </div>
+              <span className="shrink-0 px-2 py-1 rounded-md bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-semibold">
+                Select
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 
   // Poll Custom Torrent Engine progress when buffering metadata/pieces
   useEffect(() => {
@@ -998,13 +1175,13 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         void inspectOrResolveInput(streamUrl);
                       }
                     }}
-                    placeholder="https://..., magnet:?xt=..., .torrent link, or tg://msg/..."
+                    placeholder="https://..., t.me/..., tg://msg/..., or magnet:?xt=..."
                     className="w-full min-w-0 flex-1 px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                   />
                   <button
                     type="button"
                     title="Pick video stored in Telegram Vault ($0 free)"
-                    onClick={() => void loadTelegramVaultVideos()}
+                    onClick={() => void openTelegramVaultPicker('movie')}
                     className="min-h-10.5 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-sky-300 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
                     <Cloud className="w-3.5 h-3.5" />
@@ -1024,76 +1201,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     />
                   </label>
                 </div>
-                {tgVaultOpen && (
-                  <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5">
-                        <Cloud className="w-3.5 h-3.5 text-sky-400" />
-                        Telegram Vault Channel Videos ($0 Serverless Streaming)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTgVaultOpen(false);
-                        }}
-                        className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                      >
-                        Close
-                      </button>
-                    </div>
-                    {tgVaultLoading ? (
-                      <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-300">
-                        <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                        Loading videos from your Telegram Vault channel...
-                      </div>
-                    ) : tgVaultVideos.length === 0 ? (
-                      <p className="text-xs text-zinc-400 leading-relaxed">
-                        No video files found in your Telegram Vault channel yet. Forward any movie/episode (up to 2 GB) or torrent-leeched file to your connected Telegram Vault channel, then reopen this picker.
-                      </p>
-                    ) : (
-                      <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                        {tgVaultVideos.map((v) => (
-                          <button
-                            key={v.messageId}
-                            type="button"
-                            onClick={() => {
-                              setStreamUrl(v.streamUrl);
-                              if (v.suggestedTitle && !title.trim()) setTitle(v.suggestedTitle);
-                              if (v.suggestedYear) setYear(v.suggestedYear);
-                              if (v.quality) setQualityChoice(v.quality);
-                              if (v.printType === 'HD' || v.printType === 'HQ') {
-                                setUrlDetectedPrint(v.printType);
-                                setPrintChoice('auto');
-                              }
-                              setDetectedSizeBytes(v.sizeBytes);
-                              setTorrentNotice({
-                                status: 'ready',
-                                message: `Telegram Vault video selected (${v.fileName}) — streams with HTTP 206 seeking across Browser, VLC & Download!`,
-                                fileName: v.fileName,
-                                streamUrl: v.streamUrl,
-                              });
-                              setTgVaultOpen(false);
-                              toast.success(`Selected "${v.fileName}" from Telegram Vault!`);
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 flex items-center justify-between gap-2 cursor-pointer transition-colors"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium text-white truncate">{v.fileName}</p>
-                              <p className="text-[11px] text-zinc-400">
-                                {formatBytesCompact(v.sizeBytes)}
-                                {v.quality ? ` · ${v.quality}` : ''}
-                                {v.printType && v.printType !== 'unknown' ? ` · ${v.printType}` : ''}
-                              </p>
-                            </div>
-                            <span className="shrink-0 px-2 py-1 rounded-md bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-semibold">
-                              Select
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                {tgVaultOpen && tgVaultTarget === 'movie' && renderTelegramVaultDrawer()}
               </div>
             )}
           </div>
@@ -1258,14 +1366,14 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <div className="flex flex-wrap items-center gap-2 pt-0.5">
                       <button
                         type="button"
-                        onClick={() => void loadTelegramVaultVideos()}
+                        onClick={() => void openTelegramVaultPicker(type === 'series' ? 0 : 'movie')}
                         className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/45 text-sky-200 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Cloud className="w-3.5 h-3.5" />
                         Pick from Telegram Vault ($0)
                       </button>
                       <span className="text-[11px] text-zinc-400">
-                        Or connect your unlimited <code className="text-zinc-200">TORRENT_ENGINE_URL</code> in Admin Console.
+                        Leech/forward the video (≤ 2 GB) to your Telegram Vault channel for $0 serverless streaming.
                       </span>
                     </div>
                   )}
@@ -1295,76 +1403,6 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     </div>
                   )}
                 </div>
-                {tgVaultOpen && (
-                  <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5">
-                        <Cloud className="w-3.5 h-3.5 text-sky-400" />
-                        Telegram Vault Channel Videos ($0 Serverless Streaming)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTgVaultOpen(false);
-                        }}
-                        className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                      >
-                        Close
-                      </button>
-                    </div>
-                    {tgVaultLoading ? (
-                      <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-300">
-                        <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                        Loading videos from your Telegram Vault channel...
-                      </div>
-                    ) : tgVaultVideos.length === 0 ? (
-                      <p className="text-xs text-zinc-400 leading-relaxed">
-                        No video files found in your Telegram Vault channel yet. Forward any movie/episode (up to 2 GB) or torrent-leeched file to your connected Telegram Vault channel, then reopen this picker.
-                      </p>
-                    ) : (
-                      <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                        {tgVaultVideos.map((v) => (
-                          <button
-                            key={v.messageId}
-                            type="button"
-                            onClick={() => {
-                              setStreamUrl(v.streamUrl);
-                              if (v.suggestedTitle && !title.trim()) setTitle(v.suggestedTitle);
-                              if (v.suggestedYear) setYear(v.suggestedYear);
-                              if (v.quality) setQualityChoice(v.quality);
-                              if (v.printType === 'HD' || v.printType === 'HQ') {
-                                setUrlDetectedPrint(v.printType);
-                                setPrintChoice('auto');
-                              }
-                              setDetectedSizeBytes(v.sizeBytes);
-                              setTorrentNotice({
-                                status: 'ready',
-                                message: `Telegram Vault video selected (${v.fileName}) — streams with HTTP 206 seeking across Browser, VLC & Download!`,
-                                fileName: v.fileName,
-                                streamUrl: v.streamUrl,
-                              });
-                              setTgVaultOpen(false);
-                              toast.success(`Selected "${v.fileName}" from Telegram Vault!`);
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 flex items-center justify-between gap-2 cursor-pointer transition-colors"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium text-white truncate">{v.fileName}</p>
-                              <p className="text-[11px] text-zinc-400">
-                                {formatBytesCompact(v.sizeBytes)}
-                                {v.quality ? ` · ${v.quality}` : ''}
-                                {v.printType && v.printType !== 'unknown' ? ` · ${v.printType}` : ''}
-                              </p>
-                            </div>
-                            <span className="shrink-0 px-2 py-1 rounded-md bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-semibold">
-                              Select
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
             </div>
           )}
@@ -1391,30 +1429,44 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
               </div>
               <div className="space-y-2">
                 {seriesEpisodes.map((ep, idx) => (
-                  <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                    <input
-                      type="text"
-                      value={ep.title}
-                      onChange={(e) =>
-                        setSeriesEpisodes((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, title: e.target.value } : row)),
-                        )
-                      }
-                      placeholder={`Episode ${idx + 1}`}
-                      className="sm:col-span-4 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      required
-                      value={ep.streamUrl}
-                      onChange={(e) =>
-                        setSeriesEpisodes((prev) =>
-                          prev.map((row, i) => (i === idx ? { ...row, streamUrl: e.target.value } : row)),
-                        )
-                      }
-                      placeholder="https://... or magnet:?xt=... (Episode URL)"
-                      className="sm:col-span-8 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
-                    />
+                  <div key={idx} className="space-y-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <input
+                        type="text"
+                        value={ep.title}
+                        onChange={(e) =>
+                          setSeriesEpisodes((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, title: e.target.value } : row)),
+                          )
+                        }
+                        placeholder={`Episode ${idx + 1}`}
+                        className="sm:col-span-4 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                      />
+                      <div className="sm:col-span-8 flex items-center gap-2">
+                        <input
+                          type="text"
+                          required
+                          value={ep.streamUrl}
+                          onChange={(e) =>
+                            setSeriesEpisodes((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, streamUrl: e.target.value } : row)),
+                            )
+                          }
+                          placeholder="https://..., t.me/..., tg://msg/..., or pick Telegram Vault"
+                          className="min-w-0 flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          title={`Pick Episode ${idx + 1} from Telegram Vault`}
+                          onClick={() => void openTelegramVaultPicker(idx)}
+                          className="min-h-8.5 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-sky-300 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Cloud className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Vault</span>
+                        </button>
+                      </div>
+                    </div>
+                    {tgVaultOpen && tgVaultTarget === idx && renderTelegramVaultDrawer()}
                   </div>
                 ))}
               </div>
@@ -1529,76 +1581,6 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                   )}
                   <p className="text-xs text-zinc-400 wrap-break-word line-clamp-2">{autoPreview.description}</p>
                 </div>
-                {tgVaultOpen && (
-                  <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5">
-                        <Cloud className="w-3.5 h-3.5 text-sky-400" />
-                        Telegram Vault Channel Videos ($0 Serverless Streaming)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTgVaultOpen(false);
-                        }}
-                        className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                      >
-                        Close
-                      </button>
-                    </div>
-                    {tgVaultLoading ? (
-                      <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-300">
-                        <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                        Loading videos from your Telegram Vault channel...
-                      </div>
-                    ) : tgVaultVideos.length === 0 ? (
-                      <p className="text-xs text-zinc-400 leading-relaxed">
-                        No video files found in your Telegram Vault channel yet. Forward any movie/episode (up to 2 GB) or torrent-leeched file to your connected Telegram Vault channel, then reopen this picker.
-                      </p>
-                    ) : (
-                      <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                        {tgVaultVideos.map((v) => (
-                          <button
-                            key={v.messageId}
-                            type="button"
-                            onClick={() => {
-                              setStreamUrl(v.streamUrl);
-                              if (v.suggestedTitle && !title.trim()) setTitle(v.suggestedTitle);
-                              if (v.suggestedYear) setYear(v.suggestedYear);
-                              if (v.quality) setQualityChoice(v.quality);
-                              if (v.printType === 'HD' || v.printType === 'HQ') {
-                                setUrlDetectedPrint(v.printType);
-                                setPrintChoice('auto');
-                              }
-                              setDetectedSizeBytes(v.sizeBytes);
-                              setTorrentNotice({
-                                status: 'ready',
-                                message: `Telegram Vault video selected (${v.fileName}) — streams with HTTP 206 seeking across Browser, VLC & Download!`,
-                                fileName: v.fileName,
-                                streamUrl: v.streamUrl,
-                              });
-                              setTgVaultOpen(false);
-                              toast.success(`Selected "${v.fileName}" from Telegram Vault!`);
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 flex items-center justify-between gap-2 cursor-pointer transition-colors"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium text-white truncate">{v.fileName}</p>
-                              <p className="text-[11px] text-zinc-400">
-                                {formatBytesCompact(v.sizeBytes)}
-                                {v.quality ? ` · ${v.quality}` : ''}
-                                {v.printType && v.printType !== 'unknown' ? ` · ${v.printType}` : ''}
-                              </p>
-                            </div>
-                            <span className="shrink-0 px-2 py-1 rounded-md bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-semibold">
-                              Select
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
 
               {/* Exact Same-Year Match Switcher & Safe No-Poster Option */}
@@ -1817,76 +1799,6 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     </div>
                   </div>
                 </div>
-                {tgVaultOpen && (
-                  <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5">
-                        <Cloud className="w-3.5 h-3.5 text-sky-400" />
-                        Telegram Vault Channel Videos ($0 Serverless Streaming)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTgVaultOpen(false);
-                        }}
-                        className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                      >
-                        Close
-                      </button>
-                    </div>
-                    {tgVaultLoading ? (
-                      <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-300">
-                        <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                        Loading videos from your Telegram Vault channel...
-                      </div>
-                    ) : tgVaultVideos.length === 0 ? (
-                      <p className="text-xs text-zinc-400 leading-relaxed">
-                        No video files found in your Telegram Vault channel yet. Forward any movie/episode (up to 2 GB) or torrent-leeched file to your connected Telegram Vault channel, then reopen this picker.
-                      </p>
-                    ) : (
-                      <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                        {tgVaultVideos.map((v) => (
-                          <button
-                            key={v.messageId}
-                            type="button"
-                            onClick={() => {
-                              setStreamUrl(v.streamUrl);
-                              if (v.suggestedTitle && !title.trim()) setTitle(v.suggestedTitle);
-                              if (v.suggestedYear) setYear(v.suggestedYear);
-                              if (v.quality) setQualityChoice(v.quality);
-                              if (v.printType === 'HD' || v.printType === 'HQ') {
-                                setUrlDetectedPrint(v.printType);
-                                setPrintChoice('auto');
-                              }
-                              setDetectedSizeBytes(v.sizeBytes);
-                              setTorrentNotice({
-                                status: 'ready',
-                                message: `Telegram Vault video selected (${v.fileName}) — streams with HTTP 206 seeking across Browser, VLC & Download!`,
-                                fileName: v.fileName,
-                                streamUrl: v.streamUrl,
-                              });
-                              setTgVaultOpen(false);
-                              toast.success(`Selected "${v.fileName}" from Telegram Vault!`);
-                            }}
-                            className="w-full text-left px-3 py-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 flex items-center justify-between gap-2 cursor-pointer transition-colors"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium text-white truncate">{v.fileName}</p>
-                              <p className="text-[11px] text-zinc-400">
-                                {formatBytesCompact(v.sizeBytes)}
-                                {v.quality ? ` · ${v.quality}` : ''}
-                                {v.printType && v.printType !== 'unknown' ? ` · ${v.printType}` : ''}
-                              </p>
-                            </div>
-                            <span className="shrink-0 px-2 py-1 rounded-md bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-semibold">
-                              Select
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
             )}
           </div>

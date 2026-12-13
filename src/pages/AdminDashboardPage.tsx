@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
   Edit3,
   ExternalLink,
   FileUp,
@@ -27,6 +28,7 @@ import {
   GENRE_OPTIONS,
   INDUSTRY_OPTIONS,
   LANGUAGE_OPTIONS,
+  formatBytesCompact,
   inferIndustryFromLanguage,
   summarizeSeriesDuration,
   validateContentInput,
@@ -38,7 +40,16 @@ import type {
   ContentItem,
   SeriesEpisode,
   SeriesSeason,
+  StreamQuality,
+  TelegramVaultVideoItem,
 } from '../types/streamvault';
+
+interface EnrichedAdminVaultVideo extends TelegramVaultVideoItem {
+  suggestedTitle?: string;
+  suggestedYear?: number | null;
+  quality?: StreamQuality | null;
+  printType?: 'HD' | 'HQ' | 'unknown';
+}
 
 interface AdminDashboardPageProps {
   onNavigate: (path: string) => void;
@@ -136,6 +147,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [engineSecretInput, setEngineSecretInput] = useState('');
   const [engineBusy, setEngineBusy] = useState(false);
   const [adminTorrentBusy, setAdminTorrentBusy] = useState(false);
+  const [adminVaultOpen, setAdminVaultOpen] = useState(false);
+  const [adminVaultTarget, setAdminVaultTarget] = useState<'movie' | { seasonIdx: number; epIdx: number }>('movie');
+  const [adminVaultFilter, setAdminVaultFilter] = useState('');
+  const [adminVaultLoading, setAdminVaultLoading] = useState(false);
+  const [adminVaultVideos, setAdminVaultVideos] = useState<EnrichedAdminVaultVideo[]>([]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ContentFormInput>(EMPTY_FORM);
@@ -342,6 +358,155 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       setAdminTorrentBusy(false);
     }
   };
+
+  const fetchAdminTelegramVaultVideos = async (force = false) => {
+    if (!force && adminVaultVideos.length > 0) return;
+    setAdminVaultLoading(true);
+    try {
+      const res = await fetch('/api/tg/videos?limit=60', {
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+      });
+      const data = (await res.json()) as {
+        connected?: boolean;
+        videos?: EnrichedAdminVaultVideo[];
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Unable to load Telegram Vault videos');
+      if (!data.connected) {
+        toast.info('Connect Telegram Storage above first to list videos from your channel.');
+        return;
+      }
+      setAdminVaultVideos(Array.isArray(data.videos) ? data.videos : []);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load Telegram Vault');
+    } finally {
+      setAdminVaultLoading(false);
+    }
+  };
+
+  const openAdminTelegramVaultPicker = async (
+    target: 'movie' | { seasonIdx: number; epIdx: number } = 'movie',
+  ) => {
+    const isSame =
+      adminVaultOpen &&
+      (target === 'movie'
+        ? adminVaultTarget === 'movie'
+        : typeof adminVaultTarget === 'object' &&
+          adminVaultTarget.seasonIdx === target.seasonIdx &&
+          adminVaultTarget.epIdx === target.epIdx);
+    if (isSame) {
+      setAdminVaultOpen(false);
+      return;
+    }
+    setAdminVaultTarget(target);
+    setAdminVaultOpen(true);
+    await fetchAdminTelegramVaultVideos(false);
+  };
+
+  const handleSelectAdminTelegramVideo = (v: EnrichedAdminVaultVideo) => {
+    if (typeof adminVaultTarget === 'object') {
+      handleEpisodeChange(adminVaultTarget.seasonIdx, adminVaultTarget.epIdx, {
+        streamUrl: v.streamUrl,
+      });
+    } else {
+      setForm((prev) => ({
+        ...prev,
+        streamUrl: v.streamUrl,
+        title: prev.title.trim() ? prev.title : v.suggestedTitle || prev.title,
+        year: v.suggestedYear || prev.year,
+      }));
+    }
+    setAdminVaultOpen(false);
+    toast.success(`Selected "${v.fileName}" from Telegram Vault!`);
+  };
+
+  const filteredAdminVaultVideos = useMemo(() => {
+    const q = adminVaultFilter.trim().toLowerCase();
+    if (!q) return adminVaultVideos;
+    return adminVaultVideos.filter(
+      (v) =>
+        v.fileName.toLowerCase().includes(q) ||
+        (v.suggestedTitle && v.suggestedTitle.toLowerCase().includes(q)),
+    );
+  }, [adminVaultFilter, adminVaultVideos]);
+
+  const renderAdminTelegramVaultDrawer = () => (
+    <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5">
+          <Cloud className="w-3.5 h-3.5 text-sky-400" />
+          Telegram Vault Channel Videos ($0 Serverless Streaming)
+          {typeof adminVaultTarget === 'object'
+            ? ` · S${adminVaultTarget.seasonIdx + 1} E${adminVaultTarget.epIdx + 1}`
+            : ''}
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={adminVaultLoading}
+            onClick={() => void fetchAdminTelegramVaultVideos(true)}
+            className="text-[11px] text-sky-300 hover:text-white cursor-pointer disabled:opacity-50"
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminVaultOpen(false)}
+            className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+
+      {adminVaultVideos.length > 4 && (
+        <input
+          type="search"
+          value={adminVaultFilter}
+          onChange={(e) => setAdminVaultFilter(e.target.value)}
+          placeholder="Filter Telegram Vault videos by movie or episode name..."
+          className="w-full px-3 py-1.5 rounded-lg bg-zinc-950/90 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-sky-500/50"
+        />
+      )}
+
+      {adminVaultLoading ? (
+        <div className="py-4 flex items-center justify-center gap-2 text-xs text-zinc-300">
+          <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+          Loading videos from your Telegram Vault channel...
+        </div>
+      ) : adminVaultVideos.length === 0 ? (
+        <p className="text-xs text-zinc-400 leading-relaxed">
+          No video files found in your Telegram Vault channel yet. Forward or leech any movie/episode (up to 2 GB) to your StreamVault Private Storage channel on Telegram, then click Refresh.
+        </p>
+      ) : filteredAdminVaultVideos.length === 0 ? (
+        <p className="text-xs text-zinc-400">No Telegram Vault videos match &ldquo;{adminVaultFilter}&rdquo;.</p>
+      ) : (
+        <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+          {filteredAdminVaultVideos.map((v) => (
+            <button
+              key={v.messageId}
+              type="button"
+              onClick={() => handleSelectAdminTelegramVideo(v)}
+              className="w-full text-left px-3 py-2 rounded-lg bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-800 hover:border-sky-500/40 flex items-center justify-between gap-2 cursor-pointer transition-colors"
+            >
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-white truncate">{v.fileName}</p>
+                <p className="text-[11px] text-zinc-400">
+                  {formatBytesCompact(v.sizeBytes)}
+                  {v.quality ? ` · ${v.quality}` : ''}
+                  {v.printType && v.printType !== 'unknown' ? ` · ${v.printType}` : ''}
+                </p>
+              </div>
+              <span className="shrink-0 px-2 py-1 rounded-md bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[11px] font-semibold">
+                Select
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 
   useEffect(() => {
     if (!authorized || !telegramStatus?.connected) return;
@@ -1759,7 +1924,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                           : 'text-zinc-400'
                     }
                   >
-                    ({engineStatus?.healthy ? 'Online · Unlimited' : engineStatus?.configured ? 'Saved (Offline)' : 'Optional · No 2 GB Limit'})
+                    ({engineStatus?.healthy ? 'Online · Unlimited' : engineStatus?.configured ? 'Saved (Offline)' : 'Optional · Not Needed for Telegram Vault'})
                   </span>
                 </p>
                 <p className="text-xs text-zinc-400">
@@ -1773,7 +1938,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                           ? ` · Telegram Bridge Active (${engineStatus.archivedCount ?? 0} archived)`
                           : ''
                       }`
-                    : 'Zero external seedbox dependency. Run torrent-engine/ on an Oracle Always-Free VM — streams unlimited torrents AND auto-saves <=2 GB movies into Telegram Vault.'}
+                    : 'Not required if using Telegram Vault ($0 serverless). Only needed if you run torrent-engine/ on your own VM for >2 GB raw magnet links.'}
                 </p>
               </div>
             </div>
@@ -2318,9 +2483,18 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                           void handleAdminTorrentResolve(pasted);
                         }
                       }}
-                      placeholder="https://..., magnet:?xt=..., or upload .torrent"
+                      placeholder="https://..., t.me/..., tg://msg/..., or magnet:?xt=..."
                       className="flex-1 min-w-0 px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                     />
+                    <button
+                      type="button"
+                      title="Pick video stored in Telegram Vault ($0 serverless)"
+                      onClick={() => void openAdminTelegramVaultPicker('movie')}
+                      className="min-h-10.5 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-sky-300 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Telegram Vault</span>
+                    </button>
                     <label className="min-h-10.5 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0">
                       {adminTorrentBusy ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
@@ -2345,8 +2519,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       />
                     </label>
                   </div>
+                  {adminVaultOpen && adminVaultTarget === 'movie' && renderAdminTelegramVaultDrawer()}
                   <p className="mt-1.5 text-[11px] text-zinc-400">
-                    Supports direct .m3u8/.mp4/mkv links, Telegram Vault links (<code className="text-zinc-300">tg://msg/...</code>), as well as <code className="text-zinc-300">magnet:?</code> &amp; <code className="text-zinc-300">.torrent</code> files via your Custom Torrent Engine.
+                    Pick any ≤ 2 GB video directly via <span className="text-sky-300 font-medium">Telegram Vault</span> ($0 serverless), or paste direct <code className="text-zinc-300">.mp4/.m3u8</code> or <code className="text-zinc-300">t.me/...</code> links.
                   </p>
                 </div>
               ) : (
@@ -2485,18 +2660,39 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
                                 <div>
                                   <label className="block text-[11px] text-zinc-400 mb-1">
-                                    Episode Stream URL (.m3u8, .mp4, or link)
+                                    Episode Stream URL (.m3u8, .mp4, Telegram Vault, or t.me link)
                                   </label>
-                                  <input
-                                    type="url"
-                                    required
-                                    value={ep.streamUrl}
-                                    onChange={(e) =>
-                                      handleEpisodeChange(safeSeasonIdx, epIdx, { streamUrl: e.target.value })
-                                    }
-                                    placeholder="https://example.com/streams/s1e1.m3u8"
-                                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
-                                  />
+                                  <div className="flex items-center gap-2">
+                                    <input
+                                      type="text"
+                                      required
+                                      value={ep.streamUrl}
+                                      onChange={(e) =>
+                                        handleEpisodeChange(safeSeasonIdx, epIdx, { streamUrl: e.target.value })
+                                      }
+                                      placeholder="https://..., t.me/..., /api/tg/stream/..., or pick Vault"
+                                      className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                                    />
+                                    <button
+                                      type="button"
+                                      title={`Pick Episode ${ep.episodeNumber} from Telegram Vault`}
+                                      onClick={() =>
+                                        void openAdminTelegramVaultPicker({
+                                          seasonIdx: safeSeasonIdx,
+                                          epIdx,
+                                        })
+                                      }
+                                      className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-sky-300 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                                    >
+                                      <Cloud className="w-3.5 h-3.5" />
+                                      <span className="hidden sm:inline">Vault</span>
+                                    </button>
+                                  </div>
+                                  {adminVaultOpen &&
+                                    typeof adminVaultTarget === 'object' &&
+                                    adminVaultTarget.seasonIdx === safeSeasonIdx &&
+                                    adminVaultTarget.epIdx === epIdx &&
+                                    renderAdminTelegramVaultDrawer()}
                                 </div>
                               </div>
                             ))}

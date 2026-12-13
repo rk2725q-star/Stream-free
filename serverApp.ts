@@ -343,6 +343,26 @@ function isMagnetUri(rawUrl: string): boolean {
   return /^magnet:\?.*xt=urn:(?:btih|btmh):/i.test(rawUrl.trim());
 }
 
+function extractTelegramStreamMessageId(rawUrl: string): number | null {
+  const trimmed = rawUrl.trim();
+  const m = trimmed.match(/^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)(\d{1,20})/i);
+  if (m) {
+    const id = Number(m[1]);
+    return Number.isInteger(id) && id > 0 ? id : null;
+  }
+  const tMe = trimmed.match(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/\d+|[A-Za-z0-9_]{3,64})\/(\d{1,20})/i);
+  if (tMe) {
+    const id = Number(tMe[1]);
+    return Number.isInteger(id) && id > 0 ? id : null;
+  }
+  return null;
+}
+
+function normalizeTelegramStreamUrl(rawUrl: string): string {
+  const tgId = extractTelegramStreamMessageId(rawUrl);
+  return tgId ? `/api/tg/stream/${tgId}` : rawUrl.trim();
+}
+
 function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: string } {
   if (typeof rawUrl !== 'string' || rawUrl.trim().length < 8 || rawUrl.length > 4000) {
     return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
@@ -597,7 +617,8 @@ function validateServerContentPayload(
       return { error: 'Provide a valid thumbnail image URL or upload an image.' };
     }
   }
-  const streamUrl = typeof b.streamUrl === 'string' ? b.streamUrl.trim() : '';
+  const rawStreamInput = typeof b.streamUrl === 'string' ? b.streamUrl.trim() : '';
+  const streamUrl = normalizeTelegramStreamUrl(rawStreamInput);
   const streamCheck = validateStreamUrlSafety(streamUrl);
   if (!streamCheck.valid) {
     return { error: streamCheck.reason || 'Invalid stream URL.' };
@@ -639,7 +660,8 @@ function validateServerContentPayload(
         const episodeNumber = Number(rawEp.episodeNumber ?? eIdx + 1);
         const epTitle = typeof rawEp.title === 'string' ? rawEp.title.trim() : '';
         const epDuration = typeof rawEp.duration === 'string' ? rawEp.duration.trim() : '';
-        const epStreamUrl = typeof rawEp.streamUrl === 'string' ? rawEp.streamUrl.trim() : '';
+        const epStreamRaw = typeof rawEp.streamUrl === 'string' ? rawEp.streamUrl.trim() : '';
+        const epStreamUrl = normalizeTelegramStreamUrl(epStreamRaw);
         if (!Number.isInteger(episodeNumber) || episodeNumber < 1 || episodeNumber > 500) {
           return { error: `Invalid episode number in Season ${seasonNumber}.` };
         }
@@ -2159,21 +2181,6 @@ export async function createStreamVaultApp(): Promise<Express> {
   });
 
   // ── User 15 PB Cloud Storage, Auto-Metadata, Quality & Deduplicated Publish ──
-  function extractTelegramStreamMessageId(rawUrl: string): number | null {
-    const trimmed = rawUrl.trim();
-    const m = trimmed.match(/^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)(\d{1,20})/i);
-    if (m) {
-      const id = Number(m[1]);
-      return Number.isInteger(id) && id > 0 ? id : null;
-    }
-    const tMe = trimmed.match(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/\d+|[A-Za-z0-9_]{3,64})\/(\d{1,20})/i);
-    if (tMe) {
-      const id = Number(tMe[1]);
-      return Number.isInteger(id) && id > 0 ? id : null;
-    }
-    return null;
-  }
-
   async function checkStreamUrlAlive(url: string): Promise<boolean> {
     const trimmed = url.trim();
     if (isMagnetUri(trimmed)) return true;
@@ -2525,7 +2532,18 @@ export async function createStreamVaultApp(): Promise<Express> {
     const normalizedSeasons =
       rawType === 'series'
         ? Array.isArray(body.seasons) && body.seasons.length > 0
-          ? body.seasons
+          ? (body.seasons as ServerSeriesSeason[]).map((s) => ({
+              ...s,
+              episodes: Array.isArray(s.episodes)
+                ? s.episodes.map((ep) => ({
+                    ...ep,
+                    streamUrl:
+                      typeof ep.streamUrl === 'string'
+                        ? normalizeTelegramStreamUrl(ep.streamUrl)
+                        : ep.streamUrl,
+                  }))
+                : [],
+            }))
           : [
               {
                 seasonNumber: 1,
@@ -3220,7 +3238,9 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
     try {
-      const videos = await telegramStorage.listRecentVaultVideos(35);
+      const parsedLimit = Number(req.query.limit);
+      const safeLimit = Number.isInteger(parsedLimit) && parsedLimit >= 1 ? Math.min(parsedLimit, 100) : 60;
+      const videos = await telegramStorage.listRecentVaultVideos(safeLimit);
       const enriched = videos.map((v) => {
         const meta = extractReleaseDetailsFromName(v.fileName);
         return {
@@ -3272,6 +3292,40 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
     } else if (typeof urlOrMagnet === 'string' && urlOrMagnet.trim()) {
       const input = urlOrMagnet.trim();
+      const tgMsgId = extractTelegramStreamMessageId(input);
+      if (tgMsgId) {
+        const canonicalUrl = `/api/tg/stream/${tgMsgId}`;
+        if (telegramStorage.isReady()) {
+          const tgMeta = await telegramStorage.inspectMediaById(tgMsgId).catch(() => null);
+          if (tgMeta) {
+            const parsedMeta = extractReleaseDetailsFromName(tgMeta.fileName);
+            const tgQuality = inferQualityFromTextOrUrl(tgMeta.fileName);
+            const tgPrint = inferPrintTypeFromTextOrUrl(tgMeta.fileName);
+            res.json({
+              kind: 'telegram_vault',
+              found: true,
+              messageId: tgMsgId,
+              streamUrl: canonicalUrl,
+              fileName: tgMeta.fileName,
+              title: parsedMeta.title,
+              year: parsedMeta.year,
+              quality: tgQuality,
+              printType: tgPrint.printType,
+              sizeBytes: tgMeta.totalBytes,
+            });
+            return;
+          }
+        }
+        res.json({
+          kind: 'telegram_vault',
+          found: false,
+          messageId: tgMsgId,
+          streamUrl: canonicalUrl,
+          error:
+            'Telegram message was not found in your connected StreamVault Private Storage channel. Forward/leech the video into your connected Telegram Vault channel, then pick it with the Telegram Vault button.',
+        });
+        return;
+      }
       if (/^magnet:/i.test(input)) {
         parsedTorrent = parseMagnetUri(input);
         if (!parsedTorrent) {
@@ -3465,6 +3519,10 @@ export async function createStreamVaultApp(): Promise<Express> {
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('Content-Type', meta.mimeType || 'video/mp4');
         res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('ETag', `"tg-${msgId}-${total}"`);
+        if (meta.dateMs) {
+          res.setHeader('Last-Modified', new Date(meta.dateMs).toUTCString());
+        }
         res.setHeader('Cache-Control', 'private, no-store, max-age=0');
         if (wantsDownload) {
           res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
