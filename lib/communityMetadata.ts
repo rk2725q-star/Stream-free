@@ -124,6 +124,31 @@ function stripLeadingArticle(normalized: string): string {
   return normalized.replace(/^(the|a|an)\s+/i, '').trim();
 }
 
+/** Collapses spaced single-letter initialisms ("o m operation mole" -> "om operation mole"). */
+function collapseInitialisms(normalized: string): string {
+  const tokens = normalized.split(' ').filter(Boolean);
+  const out: string[] = [];
+  let buf = '';
+  for (const tok of tokens) {
+    if (tok.length === 1 && /^[a-z]$/.test(tok)) {
+      buf += tok;
+    } else {
+      if (buf) {
+        out.push(buf);
+        buf = '';
+      }
+      out.push(tok);
+    }
+  }
+  if (buf) out.push(buf);
+  return out.join(' ');
+}
+
+function extractMainSubtitlePrefix(rawTitle: string): string | null {
+  const match = rawTitle.match(/^([^:–-]+?)\s*(?::| - | – )\s*(.+)$/);
+  return match && match[1] ? match[1].trim() : null;
+}
+
 /**
  * Computes how strictly a candidate title matches the query title.
  * Returns null if unrelated (for example "How to Train Your Dragon" must NOT match "Dragon").
@@ -138,14 +163,37 @@ export function scoreTitleMatch(
   if (!q || !c) return null;
   if (q === c) return 'exact';
 
+  const qc = collapseInitialisms(q);
+  const cc = collapseInitialisms(c);
+  if (qc && qc === cc) return 'exact';
+
   const qa = stripLeadingArticle(q);
   const ca = stripLeadingArticle(c);
   if (qa && qa === ca) return 'article';
 
-  // Allow subtitle prefix only when exact year matches (e.g. "Suzhal" -> "Suzhal the Vortex")
-  if (yearDiff === 0 && q.length >= 4 && (c.startsWith(`${q} `) || q.startsWith(`${c} `))) {
-    const extraWords = Math.abs(c.split(' ').length - q.split(' ').length);
-    if (extraWords <= 3) return 'prefix';
+  const qca = stripLeadingArticle(qc);
+  const cca = stripLeadingArticle(cc);
+  if (qca && qca === cca) return 'article';
+
+  if (yearDiff === 0) {
+    // Allow subtitle prefix when exact year matches (e.g. "Suzhal" -> "Suzhal the Vortex")
+    if (qc.length >= 4 && (cc.startsWith(`${qc} `) || qc.startsWith(`${cc} `))) {
+      const extraWords = Math.abs(cc.split(' ').length - qc.split(' ').length);
+      if (extraWords <= 3) return 'prefix';
+    }
+    // Short acronyms/dotted titles (2-3 chars like "OM", "O.M", "KGF") only match explicit subtitles
+    if (qc.length >= 2) {
+      const cMain = extractMainSubtitlePrefix(candidateTitle);
+      if (cMain) {
+        const cMainMatch = scoreTitleMatch(queryTitle, cMain, 0);
+        if (cMainMatch === 'exact' || cMainMatch === 'article') return 'prefix';
+      }
+      const qMain = extractMainSubtitlePrefix(queryTitle);
+      if (qMain) {
+        const qMainMatch = scoreTitleMatch(qMain, candidateTitle, 0);
+        if (qMainMatch === 'exact' || qMainMatch === 'article') return 'prefix';
+      }
+    }
   }
   return null;
 }
@@ -370,6 +418,75 @@ interface CinemetaMetaRaw {
   director?: string[];
 }
 
+interface ImdbSuggestionMatch {
+  id: string;
+  name: string;
+  yDiff: number;
+  tMatch: 'exact' | 'article' | 'prefix';
+  imageUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+}
+
+async function queryImdbSuggestionIds(
+  title: string,
+  year: number,
+  type: 'movie' | 'series',
+): Promise<ImdbSuggestionMatch[]> {
+  try {
+    const clean = title.trim();
+    const firstChar = (clean.toLowerCase().match(/[a-z0-9]/) || ['x'])[0];
+    const url = `https://v3.sg.media-imdb.com/suggestion/${firstChar}/${encodeURIComponent(clean)}.json`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(3200) });
+    if (!res.ok) return [];
+
+    const data = (await res.json()) as {
+      d?: Array<{
+        id?: string;
+        l?: string;
+        qid?: string;
+        y?: number;
+        yr?: string;
+        i?: { imageUrl?: string; width?: number; height?: number };
+      }>;
+    };
+
+    const rows = Array.isArray(data.d) ? data.d : [];
+    const matched: ImdbSuggestionMatch[] = [];
+
+    for (const row of rows) {
+      if (!row.id || !/^tt\d+$/i.test(row.id) || !row.l) continue;
+      const qid = (row.qid || '').toLowerCase();
+      if (type === 'movie') {
+        if (qid && !/^(movie|tvmovie|short|video)$/.test(qid)) continue;
+      } else {
+        if (qid && !/^(tvseries|tvminiseries)$/.test(qid)) continue;
+      }
+
+      const rel = row.yr || (typeof row.y === 'number' ? String(row.y) : undefined);
+      const yDiff = evaluateYearDiff(year, rel, type);
+      if (yDiff === null) continue;
+
+      const tMatch = scoreTitleMatch(clean, row.l, yDiff);
+      if (!tMatch) continue;
+
+      matched.push({
+        id: row.id,
+        name: row.l,
+        yDiff,
+        tMatch,
+        imageUrl: row.i?.imageUrl,
+        imageWidth: row.i?.width,
+        imageHeight: row.i?.height,
+      });
+    }
+
+    return matched;
+  } catch {
+    return [];
+  }
+}
+
 async function queryCinemetaCandidates(
   title: string,
   year: number,
@@ -385,26 +502,58 @@ async function queryCinemetaCandidates(
   }>
 > {
   try {
-    const searchRes = await fetch(
-      `https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(title)}.json`,
-      { signal: AbortSignal.timeout(3800) },
-    );
-    if (!searchRes.ok) return [];
-    const data = (await searchRes.json()) as {
-      metas?: Array<{ id?: string; name?: string; releaseInfo?: string }>;
-    };
-    const rawList = Array.isArray(data.metas) ? data.metas : [];
+    const [searchRes, imdbMatches] = await Promise.all([
+      fetch(
+        `https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(title)}.json`,
+        { signal: AbortSignal.timeout(3800) },
+      ).catch(() => null),
+      queryImdbSuggestionIds(title, year, type),
+    ]);
 
-    const strictMatches = rawList
-      .map((entry) => {
-        if (!entry.id || !entry.name) return null;
-        const yDiff = evaluateYearDiff(year, entry.releaseInfo, type);
-        if (yDiff === null) return null;
-        const tMatch = scoreTitleMatch(title, entry.name, yDiff);
-        if (!tMatch) return null;
-        return { entry, yDiff, tMatch };
-      })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    const rawList: Array<{ id?: string; name?: string; releaseInfo?: string }> = [];
+    if (searchRes && searchRes.ok) {
+      const data = (await searchRes.json()) as {
+        metas?: Array<{ id?: string; name?: string; releaseInfo?: string }>;
+      };
+      if (Array.isArray(data.metas)) rawList.push(...data.metas);
+    }
+
+    const mergedById = new Map<
+      string,
+      {
+        id: string;
+        yDiff: number;
+        tMatch: 'exact' | 'article' | 'prefix';
+        imdbFallbackPoster?: string;
+        imdbName?: string;
+      }
+    >();
+
+    for (const entry of rawList) {
+      if (!entry.id || !entry.name) continue;
+      const yDiff = evaluateYearDiff(year, entry.releaseInfo, type);
+      if (yDiff === null) continue;
+      const tMatch = scoreTitleMatch(title, entry.name, yDiff);
+      if (!tMatch) continue;
+      mergedById.set(entry.id, { id: entry.id, yDiff, tMatch, imdbName: entry.name });
+    }
+
+    for (const im of imdbMatches) {
+      const existing = mergedById.get(im.id);
+      if (!existing) {
+        mergedById.set(im.id, {
+          id: im.id,
+          yDiff: im.yDiff,
+          tMatch: im.tMatch,
+          imdbFallbackPoster: im.imageUrl,
+          imdbName: im.name,
+        });
+      } else {
+        existing.imdbFallbackPoster = existing.imdbFallbackPoster || im.imageUrl;
+      }
+    }
+
+    const strictMatches = Array.from(mergedById.values())
       .sort((a, b) => {
         const tRank = { exact: 0, article: 1, prefix: 2 };
         return a.yDiff - b.yDiff || tRank[a.tMatch] - tRank[b.tMatch];
@@ -414,15 +563,26 @@ async function queryCinemetaCandidates(
     if (strictMatches.length === 0) return [];
 
     const enriched = await Promise.all(
-      strictMatches.map(async ({ entry, yDiff, tMatch }) => {
+      strictMatches.map(async ({ id, yDiff, tMatch, imdbFallbackPoster, imdbName }) => {
         try {
           const metaRes = await fetch(
-            `https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(entry.id!)}.json`,
+            `https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(id)}.json`,
             { signal: AbortSignal.timeout(3200) },
           );
-          if (!metaRes.ok) return null;
-          const payload = (await metaRes.json()) as { meta?: CinemetaMetaRaw };
-          const meta = payload.meta;
+          let meta: CinemetaMetaRaw | undefined;
+          if (metaRes.ok) {
+            const payload = (await metaRes.json()) as { meta?: CinemetaMetaRaw };
+            meta = payload.meta;
+          }
+          if ((!meta || !meta.name) && imdbName) {
+            meta = {
+              id,
+              name: imdbName,
+              year: String(year),
+              background: `https://live.metahub.space/background/medium/${id}/img`,
+              poster: imdbFallbackPoster,
+            };
+          }
           if (!meta || !meta.name) return null;
 
           // Double-check year and type on full meta object too
@@ -430,12 +590,13 @@ async function queryCinemetaCandidates(
           const effectiveYearDiff = fullYearDiff ?? yDiff;
           if (effectiveYearDiff > 1) return null;
 
+          const posterCandidate = meta.poster || imdbFallbackPoster || '';
           const [bgProbe, posterProbe] = await Promise.all([
             meta.background
               ? probeImageRatio(meta.background)
               : Promise.resolve<{ ok: boolean; ratio?: number }>({ ok: false }),
-            meta.poster
-              ? probeImageRatio(meta.poster)
+            posterCandidate
+              ? probeImageRatio(posterCandidate)
               : Promise.resolve<{ ok: boolean; ratio?: number }>({ ok: false }),
           ]);
 
@@ -446,7 +607,7 @@ async function queryCinemetaCandidates(
             yearDiff: effectiveYearDiff,
             verifiedBgUrl: hasLandscapeBg && meta.background ? meta.background : '',
             bgRatio: bgProbe.ratio,
-            verifiedPosterUrl: posterProbe.ok && meta.poster ? meta.poster : '',
+            verifiedPosterUrl: posterProbe.ok && posterCandidate ? posterCandidate : '',
           };
         } catch {
           return null;
@@ -595,6 +756,7 @@ async function queryWikipediaBatch(
           `${title} (${year} Malayalam film)`,
           `${title} (${year} Kannada film)`,
           `${title} (${year} American film)`,
+          title,
         ];
 
   try {
@@ -745,11 +907,21 @@ export async function fetchAutoMetadata(input: {
   const urlQuality = inferQualityFromTextOrUrl(input.streamUrlHint);
   const combinedHint = [input.languageHint || '', urlLanguage || '', input.streamUrlHint || ''].join(' ');
 
-  const [cinemetaHits, tvMazeHit, wikiPages] = await Promise.all([
+  const [cinemetaHits, tvMazeHit, initialWikiPages] = await Promise.all([
     queryCinemetaCandidates(cleanTitle, year, type),
     type === 'series' ? queryTvMazeSeries(cleanTitle, year) : Promise.resolve(null),
     queryWikipediaBatch(cleanTitle, year, type),
   ]);
+
+  let wikiPages = initialWikiPages;
+  const canonicalPrimary = cinemetaHits[0]?.meta.name?.trim();
+  if (
+    wikiPages.length === 0 &&
+    canonicalPrimary &&
+    normalizeTitleForMatch(canonicalPrimary) !== normalizeTitleForMatch(cleanTitle)
+  ) {
+    wikiPages = await queryWikipediaBatch(canonicalPrimary, year, type);
+  }
 
   const scoredCandidates: Array<{
     candidate: AutoMetadataCandidate;
