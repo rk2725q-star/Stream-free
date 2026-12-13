@@ -258,21 +258,92 @@ export function inferLanguageFromUrl(streamUrl?: string): string | null {
   return null;
 }
 
-function inferIndustryFromLangOrText(language: string, textHint = ''): string {
-  const combined = `${language} ${textHint}`.toLowerCase();
-  if (/\btamil\b|\bkollywood\b/.test(combined)) return 'Tamil (Kollywood)';
-  if (/\btelugu\b|\btelegu\b|\btollywood\b/.test(combined)) return 'Telugu (Tollywood)';
-  if (/\bkannada\b|\bsandalwood\b/.test(combined)) return 'Kannada (Karnataka)';
-  if (/\bmalayalam\b|\bmollywood\b/.test(combined)) return 'Malayalam (Mollywood)';
-  if (/\bhindi\b|\bbollywood\b/.test(combined)) return 'Hindi (Bollywood)';
-  if (
-    /\benglish\b|\bamerican\b|\bbritish\b|\bunited states\b|\bunited kingdom\b|\baustralia\b|\bcanada\b/.test(
-      combined,
-    )
-  ) {
+function mapLanguageTokenToIndustry(token: string): string | null {
+  const t = token.trim().toLowerCase();
+  if (!t) return null;
+  if (/\b(tamil|kollywood)\b/.test(t)) return 'Tamil (Kollywood)';
+  if (/\b(telugu|telegu|tollywood)\b/.test(t)) return 'Telugu (Tollywood)';
+  if (/\b(kannada|karnataka|sandalwood)\b/.test(t)) return 'Kannada (Karnataka)';
+  if (/\b(malayalam|mollywood)\b/.test(t)) return 'Malayalam (Mollywood)';
+  if (/\b(hindi|bollywood)\b/.test(t)) return 'Hindi (Bollywood)';
+  if (/\b(english|american|british|hollywood)\b/.test(t)) return 'Hollywood';
+  return null;
+}
+
+function determineFilmIndustry(opts: {
+  canonicalLanguage?: string;
+  wikiLanguage?: string | null;
+  country?: string;
+  urlLanguage?: string | null;
+  languageHint?: string;
+  fallbackText?: string;
+}): string {
+  const country = (opts.country || '').toLowerCase();
+  const isIndia = /\bindia\b/.test(country);
+  const isAnglophone =
+    /\b(united states|united kingdom|usa|uk|canada|australia|ireland|new zealand)\b/.test(country);
+
+  // 1. If origin country is clearly non-Indian Anglophone (US/UK/etc.), classify as Hollywood even for multi-audio dubs
+  if (isAnglophone && !isIndia) {
     return 'Hollywood';
   }
-  return 'World Cinema';
+
+  // 2. Wikipedia lead sentence states the exact original Indian industry ("Indian Kannada-language film")
+  if (opts.wikiLanguage) {
+    const fromWiki = mapLanguageTokenToIndustry(opts.wikiLanguage);
+    if (fromWiki) return fromWiki;
+  }
+
+  // 3. Non-Indian, non-Anglophone foreign origin (Spain, Japan, Korea, France, etc.)
+  if (country && !isIndia && !isAnglophone) {
+    return 'World Cinema';
+  }
+
+  // 4. IMDb/Cinemeta language list preserves original primary language first (e.g. "Kannada, Hindi, Tamil")
+  if (opts.canonicalLanguage) {
+    const tokens = opts.canonicalLanguage.split(/[,/|]+/).map((s) => s.trim()).filter(Boolean);
+    for (const tok of tokens) {
+      const mapped = mapLanguageTokenToIndustry(tok);
+      if (mapped && (isIndia ? mapped !== 'Hollywood' : true)) {
+        return mapped;
+      }
+      if (!isIndia) break;
+    }
+  }
+
+  // 5. Fallback / hint / Indian entry without language field
+  const hintChain = [opts.languageHint || '', opts.urlLanguage || '', opts.fallbackText || ''].join(' ');
+  const foundIndian: string[] = [];
+  for (const [regex, label] of [
+    [/\b(tamil|tam|kollywood)\b/i, 'Tamil (Kollywood)'],
+    [/\b(telugu|telegu|tel|tollywood)\b/i, 'Telugu (Tollywood)'],
+    [/\b(kannada|kan|sandalwood|karnataka)\b/i, 'Kannada (Karnataka)'],
+    [/\b(malayalam|mal|mollywood)\b/i, 'Malayalam (Mollywood)'],
+    [/\b(hindi|hin|bollywood)\b/i, 'Hindi (Bollywood)'],
+  ] as Array<[RegExp, string]>) {
+    if (regex.test(hintChain) && !foundIndian.includes(label)) {
+      foundIndian.push(label);
+    }
+  }
+
+  // If multiple Indian languages in a fallback string, preserve order in text unless Pan-Indian
+  if (/\bpan-?india\b/i.test(hintChain)) return 'Pan-Indian';
+  if (foundIndian.length === 1) return foundIndian[0];
+  if (foundIndian.length > 1) {
+    // Pick earliest mentioned language token in languageHint / urlLanguage
+    const firstHint = (opts.languageHint || opts.urlLanguage || '').replace(/^Multi Audio\s*\(?/i, '');
+    const orderedTokens = firstHint.split(/[,+/|()\s]+/).filter(Boolean);
+    for (const tok of orderedTokens) {
+      const mapped = mapLanguageTokenToIndustry(tok);
+      if (mapped && mapped !== 'Hollywood') return mapped;
+    }
+    return isIndia ? 'Pan-Indian' : foundIndian[0];
+  }
+
+  if (/\b(english|american|british|hollywood)\b/i.test(hintChain)) {
+    return 'Hollywood';
+  }
+  return isIndia ? 'Pan-Indian' : 'World Cinema';
 }
 
 function extractIndianLanguageFromText(text: string): string | null {
@@ -316,6 +387,48 @@ function extractGenresFromText(text: string, fallback: string[] = ['Drama']): st
     if (matched.length >= 4) break;
   }
   return matched.length > 0 ? matched : fallback;
+}
+
+function normalizeGenresList(rawGenres: string[] | undefined, fallbackText: string): string[] {
+  const normalized: string[] = [];
+  const pushUnique = (g: string) => {
+    const trimmed = g.trim();
+    if (!trimmed) return;
+    if (!normalized.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) {
+      normalized.push(trimmed);
+    }
+  };
+
+  for (const raw of rawGenres || []) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (lower.includes('&')) {
+      for (const part of clean.split('&')) {
+        normalizeGenresList([part], '').forEach(pushUnique);
+      }
+      continue;
+    }
+    if (/science\s*fiction|sci-?fi/.test(lower)) pushUnique('Sci-Fi');
+    else if (/^history$|^historical$/.test(lower)) pushUnique('Historical');
+    else if (/^romantic$|^romance$/.test(lower)) pushUnique('Romance');
+    else if (/^supernatural$|^horror$/.test(lower)) pushUnique('Horror');
+    else if (/^anime$|^animation$|^animated$/.test(lower)) pushUnique('Animation');
+    else if (/^mysteries$|^mystery$/.test(lower)) pushUnique('Mystery');
+    else if (/^thrillers$|^thriller$|^suspense$/.test(lower)) pushUnique('Thriller');
+    else pushUnique(clean.charAt(0).toUpperCase() + clean.slice(1));
+  }
+
+  if (normalized.length === 0) {
+    return extractGenresFromText(fallbackText);
+  }
+  if (normalized.length === 1 && normalized[0] === 'Drama' && fallbackText) {
+    const extracted = extractGenresFromText(fallbackText, []);
+    for (const extra of extracted) {
+      pushUnique(extra);
+    }
+  }
+  return normalized.slice(0, 5);
 }
 
 function parseImageHeaderDimensions(buf: Buffer): { width: number; height: number } | null {
@@ -974,10 +1087,10 @@ export async function fetchAutoMetadata(input: {
     const imdbRaw = Number(m.imdbRating);
     const imdb = Number.isFinite(imdbRaw) && imdbRaw > 0 ? Number(Math.min(10, imdbRaw).toFixed(1)) : 7.2;
 
-    const genres =
-      Array.isArray(m.genres) && m.genres.length > 0
-        ? m.genres.slice(0, 4)
-        : extractGenresFromText(desc);
+    const genres = normalizeGenresList(
+      Array.isArray(m.genres) && m.genres.length > 0 ? m.genres : undefined,
+      `${desc} ${matchedWiki?.extract || ''}`,
+    );
 
     let thumbUrl = hit.verifiedBgUrl;
     let thumbAspect: '16:9' | 'portrait' | 'generated' = hit.verifiedBgUrl ? '16:9' : 'generated';
@@ -990,10 +1103,14 @@ export async function fetchAutoMetadata(input: {
       thumbAspect = 'portrait';
     }
 
-    const industry = inferIndustryFromLangOrText(
-      detectedLang,
-      `${country} ${matchedWiki?.extract || ''} ${desc}`,
-    );
+    const industry = determineFilmIndustry({
+      canonicalLanguage: m.language,
+      wikiLanguage: matchedWiki?.detectedLanguage,
+      country,
+      urlLanguage,
+      languageHint: input.languageHint,
+      fallbackText: `${matchedWiki?.extract || ''} ${desc}`,
+    });
 
     const cand: AutoMetadataCandidate = {
       id: m.id || `cm-${cYear}`,
@@ -1045,9 +1162,14 @@ export async function fetchAutoMetadata(input: {
       type: 'series',
       imdb: tvMazeHit.imdb || 7.4,
       duration: tvMazeHit.duration || '45m / ep',
-      genre: tvMazeHit.genre || extractGenresFromText(tvMazeHit.description),
+      genre: normalizeGenresList(tvMazeHit.genre, tvMazeHit.description),
       language: lang.slice(0, 80),
-      industry: inferIndustryFromLangOrText(lang, tvMazeHit.description),
+      industry: determineFilmIndustry({
+        canonicalLanguage: tvMazeHit.language,
+        urlLanguage,
+        languageHint: input.languageHint,
+        fallbackText: tvMazeHit.description,
+      }),
       description: tvMazeHit.description || `${tvMazeHit.title} (${tvMazeHit.year})`,
       thumbnailUrl: tvMazeHit.thumbnailUrl,
       thumbnailAspect: tvMazeHit.thumbnailUrl ? tvMazeHit.thumbnailAspect : 'generated',
@@ -1066,9 +1188,14 @@ export async function fetchAutoMetadata(input: {
         type,
         imdb: 7.2,
         duration: type === 'series' ? '1 Season · 1 Ep' : '2h 05m',
-        genre: extractGenresFromText(wp.extract),
+        genre: normalizeGenresList(undefined, wp.extract),
         language: lang.slice(0, 80),
-        industry: inferIndustryFromLangOrText(lang, wp.extract),
+        industry: determineFilmIndustry({
+          wikiLanguage: wp.detectedLanguage,
+          urlLanguage,
+          languageHint: input.languageHint,
+          fallbackText: wp.extract,
+        }),
         description: wp.extract,
         thumbnailUrl: wp.thumbnailUrl,
         thumbnailAspect: wp.thumbnailUrl ? wp.thumbnailAspect : 'generated',
@@ -1112,7 +1239,11 @@ export async function fetchAutoMetadata(input: {
     duration: type === 'series' ? '1 Season · 1 Ep' : '2h 05m',
     genre: ['Drama'],
     language: fallbackLang.slice(0, 80),
-    industry: inferIndustryFromLangOrText(fallbackLang, ''),
+    industry: determineFilmIndustry({
+      urlLanguage,
+      languageHint: input.languageHint,
+      fallbackText: cleanTitle,
+    }),
     description: `${cleanTitle} (${year}) — Community cloud stream saved in StreamVault 15 PB Vault.`,
     thumbnailUrl: '',
     thumbnailAspect: 'generated',

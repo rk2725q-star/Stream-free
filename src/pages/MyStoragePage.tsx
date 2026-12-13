@@ -28,6 +28,8 @@ import { useCatalog } from '../context/CatalogContext';
 import { usePlayback } from '../context/PlaybackContext';
 import { convertImageFileTo16x9DataUrl } from '../lib/thumbnail16x9';
 import {
+  GENRE_OPTIONS,
+  INDUSTRY_OPTIONS,
   LANGUAGE_OPTIONS,
   STREAM_QUALITY_OPTIONS,
   USER_BASELINE_STORAGE_TB,
@@ -83,6 +85,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
   const [showCustomize, setShowCustomize] = useState(false);
   const [customLanguage, setCustomLanguage] = useState('');
+  const [customIndustry, setCustomIndustry] = useState('');
+  const [customGenres, setCustomGenres] = useState<string[]>([]);
   const [qualityChoice, setQualityChoice] = useState<'auto' | StreamQuality>('auto');
   const [detectedSizeBytes, setDetectedSizeBytes] = useState<number | undefined>(undefined);
   const [sourceMagnet, setSourceMagnet] = useState<string | undefined>(undefined);
@@ -574,6 +578,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         qualityChoice === 'auto'
           ? activePreview?.quality || undefined
           : qualityChoice;
+      const effectiveIndustry = customIndustry.trim() || activePreview?.industry;
+      const effectiveGenres =
+        customGenres.length > 0 ? customGenres : activePreview?.genre;
       const res = await publishUserContent({
         title: title.trim(),
         type,
@@ -586,10 +593,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         ...(sourceMagnet ? { sourceMagnet } : {}),
         ...(resolvedThumbToSend !== undefined ? { thumbnailUrl: resolvedThumbToSend } : {}),
         ...(activePreview?.description ? { description: activePreview.description } : {}),
-        ...(activePreview?.genre ? { genre: activePreview.genre } : {}),
+        ...(effectiveGenres && effectiveGenres.length > 0 ? { genre: effectiveGenres } : {}),
         ...(activePreview?.imdb ? { imdb: activePreview.imdb } : {}),
         ...(activePreview?.duration ? { duration: activePreview.duration } : {}),
-        ...(activePreview?.industry ? { industry: activePreview.industry } : {}),
+        ...(effectiveIndustry ? { industry: effectiveIndustry } : {}),
         ...(builtEpisodes && builtEpisodes.length > 0
           ? {
               seasons: [
@@ -610,6 +617,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setStreamUrl('');
       setSeriesEpisodes([{ title: 'Episode 1', streamUrl: '' }]);
       setCustomLanguage('');
+      setCustomIndustry('');
+      setCustomGenres([]);
       setQualityChoice('auto');
       setDetectedSizeBytes(undefined);
       setSourceMagnet(undefined);
@@ -1116,6 +1125,19 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     {autoPreview.title} · {autoPreview.year} · IMDb {autoPreview.imdb.toFixed(1)} ·{' '}
                     {autoPreview.duration}
                   </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="px-2 py-0.5 rounded bg-[#E50914]/15 border border-[#E50914]/35 text-[#ff858b] text-[10px] font-semibold">
+                      {customIndustry.trim() || autoPreview.industry}
+                    </span>
+                    {(customGenres.length > 0 ? customGenres : autoPreview.genre).map((g) => (
+                      <span
+                        key={g}
+                        className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300 text-[10px] font-medium"
+                      >
+                        {g}
+                      </span>
+                    ))}
+                  </div>
                   {(autoPreview.cast?.length || autoPreview.director) && (
                     <p className="text-[11px] text-zinc-300 break-words line-clamp-2">
                       {autoPreview.cast && autoPreview.cast.length > 0
@@ -1193,75 +1215,156 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
               className="text-xs font-medium text-zinc-400 hover:text-zinc-200 underline underline-offset-4 cursor-pointer"
             >
               {showCustomize
-                ? 'Hide optional audio language & poster options'
-                : 'Optional: Customize audio language or upload poster'}
+                ? 'Hide optional industry, genres, language & poster'
+                : 'Optional: Customize industry, genres, language or upload poster'}
             </button>
 
             {showCustomize && (
-              <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
-                <div className="space-y-2">
-                  <label htmlFor="user-lang-input" className="block text-xs font-medium text-zinc-300">
-                    Audio Language (Optional — auto-detected from URL)
-                  </label>
-                  <input
-                    id="user-lang-input"
-                    type="text"
-                    value={customLanguage}
-                    onChange={(e) => setCustomLanguage(e.target.value)}
-                    placeholder="Tamil, Multi Audio (Tam + Tel)..."
-                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
-                  />
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setCustomLanguage('Multi Audio')}
-                      className="px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] font-medium cursor-pointer"
-                    >
-                      Multi Audio
-                    </button>
-                    {LANGUAGE_OPTIONS.map((lang) => (
+              <div className="mt-3 space-y-4 rounded-xl border border-zinc-800 bg-zinc-950/70 p-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label htmlFor="user-lang-input" className="block text-xs font-medium text-zinc-300">
+                      Audio Language (Optional — auto-detected from URL)
+                    </label>
+                    <input
+                      id="user-lang-input"
+                      type="text"
+                      value={customLanguage}
+                      onChange={(e) => setCustomLanguage(e.target.value)}
+                      placeholder="Tamil, Multi Audio (Tam + Tel)..."
+                      className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                    />
+                    <div className="flex flex-wrap gap-1.5">
                       <button
-                        key={lang}
                         type="button"
-                        onClick={() => setCustomLanguage(lang)}
-                        className="px-2.5 py-1 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-white text-[11px] cursor-pointer"
+                        onClick={() => setCustomLanguage('Multi Audio')}
+                        className="px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] font-medium cursor-pointer"
                       >
-                        {lang}
+                        Multi Audio
                       </button>
-                    ))}
+                      {LANGUAGE_OPTIONS.map((lang) => (
+                        <button
+                          key={lang}
+                          type="button"
+                          onClick={() => setCustomLanguage(lang)}
+                          className="px-2.5 py-1 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-white text-[11px] cursor-pointer"
+                        >
+                          {lang}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label htmlFor="user-thumb-input" className="block text-xs font-medium text-zinc-300">
+                      Poster / Thumbnail URL (Optional)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="user-thumb-input"
+                        type="text"
+                        value={customThumbnailUrl}
+                        onChange={(e) => {
+                          setCustomThumbnailUrl(e.target.value);
+                          setThumbnailChoiceMode(e.target.value.trim() ? 'custom' : 'auto');
+                        }}
+                        placeholder="https://... (auto-fetched 16:9 if blank)"
+                        className="flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                      />
+                      <label className="min-h-9 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                        {uploadingThumb ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5" />
+                        )}
+                        Upload
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={handleThumbUpload}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <label htmlFor="user-thumb-input" className="block text-xs font-medium text-zinc-300">
-                    Poster / Thumbnail URL (Optional)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      id="user-thumb-input"
-                      type="text"
-                      value={customThumbnailUrl}
-                      onChange={(e) => {
-                        setCustomThumbnailUrl(e.target.value);
-                        setThumbnailChoiceMode(e.target.value.trim() ? 'custom' : 'auto');
-                      }}
-                      placeholder="https://... (auto-fetched 16:9 if blank)"
-                      className="flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
-                    />
-                    <label className="min-h-9 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0">
-                      {uploadingThumb ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Upload className="w-3.5 h-3.5" />
-                      )}
-                      Upload
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        onChange={handleThumbUpload}
-                        className="hidden"
-                      />
-                    </label>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-zinc-900">
+                  <div className="space-y-2">
+                    <span className="block text-xs font-medium text-zinc-300">
+                      Film Industry (Auto-detected if blank)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCustomIndustry('')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                          !customIndustry
+                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
+                            : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Auto
+                      </button>
+                      {INDUSTRY_OPTIONS.map((ind) => (
+                        <button
+                          key={ind}
+                          type="button"
+                          onClick={() => setCustomIndustry(ind)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                            customIndustry === ind
+                              ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
+                              : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                          }`}
+                        >
+                          {ind}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <span className="block text-xs font-medium text-zinc-300">
+                      Genres (Auto-detected if none picked)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCustomGenres([])}
+                        className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                          customGenres.length === 0
+                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
+                            : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Auto
+                      </button>
+                      {GENRE_OPTIONS.map((g) => {
+                        const picked = customGenres.includes(g);
+                        return (
+                          <button
+                            key={g}
+                            type="button"
+                            onClick={() =>
+                              setCustomGenres((prev) =>
+                                prev.includes(g)
+                                  ? prev.filter((item) => item !== g)
+                                  : prev.length >= 6
+                                    ? prev
+                                    : [...prev, g],
+                              )
+                            }
+                            className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
+                              picked
+                                ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
+                                : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                            }`}
+                          >
+                            {g}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               </div>

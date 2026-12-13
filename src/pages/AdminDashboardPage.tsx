@@ -30,7 +30,14 @@ import {
   summarizeSeriesDuration,
   validateContentInput,
 } from '../lib/validation';
-import type { ContentFormInput, ContentItem, SeriesEpisode, SeriesSeason } from '../types/streamvault';
+import type {
+  AutoMetadataCandidate,
+  AutoMetadataSuggestion,
+  ContentFormInput,
+  ContentItem,
+  SeriesEpisode,
+  SeriesSeason,
+} from '../types/streamvault';
 
 interface AdminDashboardPageProps {
   onNavigate: (path: string) => void;
@@ -79,6 +86,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     refreshAdminStats,
     refreshTelegramStatus,
     syncCatalogToTelegram,
+    fetchAutoMetadata,
     createContent,
     updateContent,
     deleteContent,
@@ -128,6 +136,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ContentFormInput>(EMPTY_FORM);
+  const [adminTouchedFields, setAdminTouchedFields] = useState<Set<string>>(() => new Set());
+  const [adminAutoMeta, setAdminAutoMeta] = useState<AutoMetadataSuggestion | null>(null);
+  const [adminFetchingMeta, setAdminFetchingMeta] = useState(false);
   const [customGenreInput, setCustomGenreInput] = useState('');
   const [activeSeasonIdx, setActiveSeasonIdx] = useState(0);
   const [uploadingThumb, setUploadingThumb] = useState(false);
@@ -324,6 +335,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           title: prev.title.trim() ? prev.title : p.title || prev.title,
           year: p.year || prev.year,
           language: p.language || prev.language,
+          industry:
+            !adminTouchedFields.has('industry') && p.language
+              ? inferIndustryFromLanguage(p.language)
+              : prev.industry,
           streamUrl: data.seedr?.streamUrl || p.magnetUri,
         }));
         if (data.seedr?.status === 'ready' && data.seedr?.streamUrl) {
@@ -434,6 +449,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         if (res.ok) {
           const data = (await res.json()) as { thumbnailUrl?: string; storedIn?: string };
           if (data.thumbnailUrl) {
+            markAdminFieldTouched('thumbnailUrl');
             setForm((prev) => ({ ...prev, thumbnailUrl: data.thumbnailUrl! }));
             toast.success(
               normalized.adaptedTo16x9
@@ -448,6 +464,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       } catch {
         // Fall back to compressed inline dataUrl
       }
+      markAdminFieldTouched('thumbnailUrl');
       setForm((prev) => ({ ...prev, thumbnailUrl: compressedDataUrl }));
       toast.success(
         normalized.adaptedTo16x9
@@ -765,7 +782,161 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     }
   };
 
+  const markAdminFieldTouched = (field: string) => {
+    setAdminTouchedFields((prev) => {
+      if (prev.has(field)) return prev;
+      const next = new Set(prev);
+      next.add(field);
+      return next;
+    });
+  };
+
+  const applyAutoMetadataToAdminForm = (
+    meta: AutoMetadataSuggestion,
+    forceAll = false,
+  ) => {
+    setForm((prev) => {
+      const nextLang =
+        forceAll || !adminTouchedFields.has('language')
+          ? meta.language || prev.language
+          : prev.language;
+      const nextIndustry =
+        forceAll || !adminTouchedFields.has('industry')
+          ? meta.industry || inferIndustryFromLanguage(nextLang)
+          : prev.industry;
+      const nextGenres =
+        (forceAll || !adminTouchedFields.has('genre')) && Array.isArray(meta.genre) && meta.genre.length > 0
+          ? meta.genre.slice(0, 8)
+          : prev.genre;
+      const nextImdb =
+        forceAll || !adminTouchedFields.has('imdb') ? meta.imdb || prev.imdb : prev.imdb;
+      const nextDuration =
+        prev.type === 'series'
+          ? summarizeSeriesDuration(prev.seasons)
+          : forceAll || !adminTouchedFields.has('duration')
+            ? meta.duration || prev.duration
+            : prev.duration;
+      const nextDescription =
+        forceAll || !adminTouchedFields.has('description')
+          ? meta.description || prev.description
+          : prev.description;
+      const nextThumb =
+        (forceAll || !adminTouchedFields.has('thumbnailUrl')) && meta.thumbnailUrl
+          ? meta.thumbnailUrl
+          : prev.thumbnailUrl;
+      return {
+        ...prev,
+        language: nextLang,
+        industry: nextIndustry,
+        genre: nextGenres,
+        imdb: nextImdb,
+        duration: nextDuration,
+        description: nextDescription,
+        thumbnailUrl: nextThumb,
+      };
+    });
+  };
+
+  const applyAdminCandidateChoice = (cand: AutoMetadataCandidate) => {
+    setAdminAutoMeta((prev) =>
+      prev
+        ? {
+            ...prev,
+            title: cand.title,
+            year: cand.year,
+            imdb: cand.imdb,
+            duration: cand.duration,
+            genre: cand.genre,
+            language: cand.language,
+            industry: cand.industry,
+            description: cand.description,
+            thumbnailUrl: cand.thumbnailUrl,
+            thumbnailAspect: cand.thumbnailAspect,
+            country: cand.country,
+            cast: cand.cast,
+            director: cand.director,
+          }
+        : null,
+    );
+    setForm((prev) => ({
+      ...prev,
+      language: cand.language || prev.language,
+      industry: cand.industry || prev.industry,
+      genre: cand.genre && cand.genre.length > 0 ? cand.genre.slice(0, 8) : prev.genre,
+      imdb: cand.imdb || prev.imdb,
+      duration:
+        prev.type === 'series'
+          ? summarizeSeriesDuration(prev.seasons)
+          : cand.duration || prev.duration,
+      description: cand.description || prev.description,
+      thumbnailUrl: cand.thumbnailUrl || prev.thumbnailUrl,
+    }));
+  };
+
+  const handleManualAdminAutoFill = async () => {
+    const cleanTitle = form.title.trim();
+    if (cleanTitle.length < 2) {
+      toast.error('Enter the movie or series title first.');
+      return;
+    }
+    setAdminFetchingMeta(true);
+    try {
+      const meta = await fetchAutoMetadata(
+        cleanTitle,
+        Number.isInteger(form.year) ? form.year : new Date().getFullYear(),
+        form.type,
+        form.streamUrl.trim() || undefined,
+        adminTouchedFields.has('language') ? form.language : undefined,
+      );
+      setAdminAutoMeta(meta);
+      applyAutoMetadataToAdminForm(meta, true);
+      if (meta.matchConfidence === 'verified') {
+        toast.success(`Auto-filled ${meta.industry} · ${meta.genre.join(', ')}!`);
+      } else {
+        toast.info(`Auto-filled ${meta.industry} · ${meta.genre.join(', ')} (add/verify thumbnail if needed).`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Auto-fill lookup failed.');
+    } finally {
+      setAdminFetchingMeta(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!authorized || editingId) return;
+    const cleanTitle = form.title.trim();
+    if (cleanTitle.length < 2 || !Number.isInteger(form.year) || form.year < 1900 || form.year > 2100) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setAdminFetchingMeta(true);
+      try {
+        const meta = await fetchAutoMetadata(
+          cleanTitle,
+          form.year,
+          form.type,
+          form.streamUrl.trim() || undefined,
+          adminTouchedFields.has('language') ? form.language : undefined,
+        );
+        if (cancelled) return;
+        setAdminAutoMeta(meta);
+        applyAutoMetadataToAdminForm(meta, false);
+      } catch {
+        // Non-fatal background auto-fill
+      } finally {
+        if (!cancelled) setAdminFetchingMeta(false);
+      }
+    }, 650);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authorized, editingId, form.title, form.year, form.type, form.streamUrl]);
+
   const toggleGenreChip = (genre: string) => {
+    markAdminFieldTouched('genre');
     setForm((prev) => {
       const exists = prev.genre.includes(genre);
       if (exists) {
@@ -795,6 +966,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       toast.info('Maximum 8 genres per title');
       return;
     }
+    markAdminFieldTouched('genre');
     setForm((prev) => ({ ...prev, genre: [...prev.genre, targetGenre] }));
     setCustomGenreInput('');
   };
@@ -997,6 +1169,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         );
       }
       setForm(EMPTY_FORM);
+      setAdminTouchedFields(new Set());
+      setAdminAutoMeta(null);
       setActiveSeasonIdx(0);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to save title');
@@ -1017,6 +1191,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           : createDefaultSeasons(item.streamUrl, item.duration)
         : undefined;
     setActiveSeasonIdx(0);
+    setAdminAutoMeta(null);
+    setAdminTouchedFields(
+      new Set(['language', 'industry', 'genre', 'imdb', 'duration', 'description', 'thumbnailUrl']),
+    );
     setForm({
       title: item.title,
       type: item.type,
@@ -1712,28 +1890,81 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
         {/* Add / Edit Content Form */}
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 sm:p-8 space-y-6">
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-display text-xl font-bold text-white">
                 {editingId ? 'Edit Catalog Title' : 'Publish New Content'}
               </h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Uploads immediately go live for all viewers and auto-organize into Industry, Latest, Release Year, Top Rated, and Genre rows.
+                Auto-fills Industry, Genres, IMDb, Duration, Synopsis &amp; 16:9 Thumbnail from Title + Year — or customize anytime.
               </p>
             </div>
-            {editingId && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  setEditingId(null);
-                  setForm(EMPTY_FORM);
-                }}
-                className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:text-white cursor-pointer shrink-0"
+                disabled={adminFetchingMeta || form.title.trim().length < 2}
+                onClick={() => void handleManualAdminAutoFill()}
+                className="min-h-9 px-3 py-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-xs font-medium text-zinc-100 inline-flex items-center gap-1.5 cursor-pointer"
               >
-                Cancel Edit
+                {adminFetchingMeta ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                {adminFetchingMeta ? 'Auto-Filling...' : 'Auto-Fill Details'}
               </button>
-            )}
+              {editingId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingId(null);
+                    setForm(EMPTY_FORM);
+                    setAdminTouchedFields(new Set());
+                    setAdminAutoMeta(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:text-white cursor-pointer shrink-0"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
           </div>
+
+          {adminAutoMeta && adminAutoMeta.matchConfidence === 'verified' && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/15 px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+              <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold text-[11px]">
+                Auto-Matched: {adminAutoMeta.industry} · {adminAutoMeta.genre.join(', ')}
+              </span>
+              {adminAutoMeta.country && (
+                <span className="text-zinc-400">{adminAutoMeta.country}</span>
+              )}
+              {adminAutoMeta.candidates && adminAutoMeta.candidates.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                  <span className="text-[11px] text-zinc-400">Switch match:</span>
+                  {adminAutoMeta.candidates.map((cand) => {
+                    const active =
+                      cand.industry === form.industry &&
+                      cand.description === form.description;
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        onClick={() => applyAdminCandidateChoice(cand)}
+                        className={`px-2 py-1 rounded-md text-[11px] border cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-[#E50914]/20 border-[#E50914] text-white font-semibold'
+                            : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                        }`}
+                      >
+                        {cand.title} · {cand.industry}
+                        {cand.cast?.[0] ? ` (${cand.cast[0]})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           <form onSubmit={handleSubmitForm} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2 space-y-4">
@@ -1801,7 +2032,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     step={0.1}
                     required
                     value={form.imdb}
-                    onChange={(e) => setForm((p) => ({ ...p, imdb: Number(e.target.value) }))}
+                    onChange={(e) => {
+                      markAdminFieldTouched('imdb');
+                      setForm((p) => ({ ...p, imdb: Number(e.target.value) }));
+                    }}
                     className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white font-mono-tabular focus:outline-none focus:border-zinc-600"
                   />
                 </div>
@@ -1816,7 +2050,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     required
                     readOnly={form.type === 'series'}
                     value={form.duration}
-                    onChange={(e) => setForm((p) => ({ ...p, duration: e.target.value }))}
+                    onChange={(e) => {
+                      markAdminFieldTouched('duration');
+                      setForm((p) => ({ ...p, duration: e.target.value }));
+                    }}
                     placeholder={form.type === 'movie' ? '2h 15m' : '1 Season · 1 Ep'}
                     className={`w-full px-3.5 py-2.5 rounded-lg border border-zinc-800 text-sm focus:outline-none ${
                       form.type === 'series'
@@ -1837,9 +2074,13 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     value={form.language}
                     onChange={(e) => {
                       const nextLang = e.target.value;
+                      markAdminFieldTouched('language');
                       setForm((p) => ({
                         ...p,
                         language: nextLang,
+                        ...(!adminTouchedFields.has('industry') && !/\b(multi|dual)\b|\+|,/i.test(nextLang)
+                          ? { industry: inferIndustryFromLanguage(nextLang) }
+                          : {}),
                       }));
                     }}
                     placeholder="Tamil, Multi Audio (Tam + Tel)..."
@@ -1857,11 +2098,18 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     <button
                       type="button"
                       onClick={() => {
+                        markAdminFieldTouched('language');
                         const firstMatched =
                           LANGUAGE_OPTIONS.find((l) =>
                             form.language.toLowerCase().includes(l.toLowerCase()),
                           ) || 'Tamil';
-                        setForm((p) => ({ ...p, language: firstMatched }));
+                        setForm((p) => ({
+                          ...p,
+                          language: firstMatched,
+                          ...(!adminTouchedFields.has('industry')
+                            ? { industry: inferIndustryFromLanguage(firstMatched) }
+                            : {}),
+                        }));
                       }}
                       className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
                         !/\b(multi|dual)\b|\+|,/i.test(form.language)
@@ -1874,6 +2122,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     <button
                       type="button"
                       onClick={() => {
+                        markAdminFieldTouched('language');
                         if (/\b(multi|dual)\b|\+|,/i.test(form.language)) return;
                         const matched = LANGUAGE_OPTIONS.find(
                           (l) => l.toLowerCase() === form.language.trim().toLowerCase(),
@@ -1905,8 +2154,15 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         key={lang}
                         type="button"
                         onClick={() => {
+                          markAdminFieldTouched('language');
                           if (!isMultiMode) {
-                            setForm((p) => ({ ...p, language: lang }));
+                            setForm((p) => ({
+                              ...p,
+                              language: lang,
+                              ...(!adminTouchedFields.has('industry')
+                                ? { industry: inferIndustryFromLanguage(lang) }
+                                : {}),
+                            }));
                             return;
                           }
                           const picked = LANGUAGE_OPTIONS.filter((opt) =>
@@ -1943,7 +2199,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   <input
                     type="text"
                     value={form.industry}
-                    onChange={(e) => setForm((p) => ({ ...p, industry: e.target.value }))}
+                    onChange={(e) => {
+                      markAdminFieldTouched('industry');
+                      setForm((p) => ({ ...p, industry: e.target.value }));
+                    }}
                     placeholder="Or enter custom industry"
                     aria-label="Custom industry"
                     className="w-44 px-2.5 py-1 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
@@ -1956,7 +2215,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       <button
                         key={ind}
                         type="button"
-                        onClick={() => setForm((p) => ({ ...p, industry: ind }))}
+                        onClick={() => {
+                          markAdminFieldTouched('industry');
+                          setForm((p) => ({ ...p, industry: ind }));
+                        }}
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                           selected
                             ? 'bg-[#E50914] border-[#E50914] text-white'
@@ -2246,7 +2508,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   required
                   rows={3}
                   value={form.description}
-                  onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
+                  onChange={(e) => {
+                    markAdminFieldTouched('description');
+                    setForm((p) => ({ ...p, description: e.target.value }));
+                  }}
                   placeholder="Write a concise editorial synopsis..."
                   className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                 />
@@ -2313,7 +2578,10 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   id="thumb-url-input"
                   type="text"
                   value={form.thumbnailUrl}
-                  onChange={(e) => setForm((p) => ({ ...p, thumbnailUrl: e.target.value }))}
+                  onChange={(e) => {
+                    markAdminFieldTouched('thumbnailUrl');
+                    setForm((p) => ({ ...p, thumbnailUrl: e.target.value }));
+                  }}
                   placeholder="/uploads/... or https://..."
                   className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
                 />

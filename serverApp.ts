@@ -1930,6 +1930,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       !body.duration ||
       !Array.isArray(body.genre) ||
       body.genre.length === 0 ||
+      !body.industry ||
       body.thumbnailUrl === undefined;
 
     const needsQualityDetect = typeof body.quality !== 'string' || !body.quality.trim();
