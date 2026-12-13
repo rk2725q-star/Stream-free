@@ -4,6 +4,7 @@ import {
   CheckSquare,
   ChevronRight,
   Copy,
+  Download,
   Edit3,
   Folder,
   FolderInput,
@@ -670,6 +671,18 @@ export function YourFilesManager({
                           <Play className="w-3 h-3 fill-white" />
                           Play
                         </button>
+                        {!/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(item.streamUrl) && (
+                          <a
+                            href={`/api/download/${encodeURIComponent(item.id)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={`Download ${displayName}`}
+                            aria-label={`Download ${displayName}`}
+                            className="px-2 py-1 rounded bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-emerald-400 inline-flex items-center gap-1"
+                          >
+                            <Download className="w-3 h-3" />
+                          </a>
+                        )}
                         <button
                           type="button"
                           onClick={() => {

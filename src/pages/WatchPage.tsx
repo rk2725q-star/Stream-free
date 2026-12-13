@@ -6,6 +6,7 @@ import {
   Clock,
   Cloud,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   Layers,
@@ -428,6 +429,24 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 Copy
               </button>
             </div>
+
+            {effectiveProbe?.kind !== 'embed' &&
+              effectiveProbe?.kind !== 'hls' &&
+              !/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(resolvedStreamUrl) && (
+                <a
+                  href={`/api/download/${encodeURIComponent(content.id)}${
+                    activeEpisode ? `?ep=${encodeURIComponent(activeEpisode.id)}` : ''
+                  }`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full min-h-11 py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  <Download className="w-4 h-4 text-emerald-400" />
+                  {activeEpisode
+                    ? `Download Ep ${activeEpisode.episodeNumber} Direct`
+                    : 'Download Movie Direct'}
+                </a>
+              )}
 
             {isMultiAudio ? (
               <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 leading-relaxed space-y-0.5">

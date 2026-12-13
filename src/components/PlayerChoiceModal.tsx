@@ -394,16 +394,33 @@ export function PlayerChoiceModal() {
                   <span className="text-xs font-medium text-zinc-400">
                     Default Player Setting
                   </span>
-                  {choiceRequest.onViewDetails && (
-                    <button
-                      type="button"
-                      onClick={handleViewDetails}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
-                    >
-                      <Info className="w-3.5 h-3.5" />
-                      {choiceRequest.content.type === 'series' ? 'All Episodes & Info' : 'Title Info'}
-                    </button>
-                  )}
+                  <div className="flex items-center gap-3">
+                    {!/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(
+                      selectedEpisode?.streamUrl || choiceRequest.content.streamUrl,
+                    ) && (
+                      <a
+                        href={`/api/download/${encodeURIComponent(choiceRequest.content.id)}${
+                          selectedEpisode ? `?ep=${encodeURIComponent(selectedEpisode.id)}` : ''
+                        }`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:text-emerald-300"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download
+                      </a>
+                    )}
+                    {choiceRequest.onViewDetails && (
+                      <button
+                        type="button"
+                        onClick={handleViewDetails}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
+                      >
+                        <Info className="w-3.5 h-3.5" />
+                        {choiceRequest.content.type === 'series' ? 'All Episodes & Info' : 'Title Info'}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-zinc-900 border border-zinc-800">

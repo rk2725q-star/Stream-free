@@ -3434,6 +3434,38 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.send(m3uContent);
   });
 
+  // Direct high-speed CDN download (auto-resolves magnet & refreshes expired Seedr URLs)
+  app.get('/api/download/:id', async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    const epId =
+      typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
+        ? req.query.ep
+        : undefined;
+
+    const resolvedUrl = await resolveContentStreamUrl(id, epId);
+    if (!resolvedUrl) {
+      res.status(404).json({ error: 'File stream not found.' });
+      return;
+    }
+    if (/^magnet:\?xt=urn:btih:/i.test(resolvedUrl)) {
+      res.status(503).json({
+        error: 'Torrent is still converting in Seedr Cloud (or Seedr is not linked yet). Please retry in a few seconds.',
+      });
+      return;
+    }
+    const check = validateStreamUrlSafety(resolvedUrl);
+    if (!check.valid || !/^https?:\/\//i.test(resolvedUrl)) {
+      res.status(400).json({ error: 'Download URL is not a direct HTTP/HTTPS file.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.redirect(302, resolvedUrl);
+  });
+
   app.get('/api/stream-probe/:id', async (req: Request, res: Response) => {
     const id = req.params.id;
     if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {

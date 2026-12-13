@@ -160,10 +160,10 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
       className={`fixed top-0 inset-x-0 z-40 transition-colors duration-200 ${
         scrolled
           ? 'bg-[#09090b]/95 backdrop-blur-md border-b border-zinc-800/80'
-          : 'bg-gradient-to-b from-[#09090b]/90 via-[#09090b]/55 to-transparent'
+          : 'bg-linear-to-b from-[#09090b]/90 via-[#09090b]/55 to-transparent'
       }`}
     >
-      <div className="max-w-[1440px] mx-auto px-3 sm:px-6 lg:px-10 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4 lg:gap-8">
+      <div className="max-w-360 mx-auto px-3 sm:px-6 lg:px-10 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4 lg:gap-8">
         {/* Zone 1: Brand Wordmark */}
         <div className="flex items-center gap-1.5 sm:gap-3 shrink-0 min-w-0">
           <button
@@ -560,7 +560,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                     key={mode.value}
                     type="button"
                     onClick={() => setPlaybackMode(mode.value, true)}
-                    className={`min-h-[38px] px-2 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
+                    className={`min-h-9.5 px-2 py-1.5 rounded-md text-xs font-medium cursor-pointer ${
                       playbackMode === mode.value
                         ? 'bg-zinc-100 text-zinc-950 font-semibold'
                         : 'text-zinc-400 hover:text-white'

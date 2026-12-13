@@ -3,6 +3,7 @@ import {
   Check,
   Cloud,
   Database,
+  Download,
   ExternalLink,
   FileUp,
   Film,
@@ -52,6 +53,7 @@ interface TorrentResolveNotice {
   folderId?: number;
   torrentId?: number;
   fileName?: string;
+  streamUrl?: string;
   magnetUri?: string;
   sizeBytes?: number;
 }
@@ -200,7 +202,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         if (s.sizeBytes) setDetectedSizeBytes(s.sizeBytes);
         setTorrentNotice({
           status: 'ready',
-          message: `Seedr stream extracted (${s.fileName || p.videoFileName || p.name}) — ready for Browser & VLC!`,
+          message: `Seedr stream extracted (${s.fileName || p.videoFileName || p.name}) — ready to Stream Online or Download (no torrent app needed)!`,
+          fileName: s.fileName || p.videoFileName || p.name,
+          streamUrl: s.streamUrl,
           magnetUri: p.magnetUri,
         });
         toast.success('Torrent converted via Seedr Cloud to direct playable stream!');
@@ -354,7 +358,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           if (statusData.sizeBytes) setDetectedSizeBytes(statusData.sizeBytes);
           setTorrentNotice({
             status: 'ready',
-            message: `Seedr download complete (${statusData.fileName || torrentNotice.fileName || 'video'}) — stream URL ready!`,
+            message: `Seedr download complete (${statusData.fileName || torrentNotice.fileName || 'video'}) — stream online or download directly!`,
+            fileName: statusData.fileName || torrentNotice.fileName,
+            streamUrl: statusData.streamUrl,
             magnetUri: torrentNotice.magnetUri,
           });
           toast.success('Seedr finished converting torrent — ready to publish & play!');
@@ -951,7 +957,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                 ) : (
                   <Magnet className="w-4 h-4 shrink-0 mt-0.5" />
                 )}
-                <div className="min-w-0 flex-1 space-y-1">
+                <div className="min-w-0 flex-1 space-y-2">
                   <p className="font-medium break-words">{torrentNotice.message}</p>
                   {torrentNotice.status === 'downloading' && (
                     <div className="w-full h-1.5 rounded-full bg-zinc-950 overflow-hidden">
@@ -959,6 +965,23 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         className="h-full bg-amber-400 transition-all duration-300"
                         style={{ width: `${Math.max(6, torrentNotice.progress ?? 0)}%` }}
                       />
+                    </div>
+                  )}
+                  {torrentNotice.status === 'ready' && torrentNotice.streamUrl && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <a
+                        href={torrentNotice.streamUrl}
+                        download={torrentNotice.fileName || 'video'}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download Directly
+                      </a>
+                      <span className="text-[11px] text-emerald-300/90">
+                        Or click &ldquo;Publish to My Storage &amp; Site&rdquo; below to stream online anytime.
+                      </span>
                     </div>
                   )}
                 </div>
@@ -1392,6 +1415,18 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         <Play className="w-3.5 h-3.5 fill-white" />
                         Watch
                       </button>
+                      {!/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(item.streamUrl) && (
+                        <a
+                          href={`/api/download/${encodeURIComponent(item.id)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={`Download ${item.title}`}
+                          aria-label={`Download ${item.title}`}
+                          className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-emerald-400 text-xs inline-flex items-center"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      )}
                       <button
                         type="button"
                         onClick={() => onNavigate(`/watch/${item.id}`)}
