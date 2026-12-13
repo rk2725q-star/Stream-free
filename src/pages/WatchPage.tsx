@@ -51,6 +51,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
     prefetchProbe,
     clearProbeCacheForContent,
     launchVlc,
+    downloadContent,
     requestPlay,
   } = usePlayback();
 
@@ -562,98 +563,18 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
             {effectiveProbe?.kind !== 'embed' &&
               effectiveProbe?.kind !== 'hls' &&
               !/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(resolvedStreamUrl) && (
-                <a
-                  href={`/api/download/${encodeURIComponent(content.id)}${(() => {
-                    const p = new URLSearchParams();
-                    if (activeEpisode) p.set('ep', activeEpisode.id);
-                    if (activeMirrorId) p.set('mirror', activeMirrorId);
-                    const q = p.toString();
-                    return q ? `?${q}` : '';
-                  })()}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={(e) => {
-                    const isTorrentLike =
-                      effectiveProbe?.kind === 'torrent_buffering' ||
-                      effectiveProbe?.kind === 'torrent_engine_unconfigured' ||
-                      /^magnet:/i.test(resolvedStreamUrl) ||
-                      /\.torrent(\?|$)|attachment\.php/i.test(resolvedStreamUrl);
-                    if (!isTorrentLike) return;
-                    e.preventDefault();
-                    if (effectiveProbe?.kind === 'torrent_engine_unconfigured') {
-                      startBrowserLandscape();
-                      toast.info('Connect your Custom Torrent Engine in Admin Console, or upload/import via Telegram Vault.');
-                      return;
-                    }
+                <button
+                  type="button"
+                  disabled={downloadingTorrentBusy}
+                  onClick={() => {
                     if (downloadingTorrentBusy) return;
-                    const p = new URLSearchParams();
-                    if (activeEpisode) p.set('ep', activeEpisode.id);
-                    if (activeMirrorId) p.set('mirror', activeMirrorId);
-                    const q = p.toString();
-                    const downloadHref = `/api/download/${encodeURIComponent(content.id)}${q ? `?${q}` : ''}`;
-                    void (async () => {
-                      setDownloadingTorrentBusy(true);
-                      const toastId = toast.loading('Preparing Torrent Engine download...');
-                      try {
-                        for (let attempt = 0; attempt < 20; attempt++) {
-                          const qs = new URLSearchParams({ contentId: content.id });
-                          if (activeEpisode) qs.set('ep', activeEpisode.id);
-                          if (effectiveProbe?.kind === 'torrent_buffering') {
-                            if (effectiveProbe.infoHash) qs.set('infoHash', effectiveProbe.infoHash);
-                            if (typeof effectiveProbe.fileIdx === 'number') {
-                              qs.set('fileIdx', String(effectiveProbe.fileIdx));
-                            }
-                            if (effectiveProbe.targetName) qs.set('targetName', effectiveProbe.targetName);
-                          }
-                          const res = await fetch(`/api/torrent/status?${qs.toString()}`, {
-                            credentials: 'include',
-                          });
-                          const statusData = (await res.json()) as {
-                            status?: string;
-                            progress?: number;
-                            streamUrl?: string;
-                            message?: string;
-                          };
-                          if (statusData.status === 'ready' && statusData.streamUrl) {
-                            clearProbeCacheForContent(content.id);
-                            setStreamProbe({
-                              kind: /\.m3u8(\?|$)/i.test(statusData.streamUrl) ? 'hls' : 'video',
-                              directUrl: statusData.streamUrl,
-                              proxyUrl: `/api/stream-proxy/${encodeURIComponent(content.id)}${q ? `?${q}` : ''}`,
-                            });
-                            toast.success('Download ready — starting now!', { id: toastId });
-                            window.open(downloadHref, '_blank', 'noopener,noreferrer');
-                            return;
-                          }
-                          if (statusData.status === 'unconfigured') {
-                            toast.error('Custom Torrent Engine is not linked yet.', {
-                              id: toastId,
-                            });
-                            startBrowserLandscape();
-                            return;
-                          }
-                          if (statusData.status === 'error') {
-                            toast.error(statusData.message || 'Torrent Engine buffering failed.', {
-                              id: toastId,
-                            });
-                            return;
-                          }
-                          const pct =
-                            typeof statusData.progress === 'number'
-                              ? ` (${Math.round(statusData.progress)}%)`
-                              : '';
-                          toast.loading(`Buffering torrent in Engine${pct}...`, { id: toastId });
-                          await new Promise((r) => setTimeout(r, 2500));
-                        }
-                        toast.info('Still buffering in Torrent Engine — try Download again shortly.', {
-                          id: toastId,
-                        });
-                      } finally {
-                        setDownloadingTorrentBusy(false);
-                      }
-                    })();
+                    setDownloadingTorrentBusy(true);
+                    void downloadContent(content, {
+                      episode: activeEpisode,
+                      mirrorId: activeMirrorId,
+                    }).finally(() => setDownloadingTorrentBusy(false));
                   }}
-                  className="w-full min-h-11 py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  className="w-full min-h-11 py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
                   {downloadingTorrentBusy ? (
                     <Loader2 className="w-4 h-4 text-emerald-400 animate-spin" />
@@ -661,11 +582,11 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                     <Download className="w-4 h-4 text-emerald-400" />
                   )}
                   {downloadingTorrentBusy
-                    ? 'Preparing Torrent Download...'
+                    ? 'Preparing Download...'
                     : activeEpisode
                       ? `Download Ep ${activeEpisode.episodeNumber} Direct`
                       : 'Download Movie Direct'}
-                </a>
+                </button>
               )}
 
             {/* User-Scoped Mirror Failover, Undo & Dead-Link Repair */}

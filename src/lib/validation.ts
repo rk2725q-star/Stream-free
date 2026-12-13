@@ -24,7 +24,7 @@ export const VALIDATION_RULES = {
   IMDB_MAX: 10,
   URL_MAX: 4000,
   THUMBNAIL_MAX: 250000,
-  STREAM_URL_REGEX: /^(https?:\/\/.+|magnet:\?xt=urn:btih:.+|tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?)$/i,
+  STREAM_URL_REGEX: /^(https?:\/\/.+|magnet:\?.*xt=urn:(?:btih|btmh):.+|tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?)$/i,
   THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+|\/api\/tg\/file\/[A-Za-z0-9_-]{8,220})$/,
   ID_REGEX: /^[a-zA-Z0-9_-]+$/,
 } as const;
@@ -181,7 +181,8 @@ export function validateContentInput(input: {
   }
   if (!/^(magnet:|tg:\/\/|\/api\/tg\/)/i.test(stream)) {
     try {
-      const parsedStream = new URL(stream);
+      const normalizedHttp = /\s/.test(stream) ? stream.replace(/ /g, '%20') : stream;
+      const parsedStream = new URL(normalizedHttp);
       const streamPath = parsedStream.pathname.toLowerCase();
       if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
         return 'Archive links (.zip/.rar) cannot stream. Provide the inner direct video stream URL, magnet link, or Telegram Vault file instead.';
@@ -365,7 +366,8 @@ export function validateUserPublishInput(input: {
   }
   if (!/^(magnet:|tg:\/\/|\/api\/tg\/)/i.test(stream)) {
     try {
-      const parsedStream = new URL(stream);
+      const normalizedHttp = /\s/.test(stream) ? stream.replace(/ /g, '%20') : stream;
+      const parsedStream = new URL(normalizedHttp);
       const streamPath = parsedStream.pathname.toLowerCase();
       if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
         return 'Archive links (.zip/.rar) cannot stream. Copy the inner video stream URL instead.';

@@ -338,11 +338,15 @@ function requireAdminSession(req: AuthenticatedRequest, res: Response, next: Nex
   res.status(401).json({ error: 'Admin session required.' });
 }
 
+function isMagnetUri(rawUrl: string): boolean {
+  return /^magnet:\?.*xt=urn:(?:btih|btmh):/i.test(rawUrl.trim());
+}
+
 function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: string } {
   if (typeof rawUrl !== 'string' || rawUrl.trim().length < 8 || rawUrl.length > 4000) {
     return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
   }
-  const trimmed = rawUrl.trim();
+  const trimmed = rawUrl.replace(/[\r\n\t]+/g, '').trim();
   if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?)$/i.test(trimmed)) {
     return { valid: true };
   }
@@ -352,9 +356,10 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
     }
     return { valid: true };
   }
+  const normalizedHttp = /\s/.test(trimmed) ? trimmed.replace(/ /g, '%20') : trimmed;
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(normalizedHttp);
   } catch {
     return { valid: false, reason: 'Stream URL is not a valid URL.' };
   }
@@ -693,7 +698,7 @@ function validateServerContentPayload(
       : parseSizeBytesFromTextOrUrl(streamUrl);
   const rawSourceMagnet = typeof b.sourceMagnet === 'string' ? b.sourceMagnet.trim() : '';
   const sourceMagnet =
-    rawSourceMagnet && /^magnet:\?xt=urn:btih:/i.test(rawSourceMagnet) && rawSourceMagnet.length <= 4000
+    rawSourceMagnet && isMagnetUri(rawSourceMagnet) && rawSourceMagnet.length <= 4000
       ? rawSourceMagnet
       : undefined;
 
@@ -2070,15 +2075,23 @@ export async function createStreamVaultApp(): Promise<Express> {
 
   // ── User 15 PB Cloud Storage, Auto-Metadata, Quality & Deduplicated Publish ──
   function extractTelegramStreamMessageId(rawUrl: string): number | null {
-    const m = rawUrl.trim().match(/^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)(\d{1,20})/i);
-    if (!m) return null;
-    const id = Number(m[1]);
-    return Number.isInteger(id) && id > 0 ? id : null;
+    const trimmed = rawUrl.trim();
+    const m = trimmed.match(/^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)(\d{1,20})/i);
+    if (m) {
+      const id = Number(m[1]);
+      return Number.isInteger(id) && id > 0 ? id : null;
+    }
+    const tMe = trimmed.match(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/\d+|[A-Za-z0-9_]{3,64})\/(\d{1,20})/i);
+    if (tMe) {
+      const id = Number(tMe[1]);
+      return Number.isInteger(id) && id > 0 ? id : null;
+    }
+    return null;
   }
 
   async function checkStreamUrlAlive(url: string): Promise<boolean> {
     const trimmed = url.trim();
-    if (/^magnet:\?xt=urn:btih:/i.test(trimmed)) return true;
+    if (isMagnetUri(trimmed)) return true;
     const tgId = extractTelegramStreamMessageId(trimmed);
     if (tgId) {
       if (!telegramStorage.isReady()) return false;
@@ -2330,7 +2343,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     // If user pasted a tg://msg/<id> URL, normalize cleanly; if magnet URI & Custom Torrent Engine is linked, resolve immediately
     let resolvedSizeBytes = typeof body.sizeBytes === 'number' && body.sizeBytes > 0 ? body.sizeBytes : undefined;
     let sourceMagnet =
-      typeof body.sourceMagnet === 'string' && /^magnet:\?xt=urn:btih:/i.test(body.sourceMagnet.trim())
+      typeof body.sourceMagnet === 'string' && isMagnetUri(body.sourceMagnet)
         ? body.sourceMagnet.trim()
         : undefined;
 
@@ -2341,7 +2354,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         const tgMeta = await telegramStorage.inspectMediaById(tgMsgId).catch(() => null);
         if (tgMeta?.totalBytes) resolvedSizeBytes = tgMeta.totalBytes;
       }
-    } else if (/^magnet:\?xt=urn:btih:/i.test(rawStreamUrl)) {
+    } else if (isMagnetUri(rawStreamUrl)) {
       sourceMagnet = rawStreamUrl;
       const magParsed = parseMagnetUri(rawStreamUrl);
       if (magParsed?.sizeBytes && !resolvedSizeBytes) resolvedSizeBytes = magParsed.sizeBytes;
@@ -3300,8 +3313,8 @@ export async function createStreamVaultApp(): Promise<Express> {
         const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 2 * 1024 * 1024 : 8 * 1024 * 1024;
         const rangeHeader = req.headers.range;
         let start = 0;
-        let end = Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
-        let statusCode = rangeHeader ? 206 : total > MAX_SERVERLESS_SLICE ? 206 : 200;
+        let end = wantsDownload && !rangeHeader ? total - 1 : Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
+        let statusCode = rangeHeader ? 206 : !wantsDownload && total > MAX_SERVERLESS_SLICE ? 206 : 200;
 
         if (rangeHeader) {
           const m = String(rangeHeader).match(/^bytes=(\d*)-(\d*)$/i);
@@ -3658,7 +3671,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       return { url: `/api/tg/stream/${tgId}` };
     }
 
-    const isMagnet = /^magnet:\?xt=urn:btih:/i.test(rawUrl.trim());
+    const isMagnet = isMagnetUri(rawUrl);
     let needsRefreshFromMagnet = false;
     if (!isMagnet && sourceMagnet && /\/stream\/[a-f0-9]{40}\/\d+/i.test(rawUrl)) {
       const alive = await checkStreamUrlAlive(rawUrl);
@@ -3743,7 +3756,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       fromStore.sourceMagnet,
       fromStore.title,
     );
-    const stillUnresolvedMagnet = /^magnet:\?xt=urn:btih:/i.test(primaryRes.url);
+    const stillUnresolvedMagnet = isMagnetUri(primaryRes.url);
     if (stillUnresolvedMagnet && Array.isArray(fromStore.backupSources) && fromStore.backupSources.length > 0) {
       for (const backup of fromStore.backupSources) {
         const candidate = await resolvePlayableWithEngineState(
@@ -4031,7 +4044,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(404).send('Stream not found.');
       return;
     }
-    if (/^magnet:\?xt=urn:btih:/i.test(streamUrl)) {
+    if (isMagnetUri(streamUrl)) {
       res.status(503).json({
         error: 'Torrent is buffering in Custom Torrent Engine or Engine URL is not linked yet.',
       });
@@ -4089,12 +4102,12 @@ export async function createStreamVaultApp(): Promise<Express> {
         : undefined;
 
     const resolvedUrl = await resolveContentStreamUrl(id, epId, mirrorId);
+    const wantsHtml = String(req.headers.accept || '').includes('text/html');
     if (!resolvedUrl) {
       res.status(404).json({ error: 'File stream not found.' });
       return;
     }
-    if (/^magnet:\?xt=urn:btih:/i.test(resolvedUrl)) {
-      const wantsHtml = String(req.headers.accept || '').includes('text/html');
+    if (isMagnetUri(resolvedUrl)) {
       if (wantsHtml) {
         const backPath = `/watch/${encodeURIComponent(id)}`;
         res.status(503).setHeader('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html>
@@ -4119,13 +4132,56 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.redirect(302, `${resolvedUrl}${joinChar}download=1`);
       return;
     }
-    const check = validateStreamUrlSafety(resolvedUrl);
-    if (!check.valid || !/^https?:\/\//i.test(resolvedUrl)) {
+
+    let downloadTargetUrl = /\s/.test(resolvedUrl.trim())
+      ? resolvedUrl.trim().replace(/ /g, '%20')
+      : resolvedUrl.trim();
+    const check = validateStreamUrlSafety(downloadTargetUrl);
+    if (!check.valid || !/^https?:\/\//i.test(downloadTargetUrl)) {
       res.status(400).json({ error: 'Download URL is not a direct HTTP/HTTPS file.' });
       return;
     }
+
+    // For normal HTML player webpages (e.g. onestream.today), extract the direct .mp4/.mkv media URL automatically
+    if (!/\.(mp4|mkv|webm|mov|avi|m4v|ts)(\?|$)|\/(ff_get|get_file|download\/)/i.test(downloadTargetUrl)) {
+      try {
+        const { response, finalUrl } = await fetchWithSafeRedirects(downloadTargetUrl, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-65535' },
+          signal: AbortSignal.timeout(6500),
+        });
+        const ct = (response.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+          const reader = response.body?.getReader();
+          let html = '';
+          if (reader) {
+            const dec = new TextDecoder();
+            let bytes = 0;
+            while (bytes < 200_000) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              bytes += value.byteLength;
+              html += dec.decode(value, { stream: true });
+            }
+            await reader.cancel().catch(() => undefined);
+          }
+          const extracted = extractDirectMediaFromHtml(html, finalUrl);
+          if (extracted && validateStreamUrlSafety(extracted).valid) {
+            downloadTargetUrl = extracted;
+          }
+        } else {
+          await response.body?.cancel().catch(() => undefined);
+          if (finalUrl && validateStreamUrlSafety(finalUrl).valid) {
+            downloadTargetUrl = finalUrl;
+          }
+        }
+      } catch {
+        // Keep original validated URL on timeout
+      }
+    }
+
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-    res.redirect(302, resolvedUrl);
+    res.redirect(302, downloadTargetUrl);
   });
 
   app.get('/api/stream-probe/:id', async (req: Request, res: Response) => {
@@ -4163,7 +4219,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
 
-    if (/^magnet:\?xt=urn:btih:/i.test(streamUrl)) {
+    if (isMagnetUri(streamUrl)) {
       if (resolvedState.engineResult?.status === 'downloading') {
         res.json({
           kind: 'torrent_buffering',
@@ -4178,17 +4234,15 @@ export async function createStreamVaultApp(): Promise<Express> {
         });
         return;
       }
-      if (resolvedState.engineResult?.status === 'unconfigured') {
-        res.json({
-          kind: 'torrent_engine_unconfigured',
-          magnetUri: streamUrl,
-          infoHash: resolvedState.engineResult.infoHash,
-          message: resolvedState.engineResult.message,
-          directUrl: streamUrl,
-        });
-        return;
-      }
-      res.json({ kind: 'webpage', pageUrl: streamUrl, directUrl: streamUrl });
+      res.json({
+        kind: 'torrent_engine_unconfigured',
+        magnetUri: streamUrl,
+        infoHash: resolvedState.engineResult?.infoHash,
+        message:
+          resolvedState.engineResult?.message ||
+          '24/7 Torrent Engine URL is not linked yet. Connect your Torrent Engine in Admin Console or pick this title via Telegram Vault.',
+        directUrl: streamUrl,
+      });
       return;
     }
 
@@ -4524,7 +4578,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     let resolvedStream = input;
     let magnetUri: string | undefined;
     let parsedMeta: ReturnType<typeof parseMagnetUri> = null;
-    if (/^magnet:\?xt=urn:btih:/i.test(input)) {
+    if (isMagnetUri(input)) {
       parsedMeta = parseMagnetUri(input);
       if (!parsedMeta) {
         res.status(400).json({ error: 'Invalid magnet link.' });

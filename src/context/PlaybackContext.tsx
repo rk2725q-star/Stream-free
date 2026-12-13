@@ -46,15 +46,30 @@ function readStoredPlaybackMode(): PlaybackMode {
 }
 
 export function normalizeAbsoluteStreamUrl(targetUrl: string): string {
-  const trimmed = targetUrl.split('#')[0].trim();
+  const trimmed = targetUrl.replace(/[\r\n\t]+/g, '').trim();
   const tgMatch = trimmed.match(/^tg:\/\/msg\/(\d{1,20})(.*)$/i);
   if (tgMatch && typeof window !== 'undefined') {
     return `${window.location.origin}/api/tg/stream/${tgMatch[1]}${tgMatch[2] || ''}`;
   }
-  if (trimmed.startsWith('/') && typeof window !== 'undefined') {
-    return `${window.location.origin}${trimmed}`;
+  const tMeMatch = trimmed.match(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/(\d+)|([A-Za-z0-9_]{3,64}))\/(\d{1,20})/i);
+  if (tMeMatch && typeof window !== 'undefined') {
+    const chat = tMeMatch[1] ? `-100${tMeMatch[1]}` : tMeMatch[2];
+    return `${window.location.origin}/api/tg/stream/${tMeMatch[3]}?chat=${encodeURIComponent(chat)}`;
   }
-  return trimmed;
+  const safeSpaces = /\s/.test(trimmed) ? trimmed.replace(/ /g, '%20') : trimmed;
+  if (safeSpaces.startsWith('/') && typeof window !== 'undefined') {
+    return `${window.location.origin}${safeSpaces}`;
+  }
+  return safeSpaces;
+}
+
+function triggerFileDownload(href: string): void {
+  const a = document.createElement('a');
+  a.href = href;
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 function isLikelyDirectMediaUrl(url: string): boolean {
@@ -408,9 +423,16 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       void recordPlayView(content);
 
       const triggerImmediateVlc = (rawUrl: string, resolvedProxyUrl?: string) => {
+        if (/^magnet:/i.test(rawUrl.trim())) {
+          void navigator.clipboard?.writeText(rawUrl.trim()).catch(() => undefined);
+          toast.info(
+            '24/7 Torrent Engine not linked in Admin Console yet — Magnet copied! Connect your 24/7 Torrent Engine or pick this title via Telegram Vault to stream in VLC.',
+          );
+          return;
+        }
         const direct = normalizeAbsoluteStreamUrl(rawUrl);
         if (!/^https?:\/\//i.test(direct)) {
-          toast.error('Invalid stream URL.');
+          toast.error('This link format cannot open directly in VLC. Open Title Info or use Browser player.');
           return;
         }
         const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
@@ -520,10 +542,18 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const direct = normalizeAbsoluteStreamUrl(('directUrl' in data && data.directUrl) || fallbackUrl);
+      const rawCandidate = ('directUrl' in data && data.directUrl) || fallbackUrl;
+      if (/^magnet:/i.test(rawCandidate.trim())) {
+        void navigator.clipboard?.writeText(rawCandidate.trim()).catch(() => undefined);
+        toast.info(
+          '24/7 Torrent Engine not linked yet — Magnet copied! Connect a 24/7 Torrent Engine or use Telegram Vault.',
+        );
+        return;
+      }
+      const direct = normalizeAbsoluteStreamUrl(rawCandidate);
       const resolvedProxy = ('proxyUrl' in data && data.proxyUrl) || defaultProxy;
       if (!/^https?:\/\//i.test(direct)) {
-        toast.error('Invalid stream URL.');
+        toast.error('This link cannot open directly in VLC.');
         return;
       }
 
@@ -610,12 +640,25 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       const looksTorrent =
         /^magnet:/i.test(rawUrl) || /\.torrent(\?|$)|attachment\.php/i.test(rawUrl);
 
-      const probe = await prefetchProbe(content, ep);
-      if (probe.kind === 'torrent_engine_unconfigured') {
+      // Direct HTTP/HTTPS/Telegram Vault non-torrent URLs: start browser download cleanly on user click
+      if (!looksTorrent && !mirrorId && isLikelyDirectMediaUrl(rawUrl)) {
+        toast.info('Starting download...');
+        triggerFileDownload(downloadHref);
+        return;
+      }
+
+      let probe: StreamProbeResult | null = null;
+      try {
+        probe = await prefetchProbe(content, ep);
+      } catch {
+        probe = null;
+      }
+
+      if (probe?.kind === 'torrent_engine_unconfigured') {
         try {
           await navigator.clipboard.writeText(probe.magnetUri || rawUrl);
           toast.info(
-            'Torrent Engine not connected in Admin Console yet — Magnet link copied! Connect a 24/7 Torrent Engine URL or import the movie in Telegram Vault for direct download.',
+            '24/7 Torrent Engine not linked in Admin yet — Magnet copied! Connect a 24/7 Torrent Engine URL or import via Telegram Vault for direct download.',
           );
         } catch {
           toast.error(
@@ -626,16 +669,17 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      if (probe.kind === 'torrent_buffering' || looksTorrent) {
-        if (probe.kind === 'video' || probe.kind === 'hls') {
-          window.open(downloadHref, '_blank', 'noopener,noreferrer');
+      if (probe?.kind === 'torrent_buffering' || looksTorrent) {
+        if (probe && (probe.kind === 'video' || probe.kind === 'hls')) {
+          toast.info('Starting download...');
+          triggerFileDownload(downloadHref);
           return;
         }
-        const toastId = toast.loading('Buffering torrent for download...');
+        const toastId = toast.loading('Preparing torrent for download...');
         for (let attempt = 0; attempt < 20; attempt += 1) {
           const qs = new URLSearchParams({ contentId: content.id });
           if (ep) qs.set('ep', ep.id);
-          if (probe.kind === 'torrent_buffering') {
+          if (probe?.kind === 'torrent_buffering') {
             if (probe.infoHash) qs.set('infoHash', probe.infoHash);
             if (typeof probe.fileIdx === 'number') qs.set('fileIdx', String(probe.fileIdx));
             if (probe.targetName) qs.set('targetName', probe.targetName);
@@ -653,13 +697,21 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
             if (st.status === 'ready' && st.streamUrl) {
               clearProbeCacheForContent(content.id);
               toast.success('Download ready — starting now!', { id: toastId });
-              window.open(downloadHref, '_blank', 'noopener,noreferrer');
+              triggerFileDownload(downloadHref);
               return;
             }
             if (st.status === 'unconfigured') {
-              toast.error('Connect a 24/7 Torrent Engine in Admin Console or use Telegram Vault.', {
-                id: toastId,
-              });
+              try {
+                await navigator.clipboard.writeText(rawUrl);
+                toast.info(
+                  'Torrent Engine not linked in Admin Console yet — Magnet copied! Connect a 24/7 Torrent Engine or use Telegram Vault.',
+                  { id: toastId },
+                );
+              } catch {
+                toast.error('Connect a 24/7 Torrent Engine in Admin Console or use Telegram Vault.', {
+                  id: toastId,
+                });
+              }
               return;
             }
             if (st.status === 'error') {
@@ -669,7 +721,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
             const pct = typeof st.progress === 'number' ? ` (${Math.round(st.progress)}%)` : '';
             toast.loading(`Buffering torrent in Engine${pct}...`, { id: toastId });
           } catch {
-            // Keep polling softly
+            // Transient network error while polling; keep trying
           }
           await new Promise((r) => setTimeout(r, 2500));
         }
@@ -677,7 +729,8 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      window.open(downloadHref, '_blank', 'noopener,noreferrer');
+      toast.info('Starting download...');
+      triggerFileDownload(downloadHref);
     },
     [clearProbeCacheForContent, prefetchProbe],
   );
