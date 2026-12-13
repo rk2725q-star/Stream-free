@@ -26,6 +26,7 @@ import {
 } from './lib/torrentParser.js';
 import {
   CustomTorrentEngineClient,
+  extractInfoHashFromMagnet,
   type TorrentResolveResult,
 } from './lib/torrentEngine.js';
 import {
@@ -1512,6 +1513,90 @@ class CatalogStore {
       throw new Error(this.lastTelegramError || 'Failed to update title in Telegram storage.');
     }
     return { item: updated, persistedToCloud };
+  }
+
+  public async archiveByInfoHash(
+    infoHash: string,
+    telegramMessageId: number,
+    sizeBytes?: number,
+  ): Promise<number> {
+    await this.ensureSyncedBeforeWrite();
+    const cleanHash = infoHash.toLowerCase();
+    const tgStreamUrl = `/api/tg/stream/${telegramMessageId}`;
+    let updatedCount = 0;
+
+    const matchesHash = (url: string, magnet?: string): boolean => {
+      if (url.toLowerCase().includes(`/stream/${cleanHash}/`)) return true;
+      if (isMagnetUri(url) && extractInfoHashFromMagnet(url) === cleanHash) return true;
+      if (magnet && extractInfoHashFromMagnet(magnet) === cleanHash) return true;
+      return false;
+    };
+
+    for (let idx = 0; idx < this.items.length; idx += 1) {
+      const item = this.items[idx];
+      let touched = false;
+      let nextStreamUrl = item.streamUrl;
+      let nextMagnet = item.sourceMagnet;
+
+      if (matchesHash(item.streamUrl, item.sourceMagnet) && !item.streamUrl.startsWith('/api/tg/stream/')) {
+        if (isMagnetUri(item.streamUrl) && !nextMagnet) nextMagnet = item.streamUrl;
+        nextStreamUrl = tgStreamUrl;
+        touched = true;
+      }
+
+      let nextSeasons = item.seasons;
+      if (Array.isArray(item.seasons)) {
+        nextSeasons = item.seasons.map((s) => ({
+          ...s,
+          episodes: s.episodes.map((ep) => {
+            if (matchesHash(ep.streamUrl) && !ep.streamUrl.startsWith('/api/tg/stream/')) {
+              touched = true;
+              if (isMagnetUri(ep.streamUrl) && !nextMagnet) nextMagnet = ep.streamUrl;
+              return { ...ep, streamUrl: tgStreamUrl };
+            }
+            return ep;
+          }),
+        }));
+      }
+
+      let nextBackups = item.backupSources;
+      if (Array.isArray(item.backupSources)) {
+        nextBackups = item.backupSources.map((b) => {
+          if (matchesHash(b.streamUrl, b.sourceMagnet) && !b.streamUrl.startsWith('/api/tg/stream/')) {
+            touched = true;
+            return {
+              ...b,
+              streamUrl: tgStreamUrl,
+              sourceMagnet: b.sourceMagnet || (isMagnetUri(b.streamUrl) ? b.streamUrl : undefined),
+              ...(sizeBytes ? { sizeBytes } : {}),
+            };
+          }
+          return b;
+        });
+      }
+
+      if (touched) {
+        this.items[idx] = {
+          ...item,
+          streamUrl: nextStreamUrl,
+          ...(nextMagnet ? { sourceMagnet: nextMagnet } : {}),
+          ...(sizeBytes && (!item.sizeBytes || sizeBytes > item.sizeBytes) ? { sizeBytes } : {}),
+          ...(nextSeasons ? { seasons: nextSeasons } : {}),
+          ...(nextBackups ? { backupSources: nextBackups } : {}),
+          updatedAtMs: Date.now(),
+        };
+        updatedCount += 1;
+      }
+    }
+
+    if (updatedCount > 0) {
+      this.version += 1;
+      this.recomputeEtag();
+      this.flushNow();
+      this.broadcast();
+      await this.pushToTelegramNow().catch(() => undefined);
+    }
+    return updatedCount;
   }
 
   public async toggleFeatured(id: string): Promise<ServerContentItem | null> {
@@ -3036,17 +3121,88 @@ export async function createStreamVaultApp(): Promise<Express> {
   });
 
   app.post('/api/admin/torrent-engine/config', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
-    const { url, secret } = req.body as { url?: unknown; secret?: unknown };
+    const { url, secret, syncTelegram } = req.body as {
+      url?: unknown;
+      secret?: unknown;
+      syncTelegram?: unknown;
+    };
     if (typeof url !== 'string' || !url.trim()) {
       res.status(400).json({ error: 'Torrent Engine URL is required.' });
       return;
     }
     try {
-      const status = await torrentEngine.setConfig(url, typeof secret === 'string' ? secret : '');
+      let status = await torrentEngine.setConfig(url, typeof secret === 'string' ? secret : '');
+      if (syncTelegram !== false && status.healthy) {
+        const creds = telegramStorage.getBridgeCredentials();
+        if (creds) {
+          const proto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+          const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+          const callbackUrl = host ? `${proto}://${host}/api/torrent-engine/archived` : undefined;
+          const syncRes = await torrentEngine.syncTelegramCredentials({ ...creds, callbackUrl });
+          if (syncRes.ok) {
+            status = { ...status, telegramBridgeReady: syncRes.telegramBridgeReady ?? true };
+          }
+        }
+      }
       res.json({ ok: true, status });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Torrent Engine URL.' });
     }
+  });
+
+  app.post('/api/admin/torrent-engine/sync-telegram', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const creds = telegramStorage.getBridgeCredentials();
+    if (!creds) {
+      res.status(400).json({ error: 'Telegram MTProto Storage must be connected first.' });
+      return;
+    }
+    const proto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const callbackUrl = host ? `${proto}://${host}/api/torrent-engine/archived` : undefined;
+    const syncRes = await torrentEngine.syncTelegramCredentials({ ...creds, callbackUrl });
+    if (!syncRes.ok) {
+      res.status(502).json({ error: syncRes.error || 'Could not sync Telegram credentials to Torrent Engine.' });
+      return;
+    }
+    res.json({ ok: true, telegramBridgeReady: Boolean(syncRes.telegramBridgeReady) });
+  });
+
+  app.post('/api/torrent-engine/archived', async (req: Request, res: Response) => {
+    const expectedSecret = await torrentEngine.getSecret();
+    if (expectedSecret) {
+      const provided = String(req.headers['x-torrent-engine-secret'] || '').trim();
+      if (
+        !provided ||
+        provided.length !== expectedSecret.length ||
+        !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expectedSecret))
+      ) {
+        res.status(401).json({ error: 'Unauthorized engine callback.' });
+        return;
+      }
+    }
+    const { infoHash, telegramMessageId, sizeBytes } = req.body as {
+      infoHash?: unknown;
+      telegramMessageId?: unknown;
+      sizeBytes?: unknown;
+    };
+    const cleanHash = typeof infoHash === 'string' ? infoHash.trim().toLowerCase() : '';
+    const msgId = Number(telegramMessageId);
+    if (!/^[a-f0-9]{40}$/.test(cleanHash) || !Number.isInteger(msgId) || msgId <= 0) {
+      res.status(400).json({ error: 'Valid infoHash and telegramMessageId are required.' });
+      return;
+    }
+    const updatedCount = await catalogStore.archiveByInfoHash(
+      cleanHash,
+      msgId,
+      typeof sizeBytes === 'number' && sizeBytes > 0 ? sizeBytes : undefined,
+    );
+    streamProbeCache.clear();
+    for (const [k, v] of resolvedMagnetCache.entries()) {
+      if (extractInfoHashFromMagnet(k) === cleanHash || v.url.toLowerCase().includes(`/stream/${cleanHash}/`)) {
+        resolvedMagnetCache.delete(k);
+      }
+    }
+    res.json({ ok: true, updatedCount, tgStreamUrl: `/api/tg/stream/${msgId}` });
   });
 
   app.post('/api/admin/torrent-engine/disconnect', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
@@ -3223,12 +3379,16 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
 
     const shouldConvert = resolveToStream !== false;
+    const reqProto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const callbackUrl = reqHost ? `${reqProto}://${reqHost}/api/torrent-engine/archived` : undefined;
     const engine = shouldConvert
       ? await torrentEngine.resolveTorrentToStream({
           magnetUri: parsedTorrent.magnetUri,
           torrentBuffer: torrentBuf,
           targetName: parsedTorrent.name,
           waitMs: 7000,
+          callbackUrl,
         })
       : { status: 'unconfigured' as const };
 

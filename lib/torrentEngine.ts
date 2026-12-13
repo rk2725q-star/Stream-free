@@ -11,6 +11,8 @@ export interface TorrentEngineStatusSummary {
   activeTorrents?: number;
   diskUsedBytes?: number;
   maxCacheBytes?: number;
+  telegramBridgeReady?: boolean;
+  archivedCount?: number;
   error?: string;
 }
 
@@ -151,6 +153,43 @@ class CustomTorrentEngineClient {
     }
   }
 
+  public async getSecret(): Promise<string> {
+    const cfg = await this.resolveConfig();
+    return cfg.secret;
+  }
+
+  public async syncTelegramCredentials(params: {
+    apiId: number;
+    apiHash: string;
+    sessionString: string;
+    targetChat: string;
+    callbackUrl?: string;
+  }): Promise<{ ok: boolean; telegramBridgeReady?: boolean; error?: string }> {
+    const cfg = await this.resolveConfig();
+    if (!cfg.url) return { ok: false, error: 'Torrent Engine URL not configured' };
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (cfg.secret) headers['X-Torrent-Engine-Secret'] = cfg.secret;
+      const res = await fetch(`${cfg.url}/api/config/telegram`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(params),
+        signal: AbortSignal.timeout(6000),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        telegramBridgeReady?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        return { ok: false, error: data.error || `HTTP ${res.status}` };
+      }
+      return { ok: Boolean(data.ok), telegramBridgeReady: Boolean(data.telegramBridgeReady) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Sync failed' };
+    }
+  }
+
   public async getStatus(): Promise<TorrentEngineStatusSummary> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {
@@ -181,6 +220,8 @@ class CustomTorrentEngineClient {
         activeTorrents?: number;
         diskUsedBytes?: number;
         maxCacheBytes?: number;
+        telegramBridgeReady?: boolean;
+        archivedCount?: number;
       };
       return {
         configured: true,
@@ -190,6 +231,8 @@ class CustomTorrentEngineClient {
         activeTorrents: data.activeTorrents ?? 0,
         diskUsedBytes: data.diskUsedBytes ?? 0,
         maxCacheBytes: data.maxCacheBytes,
+        telegramBridgeReady: Boolean(data.telegramBridgeReady),
+        archivedCount: data.archivedCount ?? 0,
       };
     } catch (err) {
       return {
@@ -213,6 +256,7 @@ class CustomTorrentEngineClient {
     torrentBuffer?: Buffer;
     targetName?: string;
     waitMs?: number;
+    callbackUrl?: string;
   }): Promise<TorrentResolveResult> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {
@@ -238,6 +282,7 @@ class CustomTorrentEngineClient {
           torrentBase64: params.torrentBuffer ? params.torrentBuffer.toString('base64') : undefined,
           targetName: params.targetName,
           waitMs: params.waitMs ?? 7000,
+          callbackUrl: params.callbackUrl,
         }),
         signal: AbortSignal.timeout((params.waitMs ?? 7000) + 4000),
       });

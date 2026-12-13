@@ -127,6 +127,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     activeTorrents?: number;
     diskUsedBytes?: number;
     maxCacheBytes?: number;
+    telegramBridgeReady?: boolean;
+    archivedCount?: number;
     error?: string;
   } | null>(null);
   const [engineSetupOpen, setEngineSetupOpen] = useState(false);
@@ -228,6 +230,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           activeTorrents?: number;
           diskUsedBytes?: number;
           maxCacheBytes?: number;
+          telegramBridgeReady?: boolean;
+          archivedCount?: number;
           error?: string;
         };
         error?: string;
@@ -239,12 +243,37 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       setEngineSetupOpen(false);
       setEngineSecretInput('');
       if (data.status.healthy) {
-        toast.success('Custom Unlimited Torrent Engine connected & verified!');
+        toast.success(
+          data.status.telegramBridgeReady
+            ? 'Torrent Engine + Telegram Auto-Archive Bridge connected!'
+            : 'Custom Unlimited Torrent Engine connected & verified!',
+        );
       } else {
         toast.info(`Saved Torrent Engine URL (${data.status.error || 'health check pending'}).`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to save Torrent Engine config');
+    } finally {
+      setEngineBusy(false);
+    }
+  };
+
+  const handleSyncTelegramBridge = async () => {
+    setEngineBusy(true);
+    try {
+      const res = await fetch('/api/admin/torrent-engine/sync-telegram', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+      });
+      const data = (await res.json()) as { telegramBridgeReady?: boolean; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to sync Telegram bridge');
+      setEngineStatus((prev) =>
+        prev ? { ...prev, telegramBridgeReady: Boolean(data.telegramBridgeReady) } : prev,
+      );
+      toast.success('Telegram Vault Bridge synced — torrents <=2GB will auto-save to Telegram!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Bridge sync failed');
     } finally {
       setEngineBusy(false);
     }
@@ -1739,12 +1768,26 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         typeof engineStatus.activeTorrents === 'number'
                           ? ` · ${engineStatus.activeTorrents} active torrent(s)`
                           : ''
+                      }${
+                        engineStatus.telegramBridgeReady
+                          ? ` · Telegram Bridge Active (${engineStatus.archivedCount ?? 0} archived)`
+                          : ''
                       }`
-                    : 'Zero Seedr dependency. Run torrent-engine/ on a free Oracle Cloud VM or PC via Cloudflare Tunnel, OR stream free directly from Telegram Vault.'}
+                    : 'Zero external seedbox dependency. Run torrent-engine/ on an Oracle Always-Free VM — streams unlimited torrents AND auto-saves <=2 GB movies into Telegram Vault.'}
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {engineStatus?.healthy && !engineStatus.telegramBridgeReady && telegramStatus?.connected && (
+                <button
+                  type="button"
+                  disabled={engineBusy}
+                  onClick={() => void handleSyncTelegramBridge()}
+                  className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-xs font-medium text-sky-200 cursor-pointer"
+                >
+                  Sync Telegram Bridge
+                </button>
+              )}
               {engineStatus?.configured && engineStatus.source !== 'env' && (
                 <button
                   type="button"

@@ -1,6 +1,10 @@
-# StreamVault Custom Torrent Streaming Engine (Unlimited · Zero Seedr)
+# StreamVault Custom Torrent Bridge (HTTP Streaming + Auto Telegram Vault)
 
-Self-hosted BitTorrent-to-HTTP `206 Partial Content` streaming engine with no 2 GB file limit. Works seamlessly across Browser Player, VLC (Mobile, PC, Android TV), and Direct Download.
+Self-hosted BitTorrent-to-HTTP `206 Partial Content` streaming engine + **Automatic Telegram Vault Archival Bridge** with no 2 GB file limit. Works seamlessly across Browser Player, VLC (Mobile, PC, Android TV), and Direct Download.
+
+- **Instant Stream:** Starts streaming immediately over HTTP `206 Range` (even 5 GB–20 GB movies).
+- **Telegram Vault Auto-Archive Bridge:** When a torrent finishes downloading (`<= 1.95 GB`, configurable via `MAX_TELEGRAM_GB`), the bridge automatically uploads it straight to your **Telegram Vault** channel and calls `/api/torrent-engine/archived` so StreamVault streams permanently from Telegram thereafter.
+- **1-Click Credential Sync:** When you connect your Engine URL inside **StreamVault Admin Console**, your linked Telegram credentials sync automatically to the bridge over HTTPS.
 
 ## Free Option A — Run on Your Own Windows / Linux PC ($0 Forever)
 1. Install dependencies & start the engine:

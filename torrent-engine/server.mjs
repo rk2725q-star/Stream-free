@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import WebTorrent from 'webtorrent';
+import { TelegramClient, sessions as tgSessions } from 'telegram';
 
 const PORT = Math.max(1, Number(process.env.PORT || 8787));
 const ENGINE_SECRET = (process.env.TORRENT_ENGINE_SECRET || '').trim();
@@ -11,9 +12,63 @@ const DATA_DIR = path.resolve(
   process.env.TORRENT_DATA_DIR || path.join(os.tmpdir(), 'streamvault-torrents'),
 );
 const MAX_CACHE_BYTES = Math.max(2, Number(process.env.MAX_CACHE_GB || 15)) * 1024 * 1024 * 1024;
+const MAX_TELEGRAM_BYTES = Math.min(3.9, Math.max(0.5, Number(process.env.MAX_TELEGRAM_GB || 1.95))) * 1000 * 1000 * 1000;
 const IDLE_EVICT_MS = Math.max(10, Number(process.env.IDLE_EVICT_MINUTES || 180)) * 60_000;
+const BRIDGE_CFG_FILE = path.join(DATA_DIR, '.tg-bridge-config.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function loadInitialBridgeConfig() {
+  const envCfg = {
+    apiId: Number(process.env.TELEGRAM_API_ID || 0),
+    apiHash: (process.env.TELEGRAM_API_HASH || '').trim(),
+    sessionString: (process.env.TELEGRAM_SESSION_STRING || '').trim(),
+    targetChat: (process.env.TELEGRAM_TARGET_CHAT || 'auto').trim() || 'auto',
+    callbackUrl: (process.env.STREAMVAULT_CALLBACK_URL || '').trim(),
+  };
+  if (envCfg.apiId > 0 && envCfg.apiHash && envCfg.sessionString) {
+    return envCfg;
+  }
+  try {
+    if (fs.existsSync(BRIDGE_CFG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BRIDGE_CFG_FILE, 'utf8'));
+      return {
+        apiId: Number(parsed.apiId || envCfg.apiId || 0),
+        apiHash: String(parsed.apiHash || envCfg.apiHash || '').trim(),
+        sessionString: String(parsed.sessionString || envCfg.sessionString || '').trim(),
+        targetChat: String(parsed.targetChat || envCfg.targetChat || 'auto').trim() || 'auto',
+        callbackUrl: String(parsed.callbackUrl || envCfg.callbackUrl || '').trim(),
+      };
+    }
+  } catch {
+    // Ignore corrupt bridge config
+  }
+  return envCfg;
+}
+
+let bridgeConfig = loadInitialBridgeConfig();
+let archivedCount = 0;
+let tgUploadQueue = Promise.resolve();
+
+function isTelegramBridgeReady() {
+  return Boolean(
+    bridgeConfig.apiId > 0 &&
+      bridgeConfig.apiHash &&
+      bridgeConfig.sessionString,
+  );
+}
+
+function saveBridgeConfig(nextCfg) {
+  bridgeConfig = {
+    ...bridgeConfig,
+    ...nextCfg,
+  };
+  try {
+    fs.writeFileSync(BRIDGE_CFG_FILE, JSON.stringify(bridgeConfig), 'utf8');
+  } catch {
+    // Non-fatal
+  }
+}
 
 const app = express();
 app.use(express.json({ limit: '8mb' }));
@@ -40,9 +95,91 @@ client.on('error', (err) => {
 
 /**
  * Tracks active torrents by lowercase infoHash for LRU disk eviction & status lookup.
- * @type {Map<string, { torrent: any, infoHash: string, targetName: string, createdAt: number, lastAccessAt: number }>}
+ * @type {Map<string, { torrent: any, infoHash: string, targetName: string, createdAt: number, lastAccessAt: number, archiveState?: string, telegramMessageId?: number, archiveError?: string }>}
  */
 const trackedTorrents = new Map();
+
+async function uploadCompletedEntryToTelegram(entry) {
+  if (!entry || entry.archiveState === 'uploading' || entry.archiveState === 'archived') return;
+  const picked = pickPrimaryVideoFile(entry.torrent);
+  if (!picked) return;
+
+  if (Number(picked.file.length || 0) > MAX_TELEGRAM_BYTES) {
+    entry.archiveState = 'skipped_over_2gb';
+    return;
+  }
+  if (!isTelegramBridgeReady()) {
+    entry.archiveState = 'unconfigured';
+    return;
+  }
+
+  const localPath = path.join(entry.torrent.path || DATA_DIR, picked.file.path);
+  if (!fs.existsSync(localPath)) {
+    entry.archiveState = 'error';
+    entry.archiveError = 'Downloaded video file missing from disk';
+    return;
+  }
+
+  entry.archiveState = 'uploading';
+  tgUploadQueue = tgUploadQueue.then(async () => {
+    let tg = null;
+    try {
+      const target =
+        bridgeConfig.targetChat && bridgeConfig.targetChat !== 'auto'
+          ? /^-?\d+$/.test(bridgeConfig.targetChat)
+            ? Number(bridgeConfig.targetChat)
+            : bridgeConfig.targetChat
+          : 'me';
+      tg = new TelegramClient(
+        new tgSessions.StringSession(bridgeConfig.sessionString),
+        bridgeConfig.apiId,
+        bridgeConfig.apiHash,
+        { connectionRetries: 3 },
+      );
+      await tg.connect();
+      const sent = await tg.sendFile(target, {
+        file: localPath,
+        caption: `SV_VAULT:${picked.file.name}`,
+        forceDocument: true,
+        workers: 4,
+      });
+      const msgId = Number(sent?.id || 0);
+      if (!Number.isInteger(msgId) || msgId <= 0) {
+        throw new Error('Telegram did not return a message ID');
+      }
+      entry.telegramMessageId = msgId;
+      entry.archiveState = 'archived';
+      archivedCount += 1;
+      console.log(`[TorrentEngine] Archived ${picked.file.name} -> Telegram msg/${msgId}`);
+
+      if (bridgeConfig.callbackUrl) {
+        const headers = { 'Content-Type': 'application/json' };
+        if (ENGINE_SECRET) headers['X-Torrent-Engine-Secret'] = ENGINE_SECRET;
+        await fetch(bridgeConfig.callbackUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            infoHash: entry.infoHash,
+            telegramMessageId: msgId,
+            fileName: picked.file.name,
+            sizeBytes: Number(picked.file.length || 0),
+          }),
+          signal: AbortSignal.timeout(8000),
+        }).catch((err) => {
+          console.warn('[TorrentEngine] Callback error:', err?.message || err);
+        });
+      }
+    } catch (err) {
+      entry.archiveState = 'error';
+      entry.archiveError = err instanceof Error ? err.message : 'Telegram upload failed';
+      console.error('[TorrentEngine] Telegram archive failed:', entry.archiveError);
+    } finally {
+      if (tg) {
+        await tg.disconnect().catch(() => undefined);
+      }
+    }
+  });
+}
 
 function signMediaToken(infoHash, fileIdx) {
   if (!ENGINE_SECRET) return '';
@@ -140,7 +277,13 @@ async function evictCacheIfNeeded(keepInfoHash) {
     totalBytes += Number(item.torrent?.downloaded || item.torrent?.length || 0);
   }
   const now = Date.now();
-  entries.sort((a, b) => a.lastAccessAt - b.lastAccessAt);
+  // Prefer evicting torrents already safely archived in Telegram Vault before active unarchived streams
+  entries.sort((a, b) => {
+    const aArch = a.archiveState === 'archived' ? 0 : 1;
+    const bArch = b.archiveState === 'archived' ? 0 : 1;
+    if (aArch !== bArch) return aArch - bArch;
+    return a.lastAccessAt - b.lastAccessAt;
+  });
 
   for (const item of entries) {
     if (item.infoHash === keepInfoHash) continue;
@@ -193,6 +336,13 @@ function buildStatusPayload(entry, explicitFileIdx) {
     numPeers: torrent.numPeers || 0,
     streamPath: `/stream/${infoHash}/${picked.idx}${sigQuery}`,
     downloadPath: `/download/${infoHash}/${picked.idx}${sigQuery}`,
+    archiveState: entry.archiveState || 'pending',
+    ...(entry.telegramMessageId
+      ? {
+          telegramMessageId: entry.telegramMessageId,
+          tgStreamUrl: `/api/tg/stream/${entry.telegramMessageId}`,
+        }
+      : {}),
   };
 }
 
@@ -207,7 +357,36 @@ app.get('/health', (_req, res) => {
     activeTorrents: trackedTorrents.size,
     diskUsedBytes: totalBytes,
     maxCacheBytes: MAX_CACHE_BYTES,
+    telegramBridgeReady: isTelegramBridgeReady(),
+    archivedCount,
   });
+});
+
+app.post('/api/config/telegram', (req, res) => {
+  if (!verifySecretHeader(req)) {
+    res.status(401).json({ error: 'Unauthorized torrent engine secret.' });
+    return;
+  }
+  const { apiId, apiHash, sessionString, targetChat, callbackUrl } = req.body || {};
+  const parsedApiId = Number(apiId || 0);
+  if (!Number.isInteger(parsedApiId) || parsedApiId <= 0 || typeof apiHash !== 'string' || typeof sessionString !== 'string' || !sessionString.trim()) {
+    res.status(400).json({ error: 'Valid Telegram apiId, apiHash, and sessionString are required.' });
+    return;
+  }
+  saveBridgeConfig({
+    apiId: parsedApiId,
+    apiHash: apiHash.trim(),
+    sessionString: sessionString.trim(),
+    targetChat: typeof targetChat === 'string' && targetChat.trim() ? targetChat.trim() : 'auto',
+    ...(typeof callbackUrl === 'string' && callbackUrl.trim() ? { callbackUrl: callbackUrl.trim() } : {}),
+  });
+
+  for (const entry of trackedTorrents.values()) {
+    if (entry.torrent.done && (!entry.archiveState || entry.archiveState === 'unconfigured')) {
+      void uploadCompletedEntryToTelegram(entry);
+    }
+  }
+  res.json({ ok: true, telegramBridgeReady: isTelegramBridgeReady() });
 });
 
 app.post('/api/torrent/add', async (req, res) => {
@@ -216,13 +395,16 @@ app.post('/api/torrent/add', async (req, res) => {
     return;
   }
 
-  const { magnetUri, torrentBase64, targetName, waitMs } = req.body || {};
+  const { magnetUri, torrentBase64, targetName, waitMs, callbackUrl } = req.body || {};
+  if (typeof callbackUrl === 'string' && callbackUrl.trim() && callbackUrl.trim() !== bridgeConfig.callbackUrl) {
+    saveBridgeConfig({ callbackUrl: callbackUrl.trim() });
+  }
   let source = null;
   let knownHash = null;
 
   if (typeof torrentBase64 === 'string' && torrentBase64.trim()) {
     source = Buffer.from(torrentBase64.replace(/^data:[^;]+;base64,/i, '').trim(), 'base64');
-  } else if (typeof magnetUri === 'string' && /^magnet:\?xt=urn:btih:/i.test(magnetUri.trim())) {
+  } else if (typeof magnetUri === 'string' && /^magnet:\?.*xt=urn:(?:btih|btmh):/i.test(magnetUri.trim())) {
     source = magnetUri.trim();
     knownHash = extractBtihFromMagnet(source);
   } else {
@@ -263,8 +445,15 @@ app.post('/api/torrent/add', async (req, res) => {
         targetName: String(targetName || torrent.name || infoHash),
         createdAt: Date.now(),
         lastAccessAt: Date.now(),
+        archiveState: 'pending',
       };
       trackedTorrents.set(infoHash, entry);
+      torrent.once('done', () => {
+        void uploadCompletedEntryToTelegram(entry);
+      });
+      if (torrent.done) {
+        void uploadCompletedEntryToTelegram(entry);
+      }
       void evictCacheIfNeeded(infoHash);
     }
 

@@ -239,6 +239,22 @@ class DirectTelegramStorage {
     return this.sessionString;
   }
 
+  public getBridgeCredentials(): {
+    apiId: number;
+    apiHash: string;
+    sessionString: string;
+    targetChat: string;
+  } | null {
+    const creds = getApiCredentials();
+    if (!creds || !this.sessionString) return null;
+    return {
+      apiId: creds.apiId,
+      apiHash: creds.apiHash,
+      sessionString: this.sessionString,
+      targetChat: this.getTargetChat(),
+    };
+  }
+
   private async botApiRequest<T>(method: string, body?: Record<string, unknown>): Promise<T> {
     if (!this.botToken) {
       throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
