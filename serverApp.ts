@@ -51,6 +51,7 @@ import {
   type MkvAudioTrackInfo,
 } from './lib/mkvTracks.js';
 import {
+  computeLegacyTvShortCode5,
   computeLegacyTvShortCode8,
   computeTvShortCode,
   normalizeTvCodeInput,
@@ -4412,21 +4413,23 @@ export async function createStreamVaultApp(): Promise<Express> {
     episode?: ServerSeriesEpisode;
   } | null {
     const clean = normalizeTvCodeInput(rawCode);
-    if (clean.length !== 5 && clean.length !== 8) return null;
+    if (clean.length < 5 || clean.length > 8) return null;
     const allItems = catalogStore.getSnapshot().items;
     for (const item of allItems) {
-      const code5 = computeTvShortCode(item.title, item.id);
+      const code7 = computeTvShortCode(item.title, item.id);
+      const code5 = computeLegacyTvShortCode5(item.title, item.id);
       const code8 = computeLegacyTvShortCode8(item.title, item.id);
-      if (code5 === clean || code8 === clean) {
-        return { code: code5, item };
+      if (code7.toUpperCase() === clean || code5 === clean || code8 === clean) {
+        return { code: code7, item };
       }
       if (item.type === 'series' && Array.isArray(item.seasons)) {
         for (const s of item.seasons) {
           for (const ep of s.episodes) {
-            const epCode5 = computeTvShortCode(item.title, item.id, ep.id);
+            const epCode7 = computeTvShortCode(item.title, item.id, ep.id);
+            const epCode5 = computeLegacyTvShortCode5(item.title, item.id, ep.id);
             const epCode8 = computeLegacyTvShortCode8(item.title, item.id, ep.id);
-            if (epCode5 === clean || epCode8 === clean) {
-              return { code: epCode5, item, episode: ep };
+            if (epCode7.toUpperCase() === clean || epCode5 === clean || epCode8 === clean) {
+              return { code: epCode7, item, episode: ep };
             }
           }
         }

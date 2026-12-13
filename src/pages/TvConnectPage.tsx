@@ -83,10 +83,10 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const platform = detectVlcPlatform();
 
-  const lookupCode = useCallback(async (raw: string) => {
+  const lookupCode = useCallback(async (raw: string, silent = false) => {
     const clean = normalizeTvCodeInput(raw);
-    if (clean.length !== 5 && clean.length !== 8) {
-      setErrorMsg('Enter the 5-character movie code (e.g. FAL3H).');
+    if (clean.length < 5) {
+      if (!silent) setErrorMsg('Enter the movie code (e.g. fall12c).');
       return;
     }
     setLoading(true);
@@ -96,30 +96,40 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
       const data = (await res.json()) as ResolvedTvPayload & { error?: string };
       if (!res.ok) {
         setResolved(null);
-        setErrorMsg(data.error || `No title matched code "${formatTvCodeDisplay(clean)}".`);
+        if (!silent) {
+          setErrorMsg(data.error || `No title matched code "${formatTvCodeDisplay(clean)}".`);
+        }
         return;
       }
       setResolved(data);
     } catch {
-      setErrorMsg('Unable to reach StreamVault server right now. Check connection and retry.');
+      if (!silent) {
+        setErrorMsg('Unable to reach StreamVault server right now. Check connection and retry.');
+      }
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (initialCode.length === 5 || initialCode.length === 8) {
+    if (initialCode.length >= 5) {
       void lookupCode(initialCode);
     }
   }, [initialCode, lookupCode]);
 
+  useEffect(() => {
+    const clean = normalizeTvCodeInput(codeInput);
+    if (clean.length < 5) return;
+    const timer = window.setTimeout(() => {
+      void lookupCode(clean, true);
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [codeInput, lookupCode]);
+
   const handleCodeChange = (nextRaw: string) => {
-    const clean = normalizeTvCodeInput(nextRaw);
-    setCodeInput(clean);
+    const cleaned = (nextRaw || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+    setCodeInput(cleaned);
     setErrorMsg('');
-    if ((clean.length === 5 && /^[A-Z]{2,3}[2-9][A-Z2-9]{1,2}$/.test(clean)) || clean.length === 8) {
-      void lookupCode(clean);
-    }
   };
 
   const quickCatalogCards = useMemo(() => {
@@ -159,12 +169,11 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
             Smart TV, Android TV &amp; Laptop Quick Stream
           </div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight">
-            Play Using Your 5-Character Movie Code
+            Play on TV Using Just Your Movie Code
           </h1>
           <p className="text-sm text-zinc-400 max-w-2xl">
-            No QR scanning or long URLs on TV. Enter the 5-character code (starting with the movie letters, e.g.{' '}
-            <code className="text-zinc-200 font-mono">FAL3H</code>), or type{' '}
-            <code className="text-amber-300 font-mono">{origin || 'https://your-site'}/fal3h</code> directly into TV or Laptop VLC.
+            Bookmark this <code className="text-white font-mono">/tv</code> page once on your TV Browser — after that, only type the short movie code (e.g.{' '}
+            <code className="text-amber-300 font-mono">fall12c</code>) or tap any movie card below with your TV remote. No website links to type!
           </p>
         </header>
 
@@ -182,13 +191,13 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
               value={codeInput}
               maxLength={9}
               onChange={(e) => handleCodeChange(e.target.value)}
-              placeholder="ENTER 5-CHAR CODE (e.g. FAL3H)"
-              aria-label="5-character TV stream code"
-              className="flex-1 min-w-0 px-4 py-3.5 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-[#E50914] text-center sm:text-left font-mono text-xl sm:text-2xl font-bold tracking-[0.22em] text-white uppercase placeholder:text-sm placeholder:tracking-normal placeholder:font-sans placeholder:text-zinc-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              placeholder="Enter movie code (e.g. fall12c)"
+              aria-label="TV movie code"
+              className="flex-1 min-w-0 px-4 py-3.5 rounded-xl bg-zinc-950 border border-zinc-700 focus:border-[#E50914] text-center sm:text-left font-mono text-xl sm:text-2xl font-bold tracking-[0.18em] text-white placeholder:text-sm placeholder:tracking-normal placeholder:font-sans placeholder:text-zinc-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
             />
             <button
               type="submit"
-              disabled={loading || codeInput.length < 5}
+              disabled={loading || codeInput.trim().length < 5}
               className="min-h-13 px-6 py-3 rounded-xl bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-sm sm:text-base font-semibold inline-flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-white" />}
@@ -205,10 +214,8 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
               {showRemoteKeypad ? 'Hide TV Remote Keypad' : 'Show On-Screen TV Remote Keypad'}
             </button>
             <span className="text-zinc-400">
-              VLC Network Stream shortcut:{' '}
-              <code className="text-zinc-200 font-mono">
-                {origin}/{(codeInput || 'fal3h').toLowerCase()}
-              </code>
+              Both lowercase &amp; uppercase match automatically (e.g.{' '}
+              <code className="text-zinc-200 font-mono">fall12c</code> = <code className="text-zinc-200 font-mono">Fall12c</code>).
             </span>
           </div>
 
@@ -366,7 +373,7 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
             <div className="flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-amber-400" />
               <h2 className="font-display text-base font-semibold text-white">
-                Instant 5-Character TV Codes for Latest Titles
+                Movie Codes (Just Tap or Type the Short Code on TV)
               </h2>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">

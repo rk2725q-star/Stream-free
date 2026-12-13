@@ -565,14 +565,12 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
 
             {(() => {
               const tvCode = computeTvShortCode(content.title, content.id, activeEpisode?.id);
-              const shortTvUrl =
-                typeof window !== 'undefined'
-                  ? `${window.location.origin}/${tvCode.toLowerCase()}`
-                  : `/${tvCode.toLowerCase()}`;
               return (
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
                   <div className="min-w-0">
-                    <span className="text-[11px] text-zinc-400 block">TV / PC VLC Short Code</span>
+                    <span className="text-[11px] text-zinc-400 block">
+                      TV Code (Enter on <code className="text-zinc-200">/tv</code>)
+                    </span>
                     <span className="font-mono font-bold tracking-wider text-amber-300">
                       {formatTvCodeDisplay(tvCode)}
                     </span>
@@ -582,15 +580,15 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                       type="button"
                       onClick={async () => {
                         try {
-                          await navigator.clipboard.writeText(shortTvUrl);
-                          toast.success(`Copied ${shortTvUrl} — paste in TV/PC VLC or enter ${tvCode} at /tv`);
+                          await navigator.clipboard.writeText(tvCode);
+                          toast.success(`Copied TV code "${tvCode}" — enter it at /tv on your TV!`);
                         } catch {
-                          toast.info(`TV Code: ${formatTvCodeDisplay(tvCode)}`);
+                          toast.info(`TV Code: ${tvCode}`);
                         }
                       }}
                       className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 font-medium cursor-pointer"
                     >
-                      Copy TV Link
+                      Copy Code
                     </button>
                   </div>
                 </div>

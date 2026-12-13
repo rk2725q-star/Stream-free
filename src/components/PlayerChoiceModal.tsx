@@ -710,9 +710,8 @@ export function PlayerChoiceModal() {
                     </button>
                   </div>
                   <p className="text-[11px] text-zinc-300 leading-relaxed">
-                    1. On TV Browser open <code className="text-white font-mono">/tv</code> &amp; type code <strong className="text-amber-300 font-mono">{computedTv.code}</strong>
-                    <br />
-                    2. Or in <strong className="text-white">TV VLC → Stream</strong> type: <code className="text-emerald-300 font-mono break-all">{computedTv.shortUrl}</code>
+                    Open <code className="text-white font-mono">/tv</code> once on TV Browser (bookmark it) and type just{' '}
+                    <strong className="text-amber-300 font-mono">{computedTv.code}</strong> — plays directly in Browser or TV VLC (no full URL typing!).
                   </p>
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-zinc-800">
                     <button
