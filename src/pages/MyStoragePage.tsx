@@ -28,7 +28,6 @@ import { useCatalog } from '../context/CatalogContext';
 import { usePlayback } from '../context/PlaybackContext';
 import { convertImageFileTo16x9DataUrl } from '../lib/thumbnail16x9';
 import {
-  COLLECTION_OPTIONS,
   GENRE_OPTIONS,
   INDUSTRY_OPTIONS,
   LANGUAGE_OPTIONS,
@@ -99,7 +98,6 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [customLanguage, setCustomLanguage] = useState('');
   const [customIndustry, setCustomIndustry] = useState('');
   const [customGenres, setCustomGenres] = useState<string[]>([]);
-  const [customCollections, setCustomCollections] = useState<string[]>([]);
   const [qualityChoice, setQualityChoice] = useState<'auto' | StreamQuality>('auto');
   const [printChoice, setPrintChoice] = useState<'auto' | PrintType>('auto');
   const [urlDetectedPrint, setUrlDetectedPrint] = useState<'HD' | 'HQ' | 'unknown'>('unknown');
@@ -645,8 +643,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       const effectiveIndustry = customIndustry.trim() || activePreview?.industry;
       const effectiveGenres =
         customGenres.length > 0 ? customGenres : activePreview?.genre;
-      const effectiveCollections =
-        customCollections.length > 0 ? customCollections : activePreview?.collections;
+      const effectiveCollections = activePreview?.collections;
       const res = await publishUserContent({
         title: title.trim(),
         type,
@@ -691,7 +688,6 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setCustomLanguage('');
       setCustomIndustry('');
       setCustomGenres([]);
-      setCustomCollections([]);
       setQualityChoice('auto');
       setPrintChoice('auto');
       setUrlDetectedPrint('unknown');
@@ -971,45 +967,6 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       className="hidden"
                     />
                   </label>
-                  <div className="space-y-2 md:col-span-2 pt-2 border-t border-zinc-900/70">
-                    <span className="block text-xs font-medium text-zinc-300">
-                      Universe Collections (Listed alongside Hollywood / Industry — Auto-detected for MCU &amp; DC)
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setCustomCollections([])}
-                        className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
-                          customCollections.length === 0
-                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
-                            : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        Auto
-                      </button>
-                      {COLLECTION_OPTIONS.map((col) => {
-                        const picked = customCollections.includes(col);
-                        return (
-                          <button
-                            key={col}
-                            type="button"
-                            onClick={() =>
-                              setCustomCollections((prev) =>
-                                prev.includes(col) ? prev.filter((c) => c !== col) : [...prev, col],
-                              )
-                            }
-                            className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
-                              picked
-                                ? 'bg-sky-500 border-sky-400 text-zinc-950 font-bold'
-                                : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
-                            }`}
-                          >
-                            {col}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
                 </div>
               </div>
             )}
@@ -1325,12 +1282,12 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <span className="px-2 py-0.5 rounded bg-[#E50914]/15 border border-[#E50914]/35 text-[#ff858b] text-[10px] font-semibold">
                       {customIndustry.trim() || autoPreview.industry}
                     </span>
-                    {(customCollections.length > 0 ? customCollections : autoPreview.collections ?? []).map((col) => (
+                    {(autoPreview.collections ?? []).map((col) => (
                       <span
                         key={col}
                         className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[10px] font-bold"
                       >
-                        {col}
+                        + {col}
                       </span>
                     ))}
                     {(customGenres.length > 0 ? customGenres : autoPreview.genre).map((g) => (
@@ -1565,45 +1522,6 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                             }`}
                           >
                             {g}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                  <div className="space-y-2 md:col-span-2 pt-2 border-t border-zinc-900/70">
-                    <span className="block text-xs font-medium text-zinc-300">
-                      Universe Collections (Listed alongside Hollywood / Industry — Auto-detected for MCU &amp; DC)
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setCustomCollections([])}
-                        className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
-                          customCollections.length === 0
-                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
-                            : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                        }`}
-                      >
-                        Auto
-                      </button>
-                      {COLLECTION_OPTIONS.map((col) => {
-                        const picked = customCollections.includes(col);
-                        return (
-                          <button
-                            key={col}
-                            type="button"
-                            onClick={() =>
-                              setCustomCollections((prev) =>
-                                prev.includes(col) ? prev.filter((c) => c !== col) : [...prev, col],
-                              )
-                            }
-                            className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
-                              picked
-                                ? 'bg-sky-500 border-sky-400 text-zinc-950 font-bold'
-                                : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
-                            }`}
-                          >
-                            {col}
                           </button>
                         );
                       })}

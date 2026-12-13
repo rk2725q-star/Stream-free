@@ -446,18 +446,19 @@ function inferCollectionsFromMetadata(opts: {
   title: string;
   description?: string;
   wikiExtract?: string;
+  streamUrlHint?: string;
 }): string[] {
-  const combined = `${opts.title} ${opts.wikiExtract || ''} ${opts.description || ''}`;
+  const combined = `${opts.title} ${opts.wikiExtract || ''} ${opts.description || ''} ${opts.streamUrlHint || ''}`;
   const cols: string[] = [];
   if (
-    /marvel cinematic universe|\bmcu\b|produced by marvel studios|marvel studios film|\bphase (one|two|three|four|five|six)\b|\b(wakanda|asgard|tony stark|thanos|avengers|peter parker|doctor strange|shang-chi)\b/i.test(
+    /marvel cinematic universe|\bmcu\b|produced by marvel studios|marvel studios|\bmarvel\b|\b(wakanda|asgard|tony stark|thanos|avengers|peter parker|doctor strange|shang-chi|spider[-_. ]?man|iron[-_. ]?man|captain[-_. ]?america|thor[-_. ]?(?:love|ragnarok|dark)|guardians[-_. ]?of[-_. ]?the[-_. ]?galaxy|ant[-_. ]?man|deadpool|thunderbolts|fantastic[-_. ]?four)\b/i.test(
       combined,
     )
   ) {
     cols.push('MCU');
   }
   if (
-    /dc extended universe|\bdceu\b|dc universe \(dcu\)|\bdc studios\b|\bdc films\b|based on dc comics|\bjustice league\b|\b(gotham|arkham|metropolis|krypton|bruce wayne|clark kent|diana prince|arthur curry|shazam|black adam)\b/i.test(
+    /dc extended universe|\bdceu\b|dc universe \(dcu\)|\bdc studios\b|\bdc films\b|based on dc comics|\bjustice league\b|\b(gotham|arkham|metropolis|krypton|bruce wayne|clark kent|diana prince|arthur curry|batman|superman|aquaman|wonder[-_. ]?woman|shazam|black[-_. ]?adam|the[-_. ]?flash)\b/i.test(
       combined,
     )
   ) {
@@ -1196,6 +1197,7 @@ export async function fetchAutoMetadata(input: {
       title: m.name || cleanTitle,
       description: desc,
       wikiExtract: matchedWiki?.extract,
+      streamUrlHint: input.streamUrlHint,
     });
 
     const cand: AutoMetadataCandidate = {
@@ -1322,6 +1324,10 @@ export async function fetchAutoMetadata(input: {
 
   // Safe clean fallback when no verified exact title+year+type match exists (never attach a wrong movie poster!)
   const fallbackLang = (input.languageHint && input.languageHint.trim()) || urlLanguage || 'Multi Audio';
+  const fallbackCols = inferCollectionsFromMetadata({
+    title: cleanTitle,
+    streamUrlHint: input.streamUrlHint,
+  });
   return {
     title: cleanTitle,
     year,
@@ -1333,8 +1339,9 @@ export async function fetchAutoMetadata(input: {
     industry: determineFilmIndustry({
       urlLanguage,
       languageHint: input.languageHint,
-      fallbackText: cleanTitle,
+      fallbackText: `${cleanTitle} ${fallbackCols.includes('MCU') || fallbackCols.includes('DC') ? 'hollywood' : ''}`,
     }),
+    ...(fallbackCols.length > 0 ? { collections: fallbackCols } : {}),
     description: `${cleanTitle} (${year}) — Community cloud stream saved in StreamVault 15 PB Vault.`,
     thumbnailUrl: '',
     thumbnailAspect: 'generated',
