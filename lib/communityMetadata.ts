@@ -1,3 +1,28 @@
+export type StreamQuality = 'SD' | 'HD' | 'FHD' | '4K';
+
+export const QUALITY_RANK: Record<StreamQuality, number> = {
+  SD: 1,
+  HD: 2,
+  FHD: 3,
+  '4K': 4,
+};
+
+export function inferQualityFromTextOrUrl(input?: string): StreamQuality | null {
+  if (!input) return null;
+  let decoded = input;
+  try {
+    decoded = decodeURIComponent(input);
+  } catch {
+    // Keep raw text
+  }
+  const normalized = decoded.replace(/[._+[\]()-]+/g, ' ').toLowerCase();
+  if (/\b(2160p|4k|uhd)\b/.test(normalized)) return '4K';
+  if (/\b(1080p|fhd|full\s*hd)\b/.test(normalized)) return 'FHD';
+  if (/\b(720p|hdrip|hd\s*rip)\b/.test(normalized) || /\bhd\b/.test(normalized)) return 'HD';
+  if (/\b(480p|360p|240p|sd|dvdrip|hdcam|camrip|predvd|telesync|hdts)\b/.test(normalized)) return 'SD';
+  return null;
+}
+
 export interface AutoMetadataCandidate {
   id: string;
   title: string;
@@ -29,6 +54,8 @@ export interface AutoMetadataResult {
   description: string;
   thumbnailUrl: string;
   thumbnailAspect: '16:9' | 'portrait' | 'generated';
+  quality?: StreamQuality | null;
+  qualitySource?: 'url' | 'hls' | 'header' | 'torrent' | null;
   matchConfidence: 'verified' | 'partial' | 'none';
   matchedSource: 'cinemeta' | 'tvmaze' | 'wikipedia' | 'fallback';
   country?: string;
@@ -715,6 +742,7 @@ export async function fetchAutoMetadata(input: {
   const type = input.type === 'series' ? 'series' : 'movie';
 
   const urlLanguage = inferLanguageFromUrl(input.streamUrlHint);
+  const urlQuality = inferQualityFromTextOrUrl(input.streamUrlHint);
   const combinedHint = [input.languageHint || '', urlLanguage || '', input.streamUrlHint || ''].join(' ');
 
   const [cinemetaHits, tvMazeHit, wikiPages] = await Promise.all([
@@ -891,6 +919,8 @@ export async function fetchAutoMetadata(input: {
       description: best.description,
       thumbnailUrl: best.thumbnailUrl,
       thumbnailAspect: best.thumbnailAspect,
+      quality: urlQuality,
+      qualitySource: urlQuality ? (/^magnet:/i.test(input.streamUrlHint || '') ? 'torrent' : 'url') : null,
       matchConfidence: 'verified',
       matchedSource: best.source,
       country: best.country,
@@ -914,6 +944,8 @@ export async function fetchAutoMetadata(input: {
     description: `${cleanTitle} (${year}) — Community cloud stream saved in StreamVault 15 PB Vault.`,
     thumbnailUrl: '',
     thumbnailAspect: 'generated',
+    quality: urlQuality,
+    qualitySource: urlQuality ? (/^magnet:/i.test(input.streamUrlHint || '') ? 'torrent' : 'url') : null,
     matchConfidence: 'none',
     matchedSource: 'fallback',
     candidates: [],
@@ -922,24 +954,26 @@ export async function fetchAutoMetadata(input: {
 
 export function scoreCommunityCopyQuality(item: {
   uploadSource?: 'admin' | 'community';
+  quality?: StreamQuality;
   thumbnailUrl?: string;
   streamUrl?: string;
   language?: string;
   description?: string;
   seasons?: Array<{ episodes: unknown[] }>;
 }): number {
-  if (item.uploadSource !== 'community') return 1000;
-  let score = 0;
-  if (item.thumbnailUrl && item.thumbnailUrl.trim().length > 0) score += 3;
+  if (item.uploadSource !== 'community') return 10000;
+  const resolvedQuality = item.quality || inferQualityFromTextOrUrl(item.streamUrl) || 'HD';
+  let score = QUALITY_RANK[resolvedQuality] * 100;
   const url = (item.streamUrl || '').toLowerCase();
-  if (/\.(mp4|m3u8)(\?|$)/i.test(url)) score += 3;
-  else if (/\.mkv(\?|$)/i.test(url) || url.includes('/ff_get/')) score += 1;
+  if (/\.(mp4|m3u8)(\?|$)/i.test(url)) score += 12;
+  else if (/\.mkv(\?|$)/i.test(url) || url.includes('/ff_get/')) score += 6;
   const lang = `${item.language || ''} ${url}`.toLowerCase();
-  if (/multi|dual|\+|%2b/.test(lang)) score += 2;
+  if (/multi|dual|\+|%2b/.test(lang)) score += 5;
+  if (item.thumbnailUrl && item.thumbnailUrl.trim().length > 0) score += 3;
   if (item.description && item.description.trim().length > 45) score += 1;
   if (Array.isArray(item.seasons)) {
     const epCount = item.seasons.reduce((sum, s) => sum + (s.episodes?.length || 0), 0);
-    score += Math.min(10, epCount);
+    score += Math.min(20, epCount * 2);
   }
   return score;
 }

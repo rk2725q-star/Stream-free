@@ -40,12 +40,6 @@ interface YourFilesManagerProps {
 
 type NodeRef = { kind: 'folder' | 'file'; id: string };
 
-interface FolderPickerOption {
-  id: string | null;
-  name: string;
-  depth: number;
-}
-
 export function YourFilesManager({
   items,
   currentFolderId,
@@ -156,21 +150,45 @@ export function YourFilesManager({
     };
   }, [catalogMap, fileSystem.files, fileSystem.folders, safeFolderId, searchQuery]);
 
-  // Hierarchical folder list for Move / Copy picker modal
-  const folderTreeOptions = useMemo(() => {
-    const out: FolderPickerOption[] = [{ id: null, name: 'Your Files (Root)', depth: 0 }];
-    const walk = (parentId: string | null, depth: number) => {
-      const children = fileSystem.folders
-        .filter((f) => f.parentId === parentId)
-        .sort((a, b) => a.name.localeCompare(b.name));
-      for (const child of children) {
-        out.push({ id: child.id, name: child.name, depth });
-        if (depth < 6) walk(child.id, depth + 1);
+  // Single-level drill-down folder navigation state for Move / Copy picker modal
+  const excludedTransferIds = useMemo(() => {
+    const blocked = new Set<string>();
+    if (!transferModal || transferModal.mode !== 'move') return blocked;
+    const queue = transferModal.refs
+      .filter((r) => r.kind === 'folder')
+      .map((r) => r.id);
+    while (queue.length > 0) {
+      const fid = queue.shift()!;
+      if (blocked.has(fid)) continue;
+      blocked.add(fid);
+      for (const child of fileSystem.folders) {
+        if (child.parentId === fid) queue.push(child.id);
       }
-    };
-    walk(null, 1);
-    return out;
-  }, [fileSystem.folders]);
+    }
+    return blocked;
+  }, [fileSystem.folders, transferModal]);
+
+  const transferBreadcrumbs = useMemo(() => {
+    const chain: UserPrivateFolder[] = [];
+    const seen = new Set<string>();
+    let cursor = transferTargetId;
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const found = fileSystem.folders.find((f) => f.id === cursor);
+      if (!found) break;
+      chain.unshift(found);
+      cursor = found.parentId;
+    }
+    return chain;
+  }, [fileSystem.folders, transferTargetId]);
+
+  const transferChildFolders = useMemo(
+    () =>
+      fileSystem.folders
+        .filter((f) => f.parentId === transferTargetId && !excludedTransferIds.has(f.id))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [excludedTransferIds, fileSystem.folders, transferTargetId],
+  );
 
   const runAction = async (payload: UserFileManagerAction, successMessage: string) => {
     setBusy(true);
@@ -979,7 +997,7 @@ export function YourFilesManager({
         </div>
       )}
 
-      {/* Move / Copy Destination Folder Picker Modal */}
+      {/* Move / Copy Drill-Down Destination Folder Picker Modal */}
       {transferModal && (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
@@ -987,54 +1005,126 @@ export function YourFilesManager({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-3.5 shadow-2xl"
           >
-            <div>
-              <h3 className="font-display text-base font-bold text-white">
-                {transferModal.mode === 'move' ? 'Move' : 'Copy'} {transferModal.label}
-              </h3>
-              <p className="text-xs text-zinc-400 mt-0.5">Select destination folder in Your Files</p>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-bold text-white truncate">
+                  {transferModal.mode === 'move' ? 'Move' : 'Copy'} {transferModal.label}
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Tap a folder to open subfolders, then tap &ldquo;
+                  {transferModal.mode === 'move' ? 'Move Here' : 'Copy Here'}&rdquo;
+                </p>
+              </div>
+              {transferTargetId !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const parent =
+                      fileSystem.folders.find((f) => f.id === transferTargetId)?.parentId ?? null;
+                    setTransferTargetId(parent);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-[11px] font-medium text-zinc-300 hover:text-white inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3 h-3" />
+                  Back
+                </button>
+              )}
             </div>
 
-            <div className="max-h-64 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900/50 divide-y divide-zinc-800/70">
-              {folderTreeOptions.map((opt) => {
-                const selected = transferTargetId === opt.id;
-                return (
+            {/* Drill-down Breadcrumb Bar */}
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-1 px-2.5 rounded-lg bg-zinc-900/80 border border-zinc-800/80 text-xs">
+              <button
+                type="button"
+                onClick={() => setTransferTargetId(null)}
+                className={`px-1.5 py-0.5 rounded font-medium whitespace-nowrap cursor-pointer ${
+                  transferTargetId === null ? 'bg-[#E50914]/25 text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Your Files (Root)
+              </button>
+              {transferBreadcrumbs.map((crumb, idx) => (
+                <React.Fragment key={crumb.id}>
+                  <ChevronRight className="w-3 h-3 text-zinc-600 shrink-0" />
                   <button
-                    key={opt.id ?? 'root'}
                     type="button"
-                    onClick={() => setTransferTargetId(opt.id)}
-                    style={{ paddingLeft: `${12 + opt.depth * 16}px` }}
-                    className={`w-full pr-3 py-2.5 text-left text-xs flex items-center gap-2 cursor-pointer transition-colors ${
-                      selected
-                        ? 'bg-[#E50914]/20 text-white font-semibold'
-                        : 'text-zinc-300 hover:bg-zinc-900'
+                    onClick={() => setTransferTargetId(crumb.id)}
+                    className={`px-1.5 py-0.5 rounded font-medium whitespace-nowrap cursor-pointer ${
+                      idx === transferBreadcrumbs.length - 1
+                        ? 'bg-[#E50914]/25 text-white'
+                        : 'text-zinc-400 hover:text-white'
                     }`}
                   >
-                    <Folder className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span className="truncate">{opt.name}</span>
+                    {crumb.name}
                   </button>
-                );
-              })}
+                </React.Fragment>
+              ))}
             </div>
 
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setTransferModal(null)}
-                className="px-4 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-medium text-zinc-300 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleTransferConfirm()}
-                className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {transferModal.mode === 'move' ? 'Move Here' : 'Copy Here'}
-              </button>
+            {/* Only Immediate Subfolders of Active Level */}
+            <div className="max-h-60 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900/40 divide-y divide-zinc-800/70">
+              {transferChildFolders.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-zinc-500">
+                  No subfolders inside{' '}
+                  <span className="text-zinc-300 font-medium">
+                    {transferBreadcrumbs[transferBreadcrumbs.length - 1]?.name || 'Root'}
+                  </span>
+                  . Tap &ldquo;{transferModal.mode === 'move' ? 'Move Here' : 'Copy Here'}&rdquo; below to place here.
+                </div>
+              ) : (
+                transferChildFolders.map((folder) => {
+                  const subCount = (folderStats.get(folder.id)?.folders || 0);
+                  const fileCount = (folderStats.get(folder.id)?.files || 0);
+                  return (
+                    <button
+                      key={folder.id}
+                      type="button"
+                      onClick={() => setTransferTargetId(folder.id)}
+                      className="w-full px-3.5 py-2.5 text-left text-xs flex items-center justify-between gap-2 text-zinc-200 hover:bg-zinc-900 cursor-pointer transition-colors"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="font-medium truncate">{folder.name}</span>
+                      </span>
+                      <span className="flex items-center gap-1.5 text-[11px] text-zinc-500 shrink-0">
+                        {subCount > 0 && <span>{subCount} sub</span>}
+                        {fileCount > 0 && <span>{fileCount} files</span>}
+                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-zinc-400 truncate">
+                Destination:{' '}
+                <strong className="text-zinc-200">
+                  {transferBreadcrumbs.length > 0
+                    ? transferBreadcrumbs.map((c) => c.name).join(' / ')
+                    : 'Your Files (Root)'}
+                </strong>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTransferModal(null)}
+                  className="px-3.5 py-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-medium text-zinc-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleTransferConfirm()}
+                  className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {transferModal.mode === 'move' ? 'Move Here' : 'Copy Here'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

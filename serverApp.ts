@@ -8,10 +8,20 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
 import {
+  QUALITY_RANK,
   fetchAutoMetadata,
+  inferQualityFromTextOrUrl,
   normalizeDuplicateKey,
   scoreCommunityCopyQuality,
+  type StreamQuality,
 } from './lib/communityMetadata.js';
+import {
+  extractReleaseDetailsFromName,
+  parseMagnetUri,
+  parseTorrentBuffer,
+  type ParsedTorrentInfo,
+} from './lib/torrentParser.js';
+import { SeedrCloudClient } from './lib/seedrCloud.js';
 import {
   addContentToPrivateFiles,
   autoOrganizeMxFolders,
@@ -326,14 +336,21 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
   if (typeof rawUrl !== 'string' || rawUrl.trim().length < 8 || rawUrl.length > 4000) {
     return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
   }
+  const trimmed = rawUrl.trim();
+  if (/^magnet:/i.test(trimmed)) {
+    if (!parseMagnetUri(trimmed)) {
+      return { valid: false, reason: 'Invalid magnet URI (missing btih infohash).' };
+    }
+    return { valid: true };
+  }
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl.trim());
+    parsed = new URL(trimmed);
   } catch {
     return { valid: false, reason: 'Stream URL is not a valid URL.' };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { valid: false, reason: 'Stream URL must start with http:// or https://.' };
+    return { valid: false, reason: 'Stream URL must be http(s) or a magnet link.' };
   }
   const lowerPath = parsed.pathname.toLowerCase();
   if (/\.(zip|rar|7z)$/.test(lowerPath) || lowerPath.includes('/get_zip_')) {
@@ -393,6 +410,9 @@ async function resolveAndVerifyPublicUrl(rawUrl: string): Promise<{ ok: boolean;
   const basic = validateStreamUrlSafety(rawUrl);
   if (!basic.valid) return { ok: false, reason: basic.reason };
   const parsed = new URL(rawUrl.trim());
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'Only HTTP/HTTPS stream URLs can be fetched.' };
+  }
   const host = parsed.hostname.replace(/^\[|\]$/g, '');
   if (net.isIP(host)) {
     if (isPrivateOrReservedIp(host)) {
@@ -465,6 +485,9 @@ interface ServerContentItem {
   streamUrl: string;
   seasons?: ServerSeriesSeason[];
   featured: boolean;
+  quality?: StreamQuality;
+  sizeBytes?: number;
+  sourceMagnet?: string;
   views: number;
   weeklyViews: number;
   dailyViews: number;
@@ -626,6 +649,19 @@ function validateServerContentPayload(
     seasons = normalizedSeasons;
   }
 
+  const rawQuality = typeof b.quality === 'string' ? b.quality.trim().toUpperCase() : '';
+  const quality: StreamQuality | undefined =
+    rawQuality === 'SD' || rawQuality === 'HD' || rawQuality === 'FHD' || rawQuality === '4K'
+      ? (rawQuality as StreamQuality)
+      : inferQualityFromTextOrUrl(streamUrl) || undefined;
+  const rawSize = Number(b.sizeBytes);
+  const sizeBytes = Number.isFinite(rawSize) && rawSize > 0 ? Math.round(rawSize) : undefined;
+  const rawSourceMagnet = typeof b.sourceMagnet === 'string' ? b.sourceMagnet.trim() : '';
+  const sourceMagnet =
+    rawSourceMagnet && /^magnet:\?xt=urn:btih:/i.test(rawSourceMagnet) && rawSourceMagnet.length <= 4000
+      ? rawSourceMagnet
+      : undefined;
+
   return {
     data: {
       title,
@@ -639,6 +675,9 @@ function validateServerContentPayload(
       description,
       thumbnailUrl: thumbRaw,
       streamUrl,
+      ...(quality ? { quality } : {}),
+      ...(sizeBytes ? { sizeBytes } : {}),
+      ...(sourceMagnet ? { sourceMagnet } : {}),
       ...(seasons ? { seasons } : {}),
       featured: Boolean(b.featured),
     },
@@ -944,45 +983,76 @@ class CatalogStore {
     uploader: { uid: string; name: string },
     checkUrlAlive: (url: string) => Promise<boolean>,
   ): Promise<{
-    status: 'created' | 'upgraded' | 'deduplicated';
+    status: 'created' | 'upgraded' | 'deduplicated' | 'skipped_lower_quality';
     item: ServerContentItem;
     persistedToCloud: boolean;
+    removedDuplicateCount?: number;
   }> {
     await this.ensureSyncedBeforeWrite();
     const incomingKey = normalizeDuplicateKey(payload.title, payload.year);
     const cleanIncomingUrl = payload.streamUrl.trim();
 
-    const existingIdx = this.items.findIndex(
-      (item) =>
-        normalizeDuplicateKey(item.title, item.year) === incomingKey ||
-        item.streamUrl.trim() === cleanIncomingUrl,
-    );
-
-    if (existingIdx !== -1) {
-      const existing = this.items[existingIdx];
-      // Admin-curated titles always remain canonical; never overwrite with user upload
-      if (existing.uploadSource !== 'community') {
-        return { status: 'deduplicated', item: existing, persistedToCloud: true };
+    const matchingIndices: number[] = [];
+    for (let i = 0; i < this.items.length; i += 1) {
+      const it = this.items[i];
+      if (
+        normalizeDuplicateKey(it.title, it.year) === incomingKey ||
+        it.streamUrl.trim() === cleanIncomingUrl
+      ) {
+        matchingIndices.push(i);
       }
+    }
+
+    if (matchingIndices.length > 0) {
+      // Admin-curated titles always remain canonical; never overwrite with user upload
+      const adminHitIdx = matchingIndices.find((idx) => this.items[idx].uploadSource !== 'community');
+      if (adminHitIdx !== undefined) {
+        return { status: 'deduplicated', item: this.items[adminHitIdx], persistedToCloud: true };
+      }
+
+      // If legacy duplicates existed for the same community title, pick highest quality survivor & purge older copies
+      const sortedMatches = [...matchingIndices].sort(
+        (a, b) => scoreCommunityCopyQuality(this.items[b]) - scoreCommunityCopyQuality(this.items[a]),
+      );
+      const bestIdx = sortedMatches[0];
+      const existing = this.items[bestIdx];
+      const strayDuplicateIds = new Set(
+        sortedMatches.slice(1).map((idx) => this.items[idx].id),
+      );
 
       const [existingAlive, incomingAlive] = await Promise.all([
         checkUrlAlive(existing.streamUrl),
         checkUrlAlive(cleanIncomingUrl),
       ]);
-      const existingScore = scoreCommunityCopyQuality(existing);
+
+      const existingQuality: StreamQuality =
+        existing.quality || inferQualityFromTextOrUrl(existing.streamUrl) || 'HD';
+      const incomingQuality: StreamQuality =
+        payload.quality || inferQualityFromTextOrUrl(payload.streamUrl) || 'HD';
+      const existingQRank = QUALITY_RANK[existingQuality];
+      const incomingQRank = QUALITY_RANK[incomingQuality];
+
+      const existingScore = scoreCommunityCopyQuality({ ...existing, quality: existingQuality });
       const incomingScore = scoreCommunityCopyQuality({
         ...payload,
+        quality: incomingQuality,
         uploadSource: 'community',
       });
 
+      const isLowerQualityThanExisting = existingAlive && incomingQRank < existingQRank;
       const shouldUpgrade =
-        (!existingAlive && incomingAlive) ||
-        (incomingAlive === existingAlive && incomingScore > existingScore);
+        !isLowerQualityThanExisting &&
+        ((!existingAlive && incomingAlive) ||
+          incomingQRank > existingQRank ||
+          (incomingAlive === existingAlive && incomingScore > existingScore));
 
       if (shouldUpgrade) {
         const upgraded: ServerContentItem = {
           ...existing,
           streamUrl: payload.streamUrl,
+          quality: incomingQuality,
+          sizeBytes: payload.sizeBytes ?? existing.sizeBytes,
+          sourceMagnet: payload.sourceMagnet ?? existing.sourceMagnet,
           seasons: payload.seasons ?? existing.seasons,
           language:
             payload.language.length > existing.language.length ? payload.language : existing.language,
@@ -998,7 +1068,12 @@ class CatalogStore {
           uploadedByName: uploader.name,
           updatedAtMs: Date.now(),
         };
-        this.items[existingIdx] = upgraded;
+        this.items[bestIdx] = upgraded;
+        if (strayDuplicateIds.size > 0) {
+          const now = Date.now();
+          for (const remId of strayDuplicateIds) this.deletedIds[remId] = now;
+          this.items = this.items.filter((it) => !strayDuplicateIds.has(it.id));
+        }
         this.version += 1;
         this.recomputeEtag();
         this.flushNow();
@@ -1007,16 +1082,40 @@ class CatalogStore {
         if (this.isTelegramEnabled() && !persistedToCloud) {
           throw new Error(this.lastTelegramError || 'Failed to update best copy in Telegram storage.');
         }
-        return { status: 'upgraded', item: upgraded, persistedToCloud };
+        return {
+          status: 'upgraded',
+          item: upgraded,
+          persistedToCloud,
+          removedDuplicateCount: strayDuplicateIds.size,
+        };
       }
 
-      return { status: 'deduplicated', item: existing, persistedToCloud: true };
+      if (strayDuplicateIds.size > 0) {
+        const now = Date.now();
+        for (const remId of strayDuplicateIds) this.deletedIds[remId] = now;
+        this.items = this.items.filter((it) => !strayDuplicateIds.has(it.id));
+        this.version += 1;
+        this.recomputeEtag();
+        this.flushNow();
+        this.broadcast();
+        await this.pushToTelegramNow().catch(() => undefined);
+      }
+
+      return {
+        status: isLowerQualityThanExisting ? 'skipped_lower_quality' : 'deduplicated',
+        item: existing,
+        persistedToCloud: true,
+        removedDuplicateCount: strayDuplicateIds.size,
+      };
     }
 
     const now = Date.now();
+    const resolvedQuality: StreamQuality =
+      payload.quality || inferQualityFromTextOrUrl(payload.streamUrl) || 'HD';
     const item: ServerContentItem = {
       id: sanitizeSlugId(payload.title),
       ...payload,
+      quality: resolvedQuality,
       featured: false,
       views: 0,
       weeklyViews: 0,
@@ -1459,6 +1558,8 @@ export async function createStreamVaultApp(): Promise<Express> {
 
   const catalogStore = new CatalogStore(dataDir);
   const userStore = new UserStore(dataDir);
+  const seedrCloud = new SeedrCloudClient(telegramStorage);
+  const resolvedMagnetCache = new Map<string, { url: string; expiresAt: number }>();
 
   let adminConfigLoaded = false;
   const loadClaimedAdminIfNeeded = async () => {
@@ -1599,8 +1700,9 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.json({ ok: true, watchHistory: watchHistory ?? [] });
   });
 
-  // ── User 15 PB Cloud Storage, Auto-Metadata & Deduplicated Publish ──────────
+  // ── User 15 PB Cloud Storage, Auto-Metadata, Quality & Deduplicated Publish ──
   async function checkStreamUrlAlive(url: string): Promise<boolean> {
+    if (/^magnet:\?xt=urn:btih:/i.test(url.trim())) return true;
     try {
       const check = validateStreamUrlSafety(url);
       if (!check.valid) return false;
@@ -1613,6 +1715,87 @@ export async function createStreamVaultApp(): Promise<Express> {
       return response.ok || response.status === 206;
     } catch {
       return false;
+    }
+  }
+
+  async function detectQualityFromStreamUrl(url: string): Promise<{
+    quality: StreamQuality | null;
+    source: 'url' | 'hls' | 'header' | 'torrent' | null;
+    sizeBytes?: number;
+  }> {
+    const trimmed = url.trim();
+    if (!trimmed) return { quality: null, source: null };
+    if (/^magnet:/i.test(trimmed)) {
+      const mag = parseMagnetUri(trimmed);
+      return {
+        quality: mag?.quality || inferQualityFromTextOrUrl(trimmed),
+        source: mag?.quality ? 'torrent' : null,
+        sizeBytes: mag?.sizeBytes,
+      };
+    }
+    const textQuality = inferQualityFromTextOrUrl(trimmed);
+    if (textQuality) {
+      return { quality: textQuality, source: 'url' };
+    }
+    try {
+      const { response, finalUrl } = await fetchWithSafeRedirects(trimmed, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-32767' },
+        signal: AbortSignal.timeout(3200),
+      });
+      const ct = (response.headers.get('content-type') || '').toLowerCase();
+      const disp = response.headers.get('content-disposition') || '';
+      const clHeader = response.headers.get('content-length') || '';
+      const crHeader = response.headers.get('content-range') || '';
+      const totalMatch = /\/(\d+)$/.exec(crHeader);
+      const sizeBytes = totalMatch
+        ? Number(totalMatch[1])
+        : clHeader && !crHeader
+          ? Number(clHeader)
+          : undefined;
+
+      const bodyChunks: Uint8Array[] = [];
+      let readLen = 0;
+      const reader = response.body?.getReader();
+      if (reader) {
+        while (readLen < 16384) {
+          const { value, done } = await reader.read();
+          if (done || !value) break;
+          bodyChunks.push(value);
+          readLen += value.byteLength;
+        }
+        await reader.cancel().catch(() => undefined);
+      }
+
+      const dispQuality = inferQualityFromTextOrUrl(`${disp} ${finalUrl}`);
+      if (dispQuality) {
+        return { quality: dispQuality, source: 'header', sizeBytes };
+      }
+
+      const sampleText = Buffer.concat(bodyChunks).toString('utf8');
+      if (ct.includes('mpegurl') || sampleText.trimStart().startsWith('#EXTM3U')) {
+        const resMatches = Array.from(sampleText.matchAll(/RESOLUTION=\d+x(\d+)/gi));
+        const maxH = resMatches.reduce((m, r) => Math.max(m, Number(r[1]) || 0), 0);
+        if (maxH >= 2000) return { quality: '4K', source: 'hls' };
+        if (maxH >= 1000) return { quality: 'FHD', source: 'hls' };
+        if (maxH >= 680) return { quality: 'HD', source: 'hls' };
+        if (maxH > 0) return { quality: 'SD', source: 'hls' };
+      }
+
+      if (ct.includes('text/html')) {
+        const htmlQuality = inferQualityFromTextOrUrl(sampleText.slice(0, 6000));
+        if (htmlQuality) return { quality: htmlQuality, source: 'header' };
+      }
+
+      if (sizeBytes && Number.isFinite(sizeBytes) && sizeBytes > 250 * 1024 * 1024) {
+        if (sizeBytes >= 4.5e9) return { quality: '4K', source: 'header', sizeBytes };
+        if (sizeBytes >= 1.45e9) return { quality: 'FHD', source: 'header', sizeBytes };
+        if (sizeBytes >= 750e6) return { quality: 'HD', source: 'header', sizeBytes };
+        return { quality: 'SD', source: 'header', sizeBytes };
+      }
+      return { quality: null, source: null, sizeBytes };
+    } catch {
+      return { quality: null, source: null };
     }
   }
 
@@ -1640,13 +1823,22 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Enter a valid release year (1900–2100).' });
       return;
     }
-    const metadata = await fetchAutoMetadata({
-      title: cleanTitle,
-      year: parsedYear,
-      type: parsedType,
-      streamUrlHint: typeof streamUrl === 'string' ? streamUrl.trim() : undefined,
-      languageHint: typeof language === 'string' ? language.trim() : undefined,
-    });
+    const cleanStream = typeof streamUrl === 'string' ? streamUrl.trim() : '';
+    const [metadata, probedQuality] = await Promise.all([
+      fetchAutoMetadata({
+        title: cleanTitle,
+        year: parsedYear,
+        type: parsedType,
+        streamUrlHint: cleanStream || undefined,
+        languageHint: typeof language === 'string' ? language.trim() : undefined,
+      }),
+      cleanStream ? detectQualityFromStreamUrl(cleanStream) : Promise.resolve({ quality: null, source: null }),
+    ]);
+
+    if (!metadata.quality && probedQuality.quality) {
+      metadata.quality = probedQuality.quality;
+      metadata.qualitySource = probedQuality.source;
+    }
     res.json({ metadata });
   });
 
@@ -1661,7 +1853,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
     const rawType = body.type === 'series' ? 'series' : 'movie';
     const rawYear = Number(body.year);
-    const rawStreamUrl = typeof body.streamUrl === 'string' ? body.streamUrl.trim() : '';
+    let rawStreamUrl = typeof body.streamUrl === 'string' ? body.streamUrl.trim() : '';
 
     if (!rawTitle || rawTitle.length > 160) {
       res.status(400).json({ error: 'Movie or Series name is required (max 160 characters).' });
@@ -1671,6 +1863,31 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Release year must be between 1900 and 2100.' });
       return;
     }
+
+    // If user pasted a magnet URI directly and Seedr Cloud is linked, auto-convert cached/ready torrents immediately
+    let resolvedSizeBytes = typeof body.sizeBytes === 'number' && body.sizeBytes > 0 ? body.sizeBytes : undefined;
+    let sourceMagnet =
+      typeof body.sourceMagnet === 'string' && /^magnet:\?xt=urn:btih:/i.test(body.sourceMagnet.trim())
+        ? body.sourceMagnet.trim()
+        : undefined;
+
+    if (/^magnet:\?xt=urn:btih:/i.test(rawStreamUrl)) {
+      sourceMagnet = rawStreamUrl;
+      const magParsed = parseMagnetUri(rawStreamUrl);
+      if (magParsed?.sizeBytes && !resolvedSizeBytes) resolvedSizeBytes = magParsed.sizeBytes;
+      if (await seedrCloud.isConfigured()) {
+        const seedrAttempt = await seedrCloud.resolveTorrentToStream({
+          magnetUri: rawStreamUrl,
+          targetName: magParsed?.name || rawTitle,
+          waitMs: 5500,
+        });
+        if (seedrAttempt.status === 'ready' && seedrAttempt.streamUrl) {
+          rawStreamUrl = seedrAttempt.streamUrl;
+          if (seedrAttempt.sizeBytes) resolvedSizeBytes = seedrAttempt.sizeBytes;
+        }
+      }
+    }
+
     const urlCheck = validateStreamUrlSafety(rawStreamUrl);
     if (!urlCheck.valid) {
       res.status(400).json({ error: urlCheck.reason || 'Invalid stream URL.' });
@@ -1685,15 +1902,21 @@ export async function createStreamVaultApp(): Promise<Express> {
       body.genre.length === 0 ||
       body.thumbnailUrl === undefined;
 
-    const autoMeta = needsAutoMeta
-      ? await fetchAutoMetadata({
-          title: rawTitle,
-          year: rawYear,
-          type: rawType,
-          streamUrlHint: rawStreamUrl,
-          languageHint: typeof body.language === 'string' ? body.language.trim() : undefined,
-        })
-      : null;
+    const needsQualityDetect = typeof body.quality !== 'string' || !body.quality.trim();
+    const [autoMeta, probedQuality] = await Promise.all([
+      needsAutoMeta
+        ? fetchAutoMetadata({
+            title: rawTitle,
+            year: rawYear,
+            type: rawType,
+            streamUrlHint: sourceMagnet || rawStreamUrl,
+            languageHint: typeof body.language === 'string' ? body.language.trim() : undefined,
+          })
+        : Promise.resolve(null),
+      needsQualityDetect
+        ? detectQualityFromStreamUrl(sourceMagnet || rawStreamUrl)
+        : Promise.resolve({ quality: null, source: null, sizeBytes: undefined }),
+    ]);
 
     const finalLanguage =
       typeof body.language === 'string' && body.language.trim()
@@ -1734,6 +1957,16 @@ export async function createStreamVaultApp(): Promise<Express> {
             ]
         : undefined;
 
+    const resolvedQuality =
+      (typeof body.quality === 'string' && body.quality.trim().toUpperCase()) ||
+      probedQuality.quality ||
+      autoMeta?.quality ||
+      inferQualityFromTextOrUrl(sourceMagnet || rawStreamUrl) ||
+      undefined;
+    if (!resolvedSizeBytes && 'sizeBytes' in probedQuality && probedQuality.sizeBytes) {
+      resolvedSizeBytes = probedQuality.sizeBytes;
+    }
+
     const validated = validateServerContentPayload(
       {
         title: rawTitle,
@@ -1759,6 +1992,9 @@ export async function createStreamVaultApp(): Promise<Express> {
             : autoMeta?.description || `${rawTitle} (${rawYear}) — Community stream on StreamVault.`,
         thumbnailUrl: finalThumbnail,
         streamUrl: rawStreamUrl,
+        ...(resolvedQuality ? { quality: resolvedQuality } : {}),
+        ...(resolvedSizeBytes ? { sizeBytes: resolvedSizeBytes } : {}),
+        ...(sourceMagnet ? { sourceMagnet } : {}),
         ...(normalizedSeasons ? { seasons: normalizedSeasons } : {}),
         featured: false,
       },
@@ -1778,12 +2014,15 @@ export async function createStreamVaultApp(): Promise<Express> {
       );
       const targetFolderId = typeof body.folderId === 'string' && body.folderId.trim() ? body.folderId.trim() : null;
       const storageState = await userStore.addStorageItem(user.uid, result.item.id, targetFolderId);
+      const qLabel = result.item.quality || 'HD';
       const message =
         result.status === 'created'
-          ? 'Published to your 15 PB My Storage & Community Uploads!'
+          ? `Published (${qLabel}) to your 15 PB My Storage & Community Uploads!`
           : result.status === 'upgraded'
-            ? 'Kept 1 best copy & upgraded it with your higher-quality stream!'
-            : 'Already on StreamVault — kept existing best copy (no duplicates) & saved to your 15 PB My Storage!';
+            ? `Upgraded Public Community to best ${qLabel} copy & removed older lower-quality copies!`
+            : result.status === 'skipped_lower_quality'
+              ? `Auto-skipped lower quality for Public Community — kept existing ${qLabel} copy & linked to your 15 PB My Storage!`
+              : `Already on StreamVault (${qLabel}) — kept single best copy & saved to your 15 PB My Storage!`;
 
       res.status(result.status === 'created' ? 201 : 200).json({
         status: result.status,
@@ -2269,6 +2508,233 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.json({ ok: true, count: catalogStore.getSnapshot().items.length });
   });
 
+  // ── Seedr Cloud Torrent-to-Stream Engine & Magnet/.torrent Resolver ─────────
+  async function hasUserOrAdminAuth(req: Request): Promise<boolean> {
+    const cookies = parseCookies(req.headers.cookie);
+    const bearerHeader = req.headers.authorization;
+    const bearerToken =
+      bearerHeader && bearerHeader.startsWith('Bearer ') ? bearerHeader.slice(7).trim() : undefined;
+    if (decodeSignedAdminToken(cookies[ADMIN_COOKIE_NAME]) ?? decodeSignedAdminToken(bearerToken)) {
+      return true;
+    }
+    const u = await getRequestUser(req);
+    return Boolean(u);
+  }
+
+  app.get('/api/seedr/status', async (_req: Request, res: Response) => {
+    const status = await seedrCloud.getStatus();
+    res.json(status);
+  });
+
+  app.post('/api/admin/seedr/device/start', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
+    try {
+      const code = await seedrCloud.startDeviceAuth();
+      res.json({ ok: true, ...code });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start Seedr linking.' });
+    }
+  });
+
+  app.post('/api/admin/seedr/device/poll', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const { deviceCode } = req.body as { deviceCode?: unknown };
+    if (typeof deviceCode !== 'string' || !deviceCode.trim()) {
+      res.status(400).json({ error: 'Missing deviceCode.' });
+      return;
+    }
+    try {
+      const result = await seedrCloud.pollDeviceAuth(deviceCode.trim());
+      if (result.authorized) {
+        const status = await seedrCloud.getStatus();
+        res.json({ ok: true, authorized: true, status });
+        return;
+      }
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Seedr poll failed.' });
+    }
+  });
+
+  app.post('/api/admin/seedr/login', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const { email, password } = req.body as { email?: unknown; password?: unknown };
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
+      res.status(400).json({ error: 'Seedr email and password are required.' });
+      return;
+    }
+    try {
+      await seedrCloud.loginWithPassword(email.trim(), password);
+      const status = await seedrCloud.getStatus();
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Seedr login failed.' });
+    }
+  });
+
+  app.post('/api/admin/seedr/disconnect', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
+    await seedrCloud.clearAuth();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/torrent/resolve', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    if (!(await hasUserOrAdminAuth(req))) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+
+    const { urlOrMagnet, torrentBase64, fileName, resolveToStream } = req.body as {
+      urlOrMagnet?: unknown;
+      torrentBase64?: unknown;
+      fileName?: unknown;
+      resolveToStream?: unknown;
+    };
+
+    let parsedTorrent: ParsedTorrentInfo | null = null;
+    let torrentBuf: Buffer | undefined;
+
+    if (typeof torrentBase64 === 'string' && torrentBase64.trim()) {
+      const cleanB64 = torrentBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+      torrentBuf = Buffer.from(cleanB64, 'base64');
+      if (torrentBuf.length === 0 || torrentBuf.length > 4 * 1024 * 1024) {
+        res.status(400).json({ error: 'Invalid .torrent file size (must be under 4 MB).' });
+        return;
+      }
+      try {
+        parsedTorrent = parseTorrentBuffer(torrentBuf);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Could not parse .torrent file.',
+        });
+        return;
+      }
+    } else if (typeof urlOrMagnet === 'string' && urlOrMagnet.trim()) {
+      const input = urlOrMagnet.trim();
+      if (/^magnet:/i.test(input)) {
+        parsedTorrent = parseMagnetUri(input);
+        if (!parsedTorrent) {
+          res.status(400).json({ error: 'Invalid magnet link (missing btih hash).' });
+          return;
+        }
+      } else {
+        // Inspect HTTP/HTTPS link: could be a .torrent download URL OR direct video/HLS stream
+        try {
+          const { response, finalUrl } = await fetchWithSafeRedirects(input, {
+            method: 'GET',
+            headers: { Accept: 'application/x-bittorrent, */*' },
+            signal: AbortSignal.timeout(7000),
+          });
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          const disp = (response.headers.get('content-disposition') || '').toLowerCase();
+          const looksTorrentHeader =
+            ct.includes('bittorrent') ||
+            disp.includes('.torrent') ||
+            /\.torrent(\?|$)/i.test(finalUrl) ||
+            /attachment\.php/i.test(finalUrl);
+
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          const reader = response.body?.getReader();
+          const cap = looksTorrentHeader ? 2 * 1024 * 1024 : 32768;
+          if (reader) {
+            while (total < cap) {
+              const { value, done } = await reader.read();
+              if (done || !value) break;
+              chunks.push(value);
+              total += value.byteLength;
+              if (!looksTorrentHeader && total >= 64) {
+                const headChar = chunks[0]?.[0];
+                if (headChar !== 0x64) break;
+              }
+            }
+            await reader.cancel().catch(() => undefined);
+          }
+
+          const rawBuf = Buffer.concat(chunks);
+          const isBencodeTorrent = rawBuf.length > 20 && rawBuf[0] === 0x64 && rawBuf.includes(Buffer.from('4:info'));
+
+          if (isBencodeTorrent) {
+            torrentBuf = rawBuf;
+            parsedTorrent = parseTorrentBuffer(rawBuf);
+          } else {
+            const detected = await detectQualityFromStreamUrl(input);
+            res.json({
+              kind: 'direct_url',
+              streamUrl: input,
+              quality: detected.quality,
+              qualitySource: detected.source,
+              sizeBytes: detected.sizeBytes,
+            });
+            return;
+          }
+        } catch {
+          const fallbackMeta = extractReleaseDetailsFromName(input);
+          const likelyTorrentSite = /\.torrent(\?|$)|attachment\.php|tamilmv|torrent/i.test(input);
+          if (likelyTorrentSite) {
+            res.json({
+              kind: 'blocked_torrent_url',
+              needsTorrentFileOrMagnet: true,
+              fallbackTitle: fallbackMeta.title,
+              error:
+                'This torrent host blocked server download. Drop/select the .torrent file or paste its magnet:? link directly.',
+            });
+            return;
+          }
+          const detected = await detectQualityFromStreamUrl(input);
+          res.json({
+            kind: 'direct_url',
+            streamUrl: input,
+            quality: detected.quality,
+            qualitySource: detected.source,
+            sizeBytes: detected.sizeBytes,
+          });
+          return;
+        }
+      }
+    } else {
+      res.status(400).json({ error: 'Provide a magnet link, .torrent URL, or .torrent file.' });
+      return;
+    }
+
+    const shouldConvert = resolveToStream !== false;
+    const seedr = shouldConvert
+      ? await seedrCloud.resolveTorrentToStream({
+          magnetUri: parsedTorrent.magnetUri,
+          torrentBuffer: torrentBuf,
+          torrentFileName:
+            typeof fileName === 'string' && fileName.trim() ? fileName.trim() : `${parsedTorrent.name}.torrent`,
+          targetName: parsedTorrent.name,
+          waitMs: 7000,
+        })
+      : { status: 'unconfigured' as const };
+
+    if (seedr.status === 'ready' && seedr.streamUrl) {
+      resolvedMagnetCache.set(parsedTorrent.magnetUri, {
+        url: seedr.streamUrl,
+        expiresAt: Date.now() + 30 * 60_000,
+      });
+    }
+
+    res.json({
+      kind: 'torrent',
+      parsed: parsedTorrent,
+      seedr,
+    });
+  });
+
+  app.get('/api/torrent/status', async (req: Request, res: Response) => {
+    if (!(await hasUserOrAdminAuth(req))) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const folderId = req.query.folderId ? Number(req.query.folderId) : undefined;
+    const torrentId = req.query.torrentId ? Number(req.query.torrentId) : undefined;
+    const targetName = typeof req.query.targetName === 'string' ? req.query.targetName.trim() : undefined;
+    const status = await seedrCloud.checkTorrentProgress({
+      folderId: folderId && Number.isFinite(folderId) ? folderId : undefined,
+      torrentId: torrentId && Number.isFinite(torrentId) ? torrentId : undefined,
+      targetName,
+    });
+    res.json(status);
+  });
+
   // ── Thumbnail Serving from Telegram (Globally Cached on Vercel Edge) ────────
   const handleTelegramMediaGet = async (req: Request, res: Response) => {
     const rawId = req.params.messageId;
@@ -2524,6 +2990,53 @@ export async function createStreamVaultApp(): Promise<Express> {
     });
   }
 
+  async function resolvePlayableStreamFromStored(
+    rawUrl: string,
+    sourceMagnet: string | undefined,
+    title: string,
+  ): Promise<string> {
+    const isMagnet = /^magnet:\?xt=urn:btih:/i.test(rawUrl.trim());
+    let isExpiredSeedrUrl = false;
+    if (!isMagnet && sourceMagnet && /seedr\.cc\/ff_get\//i.test(rawUrl)) {
+      try {
+        const u = new URL(rawUrl);
+        const expSec = Number(u.searchParams.get('e') || '0');
+        if (Number.isFinite(expSec) && expSec > 0 && expSec <= Math.floor(Date.now() / 1000) + 60) {
+          isExpiredSeedrUrl = true;
+        }
+      } catch {
+        // Ignore parse error
+      }
+    }
+
+    if (!isMagnet && !isExpiredSeedrUrl) {
+      return rawUrl;
+    }
+
+    const magnetToUse = isMagnet ? rawUrl.trim() : sourceMagnet!;
+    const cached = resolvedMagnetCache.get(magnetToUse);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.url;
+    }
+
+    if (await seedrCloud.isConfigured()) {
+      const magInfo = parseMagnetUri(magnetToUse);
+      const resolved = await seedrCloud.resolveTorrentToStream({
+        magnetUri: magnetToUse,
+        targetName: magInfo?.name || title,
+        waitMs: 6500,
+      });
+      if (resolved.status === 'ready' && resolved.streamUrl) {
+        resolvedMagnetCache.set(magnetToUse, {
+          url: resolved.streamUrl,
+          expiresAt: Date.now() + 30 * 60_000,
+        });
+        return resolved.streamUrl;
+      }
+    }
+    return rawUrl;
+  }
+
   async function resolveContentStreamUrl(contentId: string, episodeId?: string): Promise<string | null> {
     await catalogStore.ensureFresh();
     let fromStore = catalogStore.getById(contentId);
@@ -2536,10 +3049,13 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (cleanEp && fromStore.seasons) {
       for (const s of fromStore.seasons) {
         const found = s.episodes.find((e) => e.id === cleanEp);
-        if (found?.streamUrl) return found.streamUrl;
+        if (found?.streamUrl) {
+          return resolvePlayableStreamFromStored(found.streamUrl, fromStore.sourceMagnet, fromStore.title);
+        }
       }
     }
-    return fromStore.streamUrl || null;
+    if (!fromStore.streamUrl) return null;
+    return resolvePlayableStreamFromStored(fromStore.streamUrl, fromStore.sourceMagnet, fromStore.title);
   }
 
   function signProxyTarget(contentId: string, targetUrl: string): string {
@@ -2792,6 +3308,11 @@ export async function createStreamVaultApp(): Promise<Express> {
     const streamUrl = await resolveContentStreamUrl(id, epId);
     if (!streamUrl) {
       res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+
+    if (/^magnet:\?xt=urn:btih:/i.test(streamUrl)) {
+      res.json({ kind: 'webpage', pageUrl: streamUrl, directUrl: streamUrl });
       return;
     }
 

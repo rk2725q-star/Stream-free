@@ -3,10 +3,13 @@ import {
   CheckCircle2,
   Edit3,
   ExternalLink,
+  FileUp,
   Film,
   ImagePlus,
   Layers,
+  Loader2,
   LogOut,
+  Magnet,
   Plus,
   Search,
   Sparkles,
@@ -104,6 +107,24 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [tgDialogs, setTgDialogs] = useState<Array<{ id: string; title: string; type: string }>>([]);
   const [tgSyncing, setTgSyncing] = useState(false);
 
+  // Seedr Cloud Torrent-to-Stream Engine state
+  const [seedrStatus, setSeedrStatus] = useState<{
+    connected: boolean;
+    accountLabel?: string;
+    spaceMaxBytes?: number;
+    spaceUsedBytes?: number;
+    error?: string;
+  } | null>(null);
+  const [seedrSetupOpen, setSeedrSetupOpen] = useState(false);
+  const [seedrAuthTab, setSeedrAuthTab] = useState<'device' | 'login'>('device');
+  const [seedrDeviceCode, setSeedrDeviceCode] = useState('');
+  const [seedrUserCode, setSeedrUserCode] = useState('');
+  const [seedrVerifyUrl, setSeedrVerifyUrl] = useState('https://www.seedr.cc/devices');
+  const [seedrEmail, setSeedrEmail] = useState('');
+  const [seedrPassword, setSeedrPassword] = useState('');
+  const [seedrBusy, setSeedrBusy] = useState(false);
+  const [adminTorrentBusy, setAdminTorrentBusy] = useState(false);
+
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ContentFormInput>(EMPTY_FORM);
   const [customGenreInput, setCustomGenreInput] = useState('');
@@ -157,8 +178,162 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   useEffect(() => {
     if (authorized) {
       void refreshAdminStats();
+      void fetch('/api/seedr/status', { credentials: 'include' })
+        .then((r) => r.json())
+        .then((d) => setSeedrStatus(d))
+        .catch(() => undefined);
     }
   }, [authorized, refreshAdminStats]);
+
+  const handleSeedrDeviceStart = async () => {
+    setSeedrBusy(true);
+    try {
+      const res = await fetch('/api/admin/seedr/device/start', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        deviceCode?: string;
+        userCode?: string;
+        verificationUrl?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.deviceCode || !data.userCode) {
+        throw new Error(data.error || 'Could not request Seedr code');
+      }
+      setSeedrDeviceCode(data.deviceCode);
+      setSeedrUserCode(data.userCode);
+      setSeedrVerifyUrl(data.verificationUrl || 'https://www.seedr.cc/devices');
+      toast.info(`Enter code ${data.userCode} on seedr.cc/devices, then click Verify & Connect`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Seedr code error');
+    } finally {
+      setSeedrBusy(false);
+    }
+  };
+
+  const handleSeedrDevicePoll = async () => {
+    if (!seedrDeviceCode) return;
+    setSeedrBusy(true);
+    try {
+      const res = await fetch('/api/admin/seedr/device/poll', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({ deviceCode: seedrDeviceCode }),
+      });
+      const data = (await res.json()) as {
+        authorized?: boolean;
+        pending?: boolean;
+        status?: { connected: boolean; accountLabel?: string; spaceMaxBytes?: number; spaceUsedBytes?: number };
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Seedr check failed');
+      if (data.authorized && data.status) {
+        setSeedrStatus(data.status);
+        setSeedrSetupOpen(false);
+        setSeedrDeviceCode('');
+        setSeedrUserCode('');
+        toast.success('Seedr Cloud Engine connected! Magnet & .torrent links now convert automatically.');
+      } else if (data.pending) {
+        toast.info('Waiting for approval on seedr.cc/devices...');
+      } else {
+        toast.error(data.error || 'Approval not completed');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Seedr poll error');
+    } finally {
+      setSeedrBusy(false);
+    }
+  };
+
+  const handleSeedrLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSeedrBusy(true);
+    try {
+      const res = await fetch('/api/admin/seedr/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({ email: seedrEmail.trim(), password: seedrPassword }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        status?: { connected: boolean; accountLabel?: string; spaceMaxBytes?: number; spaceUsedBytes?: number };
+        error?: string;
+      };
+      if (!res.ok || !data.status) throw new Error(data.error || 'Seedr login failed');
+      setSeedrStatus(data.status);
+      setSeedrSetupOpen(false);
+      setSeedrPassword('');
+      toast.success('Seedr Cloud Engine connected!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Seedr login failed');
+    } finally {
+      setSeedrBusy(false);
+    }
+  };
+
+  const handleSeedrDisconnect = async () => {
+    setSeedrBusy(true);
+    try {
+      await fetch('/api/admin/seedr/disconnect', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+      });
+      setSeedrStatus({ connected: false });
+      toast.success('Seedr Cloud Engine disconnected');
+    } finally {
+      setSeedrBusy(false);
+    }
+  };
+
+  const handleAdminTorrentResolve = async (rawValue: string, torrentBase64?: string, fileName?: string) => {
+    setAdminTorrentBusy(true);
+    try {
+      const res = await fetch('/api/torrent/resolve', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify(
+          torrentBase64 ? { torrentBase64, fileName } : { urlOrMagnet: rawValue.trim() },
+        ),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Torrent inspect failed');
+      if (data.kind === 'blocked_torrent_url') {
+        toast.error(data.error || 'Host blocked direct download. Upload the .torrent file or paste magnet:? link.');
+        return;
+      }
+      if (data.kind === 'torrent' && data.parsed) {
+        const p = data.parsed as {
+          magnetUri: string;
+          title?: string;
+          year?: number;
+          language?: string | null;
+        };
+        setForm((prev) => ({
+          ...prev,
+          title: prev.title.trim() ? prev.title : p.title || prev.title,
+          year: p.year || prev.year,
+          language: p.language || prev.language,
+          streamUrl: data.seedr?.streamUrl || p.magnetUri,
+        }));
+        if (data.seedr?.status === 'ready' && data.seedr?.streamUrl) {
+          toast.success('Seedr converted torrent into direct playable stream URL!');
+        } else {
+          toast.info(data.seedr?.message || 'Parsed torrent — saved magnet URI (auto-resolves on playback when Seedr completes).');
+        }
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to resolve torrent');
+    } finally {
+      setAdminTorrentBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!authorized || !telegramStatus?.connected) return;
@@ -1303,6 +1478,138 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           </div>
         )}
 
+        {/* Seedr Cloud Torrent-to-Stream Engine Card */}
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Magnet className={`w-4 h-4 mt-0.5 shrink-0 ${seedrStatus?.connected ? 'text-emerald-400' : 'text-amber-400'}`} />
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-white">
+                  Seedr Cloud Torrent-to-Stream Engine{' '}
+                  <span className={seedrStatus?.connected ? 'text-emerald-400' : 'text-zinc-400'}>
+                    ({seedrStatus?.connected ? 'Connected' : 'Optional — Link for magnet/.torrent streaming'})
+                  </span>
+                </p>
+                <p className="text-xs text-zinc-400">
+                  {seedrStatus?.connected && seedrStatus.spaceMaxBytes
+                    ? `Used ${(seedrStatus.spaceUsedBytes! / 1e9).toFixed(2)} GB / ${(seedrStatus.spaceMaxBytes / 1e9).toFixed(2)} GB · Automatically converts magnet:? & .torrent links into Browser/VLC stream URLs.`
+                    : 'Link any free Seedr.cc account once so users & admins can paste magnet:? or .torrent links directly.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {seedrStatus?.connected ? (
+                <button
+                  type="button"
+                  disabled={seedrBusy}
+                  onClick={() => void handleSeedrDisconnect()}
+                  className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-300 cursor-pointer"
+                >
+                  Disconnect Seedr
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setSeedrSetupOpen((v) => !v)}
+                  className="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-white cursor-pointer"
+                >
+                  {seedrSetupOpen ? 'Hide Seedr Setup' : 'Connect Seedr Cloud'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {seedrSetupOpen && !seedrStatus?.connected && (
+            <div className="border-t border-zinc-800 pt-3 space-y-3">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSeedrAuthTab('device')}
+                  className={`px-3 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                    seedrAuthTab === 'device' ? 'bg-[#E50914] text-white' : 'bg-zinc-900 text-zinc-400'
+                  }`}
+                >
+                  Device Code (Recommended)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSeedrAuthTab('login')}
+                  className={`px-3 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                    seedrAuthTab === 'login' ? 'bg-[#E50914] text-white' : 'bg-zinc-900 text-zinc-400'
+                  }`}
+                >
+                  Seedr Email &amp; Password
+                </button>
+              </div>
+
+              {seedrAuthTab === 'device' ? (
+                <div className="space-y-2.5 text-xs">
+                  {!seedrUserCode ? (
+                    <button
+                      type="button"
+                      disabled={seedrBusy}
+                      onClick={() => void handleSeedrDeviceStart()}
+                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      {seedrBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Generate Seedr Link Code
+                    </button>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
+                      <span>
+                        1. Open{' '}
+                        <a
+                          href={seedrVerifyUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-amber-300 underline inline-flex items-center gap-1"
+                        >
+                          seedr.cc/devices <ExternalLink className="w-3 h-3" />
+                        </a>{' '}
+                        &amp; enter code: <strong className="font-mono text-base text-white tracking-wider">{seedrUserCode}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={seedrBusy}
+                        onClick={() => void handleSeedrDevicePoll()}
+                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer ml-auto"
+                      >
+                        {seedrBusy ? 'Checking...' : '2. Verify & Connect'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={handleSeedrLogin} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    type="email"
+                    required
+                    value={seedrEmail}
+                    onChange={(e) => setSeedrEmail(e.target.value)}
+                    placeholder="Seedr account email"
+                    className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                  />
+                  <input
+                    type="password"
+                    required
+                    value={seedrPassword}
+                    onChange={(e) => setSeedrPassword(e.target.value)}
+                    placeholder="Seedr password"
+                    className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={seedrBusy}
+                    className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    {seedrBusy ? 'Signing In...' : 'Link Seedr Account'}
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+        </section>
+
         {/* KPI Stats Row */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-4" aria-label="Platform metrics">
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-5 space-y-1">
@@ -1644,19 +1951,50 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               {form.type === 'movie' ? (
                 <div>
                   <label htmlFor="stream-url-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Stream URL (.m3u8, .mp4, .mkv, or Cloud-Torrent direct HTTPS link)
+                    Stream URL (.m3u8, .mp4, .mkv, magnet:?, or .torrent)
                   </label>
-                  <input
-                    id="stream-url-input"
-                    type="url"
-                    required
-                    value={form.streamUrl}
-                    onChange={(e) => setForm((p) => ({ ...p, streamUrl: e.target.value }))}
-                    placeholder="https://example.com/streams/master.m3u8"
-                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
-                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="stream-url-input"
+                      type="text"
+                      required
+                      value={form.streamUrl}
+                      onChange={(e) => setForm((p) => ({ ...p, streamUrl: e.target.value }))}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData.getData('text').trim();
+                        if (/^magnet:\?xt=urn:btih:/i.test(pasted) || /\.torrent(\?|$)|attachment\.php/i.test(pasted)) {
+                          void handleAdminTorrentResolve(pasted);
+                        }
+                      }}
+                      placeholder="https://..., magnet:?xt=..., or upload .torrent"
+                      className="flex-1 min-w-0 px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                    />
+                    <label className="min-h-10.5 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                      {adminTorrentBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                      ) : (
+                        <FileUp className="w-3.5 h-3.5 text-amber-400" />
+                      )}
+                      <span>.torrent</span>
+                      <input
+                        type="file"
+                        accept=".torrent,application/x-bittorrent"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            void handleAdminTorrentResolve('', String(reader.result || ''), file.name);
+                          };
+                          reader.readAsDataURL(file);
+                        }}
+                      />
+                    </label>
+                  </div>
                   <p className="mt-1.5 text-[11px] text-zinc-400">
-                    Supports direct .m3u8/.mp4/Seedr/Debrid/PikPak HTTPS links (up to 4000 chars). .mp4 plays in Browser &amp; VLC; .mkv/HEVC plays best in VLC.
+                    Supports direct .m3u8/.mp4/Seedr links as well as magnet:? &amp; .torrent files when Seedr Cloud is linked.
                   </p>
                 </div>
               ) : (

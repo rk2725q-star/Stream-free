@@ -1,4 +1,4 @@
-import type { SeriesSeason } from '../types/streamvault';
+import type { SeriesSeason, StreamQuality } from '../types/streamvault';
 
 // Validation constants synchronized across frontend and Telegram-backed server
 export const VALIDATION_RULES = {
@@ -24,10 +24,21 @@ export const VALIDATION_RULES = {
   IMDB_MAX: 10,
   URL_MAX: 4000,
   THUMBNAIL_MAX: 250000,
-  STREAM_URL_REGEX: /^https?:\/\/.+$/,
+  STREAM_URL_REGEX: /^(https?:\/\/.+|magnet:\?xt=urn:btih:.+)$/i,
   THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+|\/api\/tg\/file\/[A-Za-z0-9_-]{8,220})$/,
   ID_REGEX: /^[a-zA-Z0-9_-]+$/,
 } as const;
+
+export const STREAM_QUALITY_OPTIONS: Array<{
+  value: StreamQuality;
+  label: string;
+  shortLabel: string;
+}> = [
+  { value: 'SD', label: 'SD (480p)', shortLabel: 'SD' },
+  { value: 'HD', label: 'HD (720p)', shortLabel: 'HD' },
+  { value: 'FHD', label: 'FHD (1080p)', shortLabel: 'FHD' },
+  { value: '4K', label: '4K (UHD)', shortLabel: '4K' },
+];
 
 export const LANGUAGE_OPTIONS = [
   'Tamil',
@@ -137,20 +148,22 @@ export function validateContentInput(input: {
   }
   const stream = input.streamUrl.trim();
   if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
-    return `Stream URL must start with http:// or https:// (max ${VALIDATION_RULES.URL_MAX} characters).`;
+    return `Stream URL must be http(s) or a magnet link (max ${VALIDATION_RULES.URL_MAX} characters).`;
   }
-  try {
-    const parsedStream = new URL(stream);
-    const streamHost = parsedStream.hostname.toLowerCase();
-    const streamPath = parsedStream.pathname.toLowerCase();
-    if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
-      return 'Archive links (.zip/.rar) cannot stream. Open the folder in Seedr and copy the inner video/stream URL instead.';
+  if (!/^magnet:/i.test(stream)) {
+    try {
+      const parsedStream = new URL(stream);
+      const streamHost = parsedStream.hostname.toLowerCase();
+      const streamPath = parsedStream.pathname.toLowerCase();
+      if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
+        return 'Archive links (.zip/.rar) cannot stream. Open the folder in Seedr and copy the inner video/stream URL instead.';
+      }
+      if (streamHost.endsWith('seedr.cc') && streamPath.startsWith('/app/')) {
+        return 'This is a private Seedr account page URL (/app/...). Open the file and copy its direct CDN download link (ff_get/...) or video stream URL instead.';
+      }
+    } catch {
+      return 'Stream URL is not a valid URL.';
     }
-    if (streamHost.endsWith('seedr.cc') && streamPath.startsWith('/app/')) {
-      return 'This is a private Seedr account page URL (/app/...). Open the file and copy its direct CDN download link (ff_get/...) or video stream URL instead.';
-    }
-  } catch {
-    return 'Stream URL is not a valid URL.';
   }
 
   if (input.type === 'series' && input.seasons !== undefined) {
@@ -194,6 +207,102 @@ export function validateContentInput(input: {
 export const USER_FREE_STORAGE_PB = 15;
 export const USER_BASELINE_STORAGE_TB = 1000;
 export const USER_STORAGE_MULTIPLIER = 15; // 15 PB (15,000 TB) = 15x larger than 1,000 TB
+export const USER_TOTAL_STORAGE_BYTES = USER_FREE_STORAGE_PB * 1000 * 1000 * 1000 * 1000 * 1000;
+
+export function estimateItemStorageBytes(item: {
+  type: 'movie' | 'series';
+  quality?: StreamQuality;
+  sizeBytes?: number;
+  streamUrl?: string;
+  title?: string;
+  seasons?: SeriesSeason[];
+}): number {
+  if (typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes) && item.sizeBytes > 0) {
+    return item.sizeBytes;
+  }
+  const textHint = `${item.streamUrl || ''} ${item.title || ''}`;
+  const sizeMatch = /(\d+(?:\.\d+)?)\s*(gb|mb|tb)\b/i.exec(textHint);
+  if (sizeMatch) {
+    const val = Number(sizeMatch[1]);
+    const unit = sizeMatch[2].toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      if (unit === 'tb') return Math.round(val * 1e12);
+      if (unit === 'gb') return Math.round(val * 1e9);
+      if (unit === 'mb') return Math.round(val * 1e6);
+    }
+  }
+  const perItemGb =
+    item.quality === '4K'
+      ? 8.5
+      : item.quality === 'FHD'
+        ? 2.4
+        : item.quality === 'HD'
+          ? 1.4
+          : item.quality === 'SD'
+            ? 0.7
+            : 1.8;
+  if (item.type === 'series') {
+    const eps = (item.seasons || []).reduce((sum, s) => sum + (s.episodes?.length || 0), 0) || 1;
+    return Math.round(eps * Math.max(0.45, perItemGb * 0.45) * 1e9);
+  }
+  return Math.round(perItemGb * 1e9);
+}
+
+export function computeVaultUsageStats(
+  items: Array<{
+    type: 'movie' | 'series';
+    quality?: StreamQuality;
+    sizeBytes?: number;
+    streamUrl?: string;
+    title?: string;
+    seasons?: SeriesSeason[];
+  }>,
+): {
+  usedBytes: number;
+  usedLabel: string;
+  usedPercent: number;
+  usedPercentLabel: string;
+  freePercentLabel: string;
+} {
+  const usedBytes = items.reduce((acc, it) => acc + estimateItemStorageBytes(it), 0);
+  const usedPercent = (usedBytes / USER_TOTAL_STORAGE_BYTES) * 100;
+  const freePercent = Math.max(0, 100 - usedPercent);
+
+  const usedTb = usedBytes / 1e12;
+  const usedGb = usedBytes / 1e9;
+  const usedLabel =
+    usedTb >= 1
+      ? `${usedTb.toFixed(2)} TB`
+      : usedGb >= 1
+        ? `${usedGb.toFixed(1)} GB`
+        : `${Math.round(usedBytes / 1e6)} MB`;
+
+  const usedPercentLabel =
+    usedBytes === 0
+      ? '0.0000%'
+      : usedPercent < 0.0001
+        ? `${usedPercent.toFixed(6)}%`
+        : usedPercent < 0.01
+          ? `${usedPercent.toFixed(4)}%`
+          : `${usedPercent.toFixed(2)}%`;
+
+  const freePercentLabel =
+    usedBytes === 0
+      ? '100%'
+      : freePercent > 99.999
+        ? `${freePercent.toFixed(6)}%`
+        : freePercent > 99.9
+          ? `${freePercent.toFixed(4)}%`
+          : `${freePercent.toFixed(2)}%`;
+
+  return {
+    usedBytes,
+    usedLabel,
+    usedPercent,
+    usedPercentLabel,
+    freePercentLabel,
+  };
+}
 
 export function normalizeDuplicateKey(title: string, year: number): string {
   const cleaned = title
@@ -227,20 +336,22 @@ export function validateUserPublishInput(input: {
   }
   const stream = input.streamUrl.trim();
   if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
-    return `Stream URL must start with http:// or https:// (max ${VALIDATION_RULES.URL_MAX} characters).`;
+    return `Stream URL must be http(s) or a magnet link (max ${VALIDATION_RULES.URL_MAX} characters).`;
   }
-  try {
-    const parsedStream = new URL(stream);
-    const streamHost = parsedStream.hostname.toLowerCase();
-    const streamPath = parsedStream.pathname.toLowerCase();
-    if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
-      return 'Archive links (.zip/.rar) cannot stream. Copy the inner video stream URL instead.';
+  if (!/^magnet:/i.test(stream)) {
+    try {
+      const parsedStream = new URL(stream);
+      const streamHost = parsedStream.hostname.toLowerCase();
+      const streamPath = parsedStream.pathname.toLowerCase();
+      if (/\.(zip|rar|7z)$/.test(streamPath) || streamPath.includes('/get_zip_')) {
+        return 'Archive links (.zip/.rar) cannot stream. Copy the inner video stream URL instead.';
+      }
+      if (streamHost.endsWith('seedr.cc') && streamPath.startsWith('/app/')) {
+        return 'Private Seedr account page URLs (/app/...) cannot stream. Copy the direct ff_get download URL instead.';
+      }
+    } catch {
+      return 'Stream URL is not a valid URL.';
     }
-    if (streamHost.endsWith('seedr.cc') && streamPath.startsWith('/app/')) {
-      return 'Private Seedr account page URLs (/app/...) cannot stream. Copy the direct ff_get download URL instead.';
-    }
-  } catch {
-    return 'Stream URL is not a valid URL.';
   }
   if (input.type === 'series' && input.seasons !== undefined) {
     for (const season of input.seasons) {

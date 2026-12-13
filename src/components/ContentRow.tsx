@@ -155,6 +155,11 @@ export function ContentRow({
                       Community
                     </span>
                   )}
+                  {item.quality && (
+                    <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/75 border border-white/15 text-zinc-100 text-[10px] font-bold tracking-wide uppercase">
+                      {item.quality}
+                    </span>
+                  )}
 
                   {/* Subtle bottom scrim & quick-action corner buttons */}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent opacity-80 sm:opacity-0 sm:group-hover/card:opacity-100 transition-opacity duration-150 flex items-end justify-end p-2.5 gap-1.5">

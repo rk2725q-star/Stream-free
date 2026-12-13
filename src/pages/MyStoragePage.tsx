@@ -4,10 +4,12 @@ import {
   Cloud,
   Database,
   ExternalLink,
+  FileUp,
   Film,
   HardDrive,
   Info,
   Loader2,
+  Magnet,
   Play,
   Plus,
   ShieldCheck,
@@ -26,9 +28,11 @@ import { usePlayback } from '../context/PlaybackContext';
 import { convertImageFileTo16x9DataUrl } from '../lib/thumbnail16x9';
 import {
   LANGUAGE_OPTIONS,
+  STREAM_QUALITY_OPTIONS,
   USER_BASELINE_STORAGE_TB,
   USER_FREE_STORAGE_PB,
   USER_STORAGE_MULTIPLIER,
+  computeVaultUsageStats,
   normalizeDuplicateKey,
   summarizeSeriesDuration,
 } from '../lib/validation';
@@ -38,7 +42,19 @@ import type {
   ContentItem,
   ContentType,
   SeriesEpisode,
+  StreamQuality,
 } from '../types/streamvault';
+
+interface TorrentResolveNotice {
+  status: 'resolving' | 'ready' | 'downloading' | 'unconfigured' | 'blocked' | 'error';
+  message: string;
+  progress?: number;
+  folderId?: number;
+  torrentId?: number;
+  fileName?: string;
+  magnetUri?: string;
+  sizeBytes?: number;
+}
 
 function extractUrlLangSignature(url: string): string {
   const lower = url.toLowerCase();
@@ -65,6 +81,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
   const [showCustomize, setShowCustomize] = useState(false);
   const [customLanguage, setCustomLanguage] = useState('');
+  const [qualityChoice, setQualityChoice] = useState<'auto' | StreamQuality>('auto');
+  const [detectedSizeBytes, setDetectedSizeBytes] = useState<number | undefined>(undefined);
+  const [sourceMagnet, setSourceMagnet] = useState<string | undefined>(undefined);
+  const [torrentNotice, setTorrentNotice] = useState<TorrentResolveNotice | null>(null);
   const [customThumbnailUrl, setCustomThumbnailUrl] = useState('');
   const [thumbnailChoiceMode, setThumbnailChoiceMode] = useState<'auto' | 'custom' | 'none'>('auto');
   const [autoPreview, setAutoPreview] = useState<AutoMetadataSuggestion | null>(null);
@@ -122,6 +142,242 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       : libraryTab === 'saved'
         ? savedOnlyItems
         : allStorageItems;
+
+  const vaultStats = useMemo(() => computeVaultUsageStats(allStorageItems), [allStorageItems]);
+
+  const applyResolvedTorrentResponse = (data: {
+    kind?: string;
+    parsed?: {
+      magnetUri: string;
+      name: string;
+      videoFileName?: string;
+      sizeBytes?: number;
+      title?: string;
+      year?: number;
+      language?: string | null;
+      quality?: StreamQuality | null;
+    };
+    seedr?: {
+      status?: 'ready' | 'downloading' | 'unconfigured' | 'error';
+      streamUrl?: string;
+      progress?: number;
+      folderId?: number;
+      torrentId?: number;
+      fileName?: string;
+      sizeBytes?: number;
+      message?: string;
+    };
+    streamUrl?: string;
+    quality?: StreamQuality | null;
+    sizeBytes?: number;
+    error?: string;
+    needsTorrentFileOrMagnet?: boolean;
+    fallbackTitle?: string;
+  }) => {
+    if (data.kind === 'blocked_torrent_url') {
+      if (data.fallbackTitle && !title.trim()) setTitle(data.fallbackTitle);
+      setTorrentNotice({
+        status: 'blocked',
+        message:
+          data.error ||
+          'Torrent site blocked server fetch. Upload the .torrent file or paste its magnet:? link.',
+      });
+      return;
+    }
+
+    if (data.kind === 'torrent' && data.parsed) {
+      const p = data.parsed;
+      if (p.title) setTitle(p.title);
+      if (p.year) setYear(p.year);
+      if (p.language && !customLanguage.trim()) setCustomLanguage(p.language);
+      if (p.quality) setQualityChoice(p.quality);
+      if (p.sizeBytes) setDetectedSizeBytes(p.sizeBytes);
+      setSourceMagnet(p.magnetUri);
+
+      const s = data.seedr;
+      if (s?.status === 'ready' && s.streamUrl) {
+        setStreamUrl(s.streamUrl);
+        if (s.sizeBytes) setDetectedSizeBytes(s.sizeBytes);
+        setTorrentNotice({
+          status: 'ready',
+          message: `Seedr stream extracted (${s.fileName || p.videoFileName || p.name}) — ready for Browser & VLC!`,
+          magnetUri: p.magnetUri,
+        });
+        toast.success('Torrent converted via Seedr Cloud to direct playable stream!');
+      } else if (s?.status === 'downloading') {
+        setStreamUrl(p.magnetUri);
+        setTorrentNotice({
+          status: 'downloading',
+          message: s.message || `Downloading in Seedr Cloud (${s.progress ?? 0}%)...`,
+          progress: s.progress ?? 0,
+          folderId: s.folderId,
+          torrentId: s.torrentId,
+          fileName: s.fileName || p.name,
+          magnetUri: p.magnetUri,
+        });
+      } else if (s?.status === 'unconfigured') {
+        setStreamUrl(p.magnetUri);
+        setTorrentNotice({
+          status: 'unconfigured',
+          message:
+            s.message ||
+            'Parsed torrent metadata cleanly. Link Seedr Cloud in Admin Console to auto-convert magnet/.torrent links to stream URLs.',
+          magnetUri: p.magnetUri,
+        });
+      } else {
+        setStreamUrl(p.magnetUri);
+        setTorrentNotice({
+          status: 'error',
+          message: s?.message || 'Seedr could not resolve this torrent yet.',
+          magnetUri: p.magnetUri,
+        });
+      }
+      return;
+    }
+
+    if (data.kind === 'direct_url') {
+      setTorrentNotice(null);
+      if (data.sizeBytes) setDetectedSizeBytes(data.sizeBytes);
+    }
+  };
+
+  const inspectOrResolveInput = async (rawValue: string) => {
+    const val = rawValue.trim();
+    if (!user || !val) return;
+    const isTorrentOrMagnet =
+      /^magnet:\?xt=urn:btih:/i.test(val) || /\.torrent(\?|$)|attachment\.php/i.test(val);
+    if (!isTorrentOrMagnet) {
+      setTorrentNotice(null);
+      return;
+    }
+
+    setTorrentNotice({
+      status: 'resolving',
+      message: 'Parsing torrent metadata & checking Seedr Cloud...',
+    });
+    try {
+      const res = await fetch('/api/torrent/resolve', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ urlOrMagnet: val }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setTorrentNotice({
+          status: 'error',
+          message: data.error || 'Could not parse torrent/magnet link.',
+        });
+        return;
+      }
+      applyResolvedTorrentResponse(data);
+    } catch {
+      setTorrentNotice({
+        status: 'error',
+        message: 'Network error while inspecting torrent link.',
+      });
+    }
+  };
+
+  const handleTorrentFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!user) {
+      openAuthModal('user');
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      toast.error('.torrent file must be under 3 MB.');
+      return;
+    }
+    setTorrentNotice({
+      status: 'resolving',
+      message: `Reading "${file.name}" & sending to Seedr Cloud...`,
+    });
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read .torrent file'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/torrent/resolve', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ torrentBase64: dataUrl, fileName: file.name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to process .torrent file.');
+      }
+      applyResolvedTorrentResponse(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to parse .torrent file';
+      setTorrentNotice({ status: 'error', message: msg });
+      toast.error(msg);
+    }
+  };
+
+  // Poll Seedr Cloud progress when a torrent is actively downloading
+  useEffect(() => {
+    if (torrentNotice?.status !== 'downloading') return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const qs = new URLSearchParams();
+        if (torrentNotice.folderId) qs.set('folderId', String(torrentNotice.folderId));
+        if (torrentNotice.torrentId) qs.set('torrentId', String(torrentNotice.torrentId));
+        if (torrentNotice.fileName) qs.set('targetName', torrentNotice.fileName);
+        const res = await fetch(`/api/torrent/status?${qs.toString()}`, {
+          credentials: 'include',
+        });
+        if (!res.ok || cancelled) return;
+        const statusData = (await res.json()) as {
+          status?: 'ready' | 'downloading' | 'error';
+          streamUrl?: string;
+          progress?: number;
+          fileName?: string;
+          sizeBytes?: number;
+          message?: string;
+        };
+        if (cancelled) return;
+        if (statusData.status === 'ready' && statusData.streamUrl) {
+          setStreamUrl(statusData.streamUrl);
+          if (statusData.sizeBytes) setDetectedSizeBytes(statusData.sizeBytes);
+          setTorrentNotice({
+            status: 'ready',
+            message: `Seedr download complete (${statusData.fileName || torrentNotice.fileName || 'video'}) — stream URL ready!`,
+            magnetUri: torrentNotice.magnetUri,
+          });
+          toast.success('Seedr finished converting torrent — ready to publish & play!');
+        } else if (statusData.status === 'downloading') {
+          setTorrentNotice((prev) =>
+            prev && prev.status === 'downloading'
+              ? {
+                  ...prev,
+                  progress: statusData.progress ?? prev.progress,
+                  message: statusData.message || `Downloading in Seedr Cloud (${statusData.progress ?? 0}%)...`,
+                }
+              : prev,
+          );
+        }
+      } catch {
+        // Keep polling softly
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [torrentNotice]);
 
   // Automatically pre-fetch verified 16:9 poster & cast preview after Title + Year stop changing
   useEffect(() => {
@@ -308,6 +564,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
     setPublishing(true);
     try {
+      const effectiveQuality =
+        qualityChoice === 'auto'
+          ? activePreview?.quality || undefined
+          : qualityChoice;
       const res = await publishUserContent({
         title: title.trim(),
         type,
@@ -315,6 +575,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         streamUrl: primaryUrl,
         ...(activeFolderId ? { folderId: activeFolderId } : {}),
         ...(customLanguage.trim() ? { language: customLanguage.trim() } : {}),
+        ...(effectiveQuality ? { quality: effectiveQuality } : {}),
+        ...(detectedSizeBytes ? { sizeBytes: detectedSizeBytes } : {}),
+        ...(sourceMagnet ? { sourceMagnet } : {}),
         ...(resolvedThumbToSend !== undefined ? { thumbnailUrl: resolvedThumbToSend } : {}),
         ...(activePreview?.description ? { description: activePreview.description } : {}),
         ...(activePreview?.genre ? { genre: activePreview.genre } : {}),
@@ -341,6 +604,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setStreamUrl('');
       setSeriesEpisodes([{ title: 'Episode 1', streamUrl: '' }]);
       setCustomLanguage('');
+      setQualityChoice('auto');
+      setDetectedSizeBytes(undefined);
+      setSourceMagnet(undefined);
+      setTorrentNotice(null);
       setCustomThumbnailUrl('');
       setThumbnailChoiceMode('auto');
       setAutoPreview(null);
@@ -429,21 +696,29 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           </div>
 
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-zinc-400">Available Capacity</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-zinc-400">15 PB Cloud Allocation</span>
               <span className="font-mono-tabular font-semibold text-emerald-400">
-                {USER_FREE_STORAGE_PB}.00 PB Free ({(USER_FREE_STORAGE_PB * 1000).toLocaleString()} TB)
+                {vaultStats.freePercentLabel} Free of {USER_FREE_STORAGE_PB}.00 PB
               </span>
             </div>
             <div className="w-full h-2.5 rounded-full bg-zinc-950 border border-zinc-800 overflow-hidden">
               <div
                 className="h-full bg-emerald-500 rounded-full transition-all duration-300"
-                style={{ width: `${Math.min(100, Math.max(2, allStorageItems.length * 1.5))}%` }}
+                style={{
+                  width: `${
+                    vaultStats.usedBytes === 0 ? 0 : Math.min(100, Math.max(0.4, vaultStats.usedPercent))
+                  }%`,
+                }}
               />
             </div>
-            <p className="text-[11px] text-zinc-500">
-              Cloud stream metadata, thumbnails &amp; watchable titles synced to Telegram Vault.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-zinc-400 font-mono-tabular">
+              <span>
+                Used: <strong className="text-zinc-200">{vaultStats.usedPercentLabel}</strong> / 100% (
+                {vaultStats.usedLabel} of {(USER_FREE_STORAGE_PB * 1000).toLocaleString()} TB)
+              </span>
+              <span className="text-zinc-500">{allStorageItems.length} files</span>
+            </div>
           </div>
 
           <div className="grid grid-cols-3 gap-2.5">
@@ -571,20 +846,125 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
             {type === 'movie' && (
               <div className="md:col-span-5">
                 <label htmlFor="user-stream-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  3. Stream URL (.mp4, .m3u8, .mkv, Seedr CDN)
+                  3. Stream URL, Magnet Link, or .torrent
                 </label>
-                <input
-                  id="user-stream-input"
-                  type="url"
-                  required
-                  value={streamUrl}
-                  onChange={(e) => setStreamUrl(e.target.value)}
-                  placeholder="https://nw34.seedr.cc/ff_get/..."
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    id="user-stream-input"
+                    type="text"
+                    required
+                    value={streamUrl}
+                    onChange={(e) => setStreamUrl(e.target.value)}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData.getData('text');
+                      if (pasted) void inspectOrResolveInput(pasted);
+                    }}
+                    onBlur={() => {
+                      if (streamUrl.trim() && !torrentNotice) {
+                        void inspectOrResolveInput(streamUrl);
+                      }
+                    }}
+                    placeholder="https://..., magnet:?xt=..., or .torrent link"
+                    className="w-full min-w-0 flex-1 px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                  />
+                  <label
+                    title="Upload .torrent file"
+                    className="min-h-10.5 px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <FileUp className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="hidden sm:inline">.torrent</span>
+                    <input
+                      type="file"
+                      accept=".torrent,application/x-bittorrent"
+                      onChange={handleTorrentFilePick}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
               </div>
             )}
           </div>
+
+          {/* Quality Selector (Auto-detected from URL/Torrent or manual SD / HD / FHD) */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-zinc-300">Video Quality:</span>
+              <button
+                type="button"
+                onClick={() => setQualityChoice('auto')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium border cursor-pointer transition-colors ${
+                  qualityChoice === 'auto'
+                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white'
+                }`}
+              >
+                Auto
+                {isAutoPreviewFresh && autoPreview?.quality ? ` (${autoPreview.quality})` : ''}
+              </button>
+              {STREAM_QUALITY_OPTIONS.slice(0, 3).map((q) => (
+                <button
+                  key={q.value}
+                  type="button"
+                  onClick={() => setQualityChoice(q.value)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium border cursor-pointer transition-colors ${
+                    qualityChoice === q.value
+                      ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {q.label}
+                </button>
+              ))}
+              {isAutoPreviewFresh && autoPreview?.quality === '4K' && (
+                <button
+                  type="button"
+                  onClick={() => setQualityChoice('4K')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium border cursor-pointer transition-colors ${
+                    qualityChoice === '4K'
+                      ? 'bg-amber-500 border-amber-400 text-zinc-950 font-bold'
+                      : 'bg-zinc-900 border-zinc-800 text-amber-300'
+                  }`}
+                >
+                  4K (UHD)
+                </button>
+              )}
+            </div>
+            <span className="text-[11px] text-zinc-500">
+              Public Community auto-keeps best 1080p/720p &amp; skips lower-quality duplicates.
+            </span>
+          </div>
+
+          {/* Torrent / Seedr Cloud Resolution Banner */}
+          {torrentNotice && (
+            <div
+              className={`rounded-xl border p-3.5 text-xs space-y-2 ${
+                torrentNotice.status === 'ready'
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                  : torrentNotice.status === 'downloading' || torrentNotice.status === 'resolving'
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                    : 'border-zinc-700 bg-zinc-900/80 text-zinc-200'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {torrentNotice.status === 'resolving' || torrentNotice.status === 'downloading' ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0 mt-0.5" />
+                ) : (
+                  <Magnet className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="font-medium break-words">{torrentNotice.message}</p>
+                  {torrentNotice.status === 'downloading' && (
+                    <div className="w-full h-1.5 rounded-full bg-zinc-950 overflow-hidden">
+                      <div
+                        className="h-full bg-amber-400 transition-all duration-300"
+                        style={{ width: `${Math.max(6, torrentNotice.progress ?? 0)}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           {type === 'series' && (
             <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3">
@@ -621,7 +1001,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       className="sm:col-span-4 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
                     />
                     <input
-                      type="url"
+                      type="text"
                       required
                       value={ep.streamUrl}
                       onChange={(e) =>
@@ -629,7 +1009,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                           prev.map((row, i) => (i === idx ? { ...row, streamUrl: e.target.value } : row)),
                         )
                       }
-                      placeholder="https://... (Episode stream URL)"
+                      placeholder="https://... or magnet:?xt=... (Episode URL)"
                       className="sm:col-span-8 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
                     />
                   </div>
@@ -663,8 +1043,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
           {/* Live Auto-Filled 16:9 Match Verification Card */}
           {isAutoPreviewFresh && autoPreview && (
-            <div className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 sm:p-4 space-y-3">
-              <div className="flex flex-col sm:flex-row items-start gap-3.5">
+            <div className="w-full max-w-full overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 sm:p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-start gap-3.5 w-full min-w-0">
                 <div className="w-full sm:w-44 aspect-video rounded-lg overflow-hidden border border-zinc-800 shrink-0 bg-zinc-900">
                   <MediaThumbnail
                     src={
@@ -679,7 +1059,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     language={customLanguage.trim() || autoPreview.language}
                   />
                 </div>
-                <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="w-full min-w-0 flex-1 space-y-1.5 overflow-hidden">
                   <div className="flex flex-wrap items-center gap-2">
                     <span
                       className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide border ${
@@ -696,20 +1076,25 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                             : 'Verified Smart 16:9 Frame'
                           : 'Safe 16:9 Cinema Card'}
                     </span>
+                    {(qualityChoice !== 'auto' || autoPreview.quality) && (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide bg-zinc-900 border border-zinc-700 text-amber-300">
+                        {qualityChoice !== 'auto' ? qualityChoice : autoPreview.quality}
+                      </span>
+                    )}
                     {autoPreview.country && (
-                      <span className="text-[11px] text-zinc-400">{autoPreview.country}</span>
+                      <span className="text-[11px] text-zinc-400 break-words">{autoPreview.country}</span>
                     )}
                     {fetchingMeta && (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-400" />
                     )}
                   </div>
 
-                  <p className="text-sm font-semibold text-white truncate">
+                  <p className="text-sm font-semibold text-white break-words line-clamp-2">
                     {autoPreview.title} · {autoPreview.year} · IMDb {autoPreview.imdb.toFixed(1)} ·{' '}
                     {autoPreview.duration}
                   </p>
                   {(autoPreview.cast?.length || autoPreview.director) && (
-                    <p className="text-[11px] text-zinc-300 truncate">
+                    <p className="text-[11px] text-zinc-300 break-words line-clamp-2">
                       {autoPreview.cast && autoPreview.cast.length > 0
                         ? `Cast: ${autoPreview.cast.join(', ')}`
                         : ''}
@@ -717,12 +1102,12 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       {autoPreview.director ? `Director: ${autoPreview.director}` : ''}
                     </p>
                   )}
-                  <p className="text-xs text-zinc-400 line-clamp-2">{autoPreview.description}</p>
+                  <p className="text-xs text-zinc-400 break-words line-clamp-2">{autoPreview.description}</p>
                 </div>
               </div>
 
               {/* Exact Same-Year Match Switcher & Safe No-Poster Option */}
-              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-zinc-900">
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-zinc-900 w-full min-w-0">
                 {autoPreview.candidates && autoPreview.candidates.length > 1 && (
                   <>
                     <span className="text-[11px] text-zinc-400 mr-1">Switch match:</span>
