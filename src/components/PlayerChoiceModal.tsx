@@ -443,13 +443,13 @@ export function PlayerChoiceModal() {
                           type="button"
                           onClick={async () => {
                             try {
-                              await navigator.clipboard.writeText(tvBadge.code);
-                              toast.success(`TV Code "${formatTvCodeDisplay(tvBadge.code)}" copied — enter it on /tv!`);
+                              await navigator.clipboard.writeText(tvBadge.shortUrl);
+                              toast.success(`Copied ${tvBadge.shortUrl} — ready to paste in VLC or open on TV!`);
                             } catch {
-                              toast.info(`TV Code: ${formatTvCodeDisplay(tvBadge.code)}`);
+                              toast.info(tvBadge.shortUrl);
                             }
                           }}
-                          title="Copy 8-character TV stream code"
+                          title={`Copy ${tvBadge.shortUrl}`}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 font-mono text-[11px] font-semibold text-amber-300 hover:text-white cursor-pointer"
                         >
                           <Tv className="w-3 h-3" />
@@ -702,20 +702,23 @@ export function PlayerChoiceModal() {
                       type="button"
                       onClick={async () => {
                         try {
-                          await navigator.clipboard.writeText(computedTv.code);
-                          toast.success(`TV Code ${formatTvCodeDisplay(computedTv.code)} copied`);
+                          await navigator.clipboard.writeText(computedTv.shortUrl);
+                          toast.success(`Copied ${computedTv.shortUrl}`);
                         } catch {
-                          toast.error('Unable to copy code');
+                          toast.error('Unable to copy link');
                         }
                       }}
-                      className="px-2.5 py-1 rounded-md bg-zinc-950 border border-zinc-700 font-mono text-sm font-bold tracking-widest text-amber-300 hover:text-white cursor-pointer"
+                      className="px-2.5 py-1 rounded-md bg-zinc-950 border border-zinc-700 font-mono text-xs font-bold text-amber-300 hover:text-white cursor-pointer"
                     >
-                      {formatTvCodeDisplay(computedTv.code)}
+                      Copy URL
                     </button>
                   </div>
+                  <p className="font-mono text-xs text-emerald-300 break-all select-all bg-zinc-950/90 border border-zinc-800 rounded-lg px-2.5 py-1.5">
+                    {computedTv.shortUrl}
+                  </p>
                   <p className="text-[11px] text-zinc-300 leading-relaxed">
-                    Open <code className="text-white font-mono">/tv</code> once on TV Browser (bookmark it) and type just{' '}
-                    <strong className="text-amber-300 font-mono">{computedTv.code}</strong> — plays directly in Browser or TV VLC (no full URL typing!).
+                    Paste this full link in <strong className="text-white">VLC / Browser</strong>, or open <code className="text-white font-mono">/tv</code> on TV Browser and type just{' '}
+                    <strong className="text-amber-300 font-mono">{computedTv.code}</strong>.
                   </p>
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-zinc-800">
                     <button

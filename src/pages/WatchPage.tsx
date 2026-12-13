@@ -570,32 +570,35 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 content.title,
                 activeEpisode?.id,
               );
+              const fullShortUrl =
+                typeof window !== 'undefined'
+                  ? `${window.location.origin}/${tvCode}`
+                  : `https://streamhq.vercel.app/${tvCode}`;
               return (
-                <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0">
-                    <span className="text-[11px] text-zinc-400 block">
-                      TV Code (Enter on <code className="text-zinc-200">/tv</code>)
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 px-3 py-2.5 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-zinc-400">
+                      VLC &amp; TV Short Link (Code:{' '}
+                      <strong className="font-mono text-amber-300">{formatTvCodeDisplay(tvCode)}</strong>)
                     </span>
-                    <span className="font-mono font-bold tracking-wider text-amber-300">
-                      {formatTvCodeDisplay(tvCode)}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={async () => {
                         try {
-                          await navigator.clipboard.writeText(tvCode);
-                          toast.success(`Copied TV code "${tvCode}" — enter it at /tv on your TV!`);
+                          await navigator.clipboard.writeText(fullShortUrl);
+                          toast.success(`Copied ${fullShortUrl} — paste in VLC or open on TV!`);
                         } catch {
-                          toast.info(`TV Code: ${tvCode}`);
+                          toast.info(fullShortUrl);
                         }
                       }}
-                      className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 font-medium cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 font-medium cursor-pointer shrink-0"
                     >
-                      Copy Code
+                      Copy Link
                     </button>
                   </div>
+                  <p className="font-mono text-[11px] text-emerald-300 break-all select-all">
+                    {fullShortUrl}
+                  </p>
                 </div>
               );
             })()}

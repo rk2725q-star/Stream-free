@@ -4602,7 +4602,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     const directUrl = resolvedDirect.startsWith('/') ? `${baseOrigin}${resolvedDirect}` : resolvedDirect;
     const epQuery = epId ? `?ep=${encodeURIComponent(epId)}` : '';
     const proxyUrl = `${baseOrigin}/api/stream-proxy/${encodeURIComponent(item.id)}${epQuery}`;
-    const shortStreamUrl = `${baseOrigin}/${code.toLowerCase()}`;
+    const shortStreamUrl = `${baseOrigin}/${code}`;
 
     res.json({
       code,
