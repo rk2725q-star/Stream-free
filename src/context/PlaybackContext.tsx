@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
-import { computeTvShortCode } from '../lib/tvCode';
+import { getUniqueTvCodeForContent } from '../lib/tvCode';
 import { useCatalog } from './CatalogContext';
 import type {
   ContentItem,
@@ -120,9 +120,10 @@ export function buildShortTvStreamUrl(
   contentId?: string,
   title?: string,
   episodeId?: string,
+  catalogItems: ReadonlyArray<ContentItem> = [],
 ): { code: string; shortUrl: string } | null {
   if (!contentId || !title) return null;
-  const code = computeTvShortCode(title, contentId, episodeId);
+  const code = getUniqueTvCodeForContent(catalogItems, contentId, title, episodeId);
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return {
     code,
@@ -362,7 +363,7 @@ interface PlaybackContextValue {
 const PlaybackContext = createContext<PlaybackContextValue | null>(null);
 
 export function PlaybackProvider({ children }: { children: React.ReactNode }) {
-  const { recordPlayView } = useCatalog();
+  const { items: catalogItems, recordPlayView } = useCatalog();
 
   const [playbackMode, setPlaybackModeState] = useState<PlaybackMode>(() =>
     readStoredPlaybackMode(),
@@ -497,7 +498,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
-        const tvInfo = buildShortTvStreamUrl(content.id, content.title, ep?.id);
+        const tvInfo = buildShortTvStreamUrl(content.id, content.title, ep?.id, catalogItems);
         const promptPayload: PendingVlcPrompt = {
           contentId: content.id,
           episodeId: ep?.id,
@@ -512,7 +513,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         if (platform === 'desktop') {
           downloadVlcPlaylistFile(cleanUrl, displayTitle, content.id, ep?.id, false, 'xspf');
           setPendingVlcPrompt(promptPayload);
-          toast.success('VLC playlist (.xspf) ready — open it with VLC (or paste the 8-char /t/ code in Ctrl+N)!');
+          toast.success('VLC playlist (.xspf) ready — open it with VLC or copy link for Ctrl+N!');
           return;
         }
 

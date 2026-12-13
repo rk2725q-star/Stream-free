@@ -16,6 +16,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import QRCode from 'qrcode';
 import { toast } from 'sonner';
+import { useCatalog } from '../context/CatalogContext';
 import {
   buildServerPlaylistUrl,
   buildShortTvStreamUrl,
@@ -33,6 +34,7 @@ import type { PlaybackMode, SeriesEpisode } from '../types/streamvault';
 import { MediaThumbnail } from './MediaThumbnail';
 
 export function PlayerChoiceModal() {
+  const { items: catalogItems } = useCatalog();
   const {
     playbackMode,
     setPlaybackMode,
@@ -433,6 +435,7 @@ export function PlayerChoiceModal() {
                         choiceRequest.content.id,
                         choiceRequest.content.title,
                         selectedEpisode?.id,
+                        catalogItems,
                       );
                       if (!tvBadge) return null;
                       return (
@@ -441,7 +444,7 @@ export function PlayerChoiceModal() {
                           onClick={async () => {
                             try {
                               await navigator.clipboard.writeText(tvBadge.code);
-                              toast.success(`TV Code ${formatTvCodeDisplay(tvBadge.code)} copied! Enter on /tv or paste ${tvBadge.shortUrl} in VLC`);
+                              toast.success(`TV Code "${formatTvCodeDisplay(tvBadge.code)}" copied — enter it on /tv!`);
                             } catch {
                               toast.info(`TV Code: ${formatTvCodeDisplay(tvBadge.code)}`);
                             }
@@ -492,6 +495,7 @@ export function PlayerChoiceModal() {
                   pendingVlcPrompt.contentId,
                   pendingVlcPrompt.rawTitle || pendingVlcPrompt.title,
                   pendingVlcPrompt.episodeId,
+                  catalogItems,
                 );
           const desktopDirectVlcHref = computedTv
             ? `vlc://${computedTv.shortUrl}`

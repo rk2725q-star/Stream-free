@@ -20,7 +20,7 @@ import {
   downloadVlcPlaylistFile,
 } from '../context/PlaybackContext';
 import {
-  computeTvShortCode,
+  buildUniqueTvCodeMap,
   formatTvCodeDisplay,
   normalizeTvCodeInput,
 } from '../lib/tvCode';
@@ -133,10 +133,12 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
   };
 
   const quickCatalogCards = useMemo(() => {
+    const codeMap = buildUniqueTvCodeMap(items);
     return items.slice(0, 12).map((item: ContentItem) => {
       const firstEp: SeriesEpisode | undefined =
         item.type === 'series' ? item.seasons?.[0]?.episodes?.[0] : undefined;
-      const code = computeTvShortCode(item.title, item.id, firstEp?.id);
+      const key = firstEp ? `${item.id}::${firstEp.id}` : item.id;
+      const code = codeMap.get(key) || '';
       return { item, episode: firstEp, code };
     });
   }, [items]);

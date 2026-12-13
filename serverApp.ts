@@ -51,7 +51,9 @@ import {
   type MkvAudioTrackInfo,
 } from './lib/mkvTracks.js';
 import {
+  buildUniqueTvCodeMap,
   computeLegacyTvShortCode5,
+  computeLegacyTvShortCode7,
   computeLegacyTvShortCode8,
   computeTvShortCode,
   normalizeTvCodeInput,
@@ -4415,21 +4417,36 @@ export async function createStreamVaultApp(): Promise<Express> {
     const clean = normalizeTvCodeInput(rawCode);
     if (clean.length < 5 || clean.length > 8) return null;
     const allItems = catalogStore.getSnapshot().items;
+    const uniqueMap = buildUniqueTvCodeMap(allItems);
+
     for (const item of allItems) {
-      const code7 = computeTvShortCode(item.title, item.id);
+      const codePrimary = uniqueMap.get(item.id) || computeTvShortCode(item.title, item.id);
+      const code7 = computeLegacyTvShortCode7(item.title, item.id);
       const code5 = computeLegacyTvShortCode5(item.title, item.id);
       const code8 = computeLegacyTvShortCode8(item.title, item.id);
-      if (code7.toUpperCase() === clean || code5 === clean || code8 === clean) {
-        return { code: code7, item };
+      if (
+        codePrimary.toUpperCase() === clean ||
+        code7.toUpperCase() === clean ||
+        code5 === clean ||
+        code8 === clean
+      ) {
+        return { code: codePrimary, item };
       }
       if (item.type === 'series' && Array.isArray(item.seasons)) {
         for (const s of item.seasons) {
           for (const ep of s.episodes) {
-            const epCode7 = computeTvShortCode(item.title, item.id, ep.id);
+            const epPrimary =
+              uniqueMap.get(`${item.id}::${ep.id}`) || computeTvShortCode(item.title, item.id, ep.id);
+            const epCode7 = computeLegacyTvShortCode7(item.title, item.id, ep.id);
             const epCode5 = computeLegacyTvShortCode5(item.title, item.id, ep.id);
             const epCode8 = computeLegacyTvShortCode8(item.title, item.id, ep.id);
-            if (epCode7.toUpperCase() === clean || epCode5 === clean || epCode8 === clean) {
-              return { code: epCode7, item, episode: ep };
+            if (
+              epPrimary.toUpperCase() === clean ||
+              epCode7.toUpperCase() === clean ||
+              epCode5 === clean ||
+              epCode8 === clean
+            ) {
+              return { code: epPrimary, item, episode: ep };
             }
           }
         }

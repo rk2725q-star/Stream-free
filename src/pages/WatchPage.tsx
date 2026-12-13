@@ -32,7 +32,7 @@ import {
   writeStoredUserMirror,
 } from '../context/PlaybackContext';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
-import { computeTvShortCode, formatTvCodeDisplay } from '../lib/tvCode';
+import { formatTvCodeDisplay, getUniqueTvCodeForContent } from '../lib/tvCode';
 import { formatBytesCompact, summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode, StreamProbeResult } from '../types/streamvault';
 
@@ -564,7 +564,12 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
             </div>
 
             {(() => {
-              const tvCode = computeTvShortCode(content.title, content.id, activeEpisode?.id);
+              const tvCode = getUniqueTvCodeForContent(
+                items,
+                content.id,
+                content.title,
+                activeEpisode?.id,
+              );
               return (
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
                   <div className="min-w-0">
