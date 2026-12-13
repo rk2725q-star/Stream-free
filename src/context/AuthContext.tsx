@@ -40,6 +40,7 @@ interface AuthContextValue {
     privateItem?: ContentItem,
   ) => void;
   removePrivateStorageItem: (contentId: string) => void;
+  syncPrivateStorageItem: (item: ContentItem) => void;
   mutateUserFiles: (payload: UserFileManagerAction) => Promise<UserPrivateFileSystem>;
   saveWatchProgress: (content: ContentItem, position: number, durationSec: number) => Promise<void>;
   getLocalProgress: (contentId: string) => number;
@@ -226,6 +227,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setPrivateStorageItems((prev) => prev.filter((i) => i.id !== contentId));
   }, []);
 
+  const syncPrivateStorageItem = useCallback((item: ContentItem) => {
+    if (item.privateOnly || item.printType === 'HQ') {
+      setPrivateStorageItems((prev) => [item, ...prev.filter((i) => i.id !== item.id)]);
+    } else {
+      setPrivateStorageItems((prev) => prev.filter((i) => i.id !== item.id));
+    }
+  }, []);
+
   const toggleStorageItem = useCallback(
     async (contentId: string) => {
       if (!user) {
@@ -370,6 +379,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         toggleStorageItem,
         applyStorageItemIds,
         removePrivateStorageItem,
+        syncPrivateStorageItem,
         mutateUserFiles,
         saveWatchProgress,
         getLocalProgress,

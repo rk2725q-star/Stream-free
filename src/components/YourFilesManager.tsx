@@ -13,6 +13,7 @@ import {
   List,
   Loader2,
   Lock,
+  Pencil,
   Play,
   Search,
   Sparkles,
@@ -38,6 +39,8 @@ interface YourFilesManagerProps {
   onFolderChange: (folderId: string | null) => void;
   onPlayItem: (item: ContentItem) => void;
   onOpenWatchPage: (itemId: string) => void;
+  currentUserUid?: string;
+  onEditUpload?: (item: ContentItem) => void;
 }
 
 type NodeRef = { kind: 'folder' | 'file'; id: string };
@@ -48,6 +51,8 @@ export function YourFilesManager({
   onFolderChange,
   onPlayItem,
   onOpenWatchPage,
+  currentUserUid,
+  onEditUpload,
 }: YourFilesManagerProps) {
   const { profile, mutateUserFiles } = useAuth();
   const { downloadContent } = usePlayback();
@@ -84,6 +89,11 @@ export function YourFilesManager({
     label: string;
   } | null>(null);
   const [transferTargetId, setTransferTargetId] = useState<string | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    refs: NodeRef[];
+    label: string;
+    isFolder: boolean;
+  } | null>(null);
 
   // Build breadcrumb path from root to currentFolderId
   const breadcrumbs = useMemo(() => {
@@ -274,11 +284,18 @@ export function YourFilesManager({
     setSelectMode(false);
   };
 
-  const handleDeleteRefs = async (refs: NodeRef[], label: string) => {
+  const requestDeleteRefs = (refs: NodeRef[], label: string, isFolder = false) => {
+    setDeleteConfirm({ refs, label, isFolder });
+  };
+
+  const confirmDeleteRefs = async () => {
+    if (!deleteConfirm) return;
+    const { refs, label } = deleteConfirm;
     await runAction(
       { action: 'delete', items: refs },
       `Removed ${label} from Your Files (public uploads stay intact)`,
     );
+    setDeleteConfirm(null);
     setSelectedKeys([]);
     setSelectMode(false);
   };
@@ -472,7 +489,13 @@ export function YourFilesManager({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleDeleteRefs(selectedRefs, `${selectedRefs.length} items`)}
+              onClick={() =>
+                requestDeleteRefs(
+                  selectedRefs,
+                  `${selectedRefs.length} ${selectedRefs.length === 1 ? 'item' : 'items'}`,
+                  selectedRefs.some((r) => r.kind === 'folder'),
+                )
+              }
               className="min-h-8 px-3 py-1 rounded-lg bg-red-950/70 hover:bg-red-900/80 border border-red-800 text-xs font-medium text-red-200 inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -576,9 +599,10 @@ export function YourFilesManager({
                       <button
                         type="button"
                         onClick={() =>
-                          void handleDeleteRefs(
+                          requestDeleteRefs(
                             [{ kind: 'folder', id: folder.id }],
                             `folder "${folder.name}"`,
+                            true,
                           )
                         }
                         aria-label={`Delete folder ${folder.name}`}
@@ -684,6 +708,17 @@ export function YourFilesManager({
                             <Download className="w-3 h-3" />
                           </button>
                         )}
+                        {currentUserUid && item.uploadedByUid === currentUserUid && onEditUpload && (
+                          <button
+                            type="button"
+                            onClick={() => onEditUpload(item)}
+                            title={`Edit "${item.title}" details, URL & seasons`}
+                            className="px-2 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-200 font-medium inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -718,7 +753,7 @@ export function YourFilesManager({
                         <button
                           type="button"
                           onClick={() =>
-                            void handleDeleteRefs([{ kind: 'file', id: entry.id }], `"${displayName}"`)
+                            requestDeleteRefs([{ kind: 'file', id: entry.id }], `"${displayName}"`)
                           }
                           aria-label={`Remove ${displayName} from Your Files`}
                           className="ml-auto px-2 py-1 rounded bg-zinc-950 hover:bg-red-950/70 border border-zinc-800 text-zinc-400 hover:text-red-300 cursor-pointer"
@@ -805,9 +840,10 @@ export function YourFilesManager({
                   <button
                     type="button"
                     onClick={() =>
-                      void handleDeleteRefs(
+                      requestDeleteRefs(
                         [{ kind: 'folder', id: folder.id }],
                         `folder "${folder.name}"`,
+                        true,
                       )
                     }
                     aria-label="Delete folder"
@@ -871,6 +907,17 @@ export function YourFilesManager({
                   >
                     <Play className="w-3.5 h-3.5 fill-white" />
                   </button>
+                  {currentUserUid && item.uploadedByUid === currentUserUid && onEditUpload && (
+                    <button
+                      type="button"
+                      onClick={() => onEditUpload(item)}
+                      aria-label={`Edit upload ${item.title}`}
+                      title="Edit upload details, URL & seasons"
+                      className="p-1.5 rounded-lg bg-sky-500/15 border border-sky-500/40 text-sky-300 hover:text-white cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -905,7 +952,7 @@ export function YourFilesManager({
                   <button
                     type="button"
                     onClick={() =>
-                      void handleDeleteRefs([{ kind: 'file', id: entry.id }], `"${displayName}"`)
+                      requestDeleteRefs([{ kind: 'file', id: entry.id }], `"${displayName}"`)
                     }
                     aria-label="Remove"
                     className="p-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-zinc-400 hover:text-red-300 cursor-pointer"
@@ -1139,6 +1186,50 @@ export function YourFilesManager({
                   {transferModal.mode === 'move' ? 'Move Here' : 'Copy Here'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal (Folder / File / Multi-select) */}
+      {deleteConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !busy && setDeleteConfirm(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-950 p-5 space-y-4 shadow-2xl"
+          >
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-red-400 shrink-0" />
+                Delete {deleteConfirm.label}?
+              </h3>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                {deleteConfirm.isFolder
+                  ? 'This removes the folder and its file links inside Your Files. Your public uploads on StreamVault stay safe.'
+                  : 'This removes the file entry from Your Files. Your public upload on StreamVault stays safe unless deleted from Public Uploads.'}
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setDeleteConfirm(null)}
+                className="min-h-9.5 px-4 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void confirmDeleteRefs()}
+                className="min-h-9.5 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Delete
+              </button>
             </div>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Cloud,
@@ -9,8 +9,10 @@ import {
   Film,
   HardDrive,
   Info,
+  Layers,
   Loader2,
   Magnet,
+  Pencil,
   Play,
   Plus,
   ShieldCheck,
@@ -48,6 +50,7 @@ import type {
   ContentType,
   PrintType,
   SeriesEpisode,
+  SeriesSeason,
   StreamQuality,
   TelegramVaultVideoItem,
 } from '../types/streamvault';
@@ -78,6 +81,22 @@ function extractUrlLangSignature(url: string): string {
   return tokens.filter((t) => lower.includes(t)).join(',');
 }
 
+function makeDefaultSeason(seasonNumber = 1): SeriesSeason {
+  return {
+    seasonNumber,
+    title: `Season ${seasonNumber}`,
+    episodes: [
+      {
+        id: `s${seasonNumber}-e1`,
+        episodeNumber: 1,
+        title: 'Episode 1',
+        duration: '45m',
+        streamUrl: '',
+      },
+    ],
+  };
+}
+
 interface MyStoragePageProps {
   onNavigate: (path: string) => void;
 }
@@ -91,22 +110,27 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     toggleStorageItem,
     applyStorageItemIds,
     removePrivateStorageItem,
+    syncPrivateStorageItem,
   } = useAuth();
-  const { items, fetchAutoMetadata, publishUserContent, deleteUserUpload } = useCatalog();
+  const { items, fetchAutoMetadata, publishUserContent, updateUserUpload, deleteUserUpload } = useCatalog();
   const { prefetchProbe, requestPlay, triggerVlcUri, downloadContent } = usePlayback();
 
+  const formSectionRef = useRef<HTMLElement | null>(null);
+  const [editingUploadId, setEditingUploadId] = useState<string | null>(null);
   const [type, setType] = useState<ContentType>('movie');
   const [title, setTitle] = useState('');
   const [year, setYear] = useState<number>(new Date().getFullYear());
   const [streamUrl, setStreamUrl] = useState('');
-  const [seriesEpisodes, setSeriesEpisodes] = useState<Array<{ title: string; streamUrl: string }>>([
-    { title: 'Episode 1', streamUrl: '' },
-  ]);
+  const [seriesSeasons, setSeriesSeasons] = useState<SeriesSeason[]>([makeDefaultSeason(1)]);
+  const [activeSeasonIdx, setActiveSeasonIdx] = useState(0);
 
   const [showCustomize, setShowCustomize] = useState(false);
   const [customLanguage, setCustomLanguage] = useState('');
   const [customIndustry, setCustomIndustry] = useState('');
   const [customGenres, setCustomGenres] = useState<string[]>([]);
+  const [customDescription, setCustomDescription] = useState('');
+  const [customImdb, setCustomImdb] = useState('');
+  const [customDuration, setCustomDuration] = useState('');
   const [qualityChoice, setQualityChoice] = useState<'auto' | StreamQuality>('auto');
   const [printChoice, setPrintChoice] = useState<'auto' | PrintType>('auto');
   const [urlDetectedPrint, setUrlDetectedPrint] = useState<'HD' | 'HQ' | 'unknown'>('unknown');
@@ -115,7 +139,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [sourceMagnet, setSourceMagnet] = useState<string | undefined>(undefined);
   const [torrentNotice, setTorrentNotice] = useState<TorrentResolveNotice | null>(null);
   const [tgVaultOpen, setTgVaultOpen] = useState(false);
-  const [tgVaultTarget, setTgVaultTarget] = useState<'movie' | number>('movie');
+  const [tgVaultTarget, setTgVaultTarget] = useState<'movie' | { seasonIdx: number; epIdx: number }>('movie');
   const [tgVaultFilter, setTgVaultFilter] = useState('');
   const [tgVaultLoading, setTgVaultLoading] = useState(false);
   const [tgVaultVideos, setTgVaultVideos] = useState<EnrichedVaultVideo[]>([]);
@@ -126,13 +150,23 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [fetchingMeta, setFetchingMeta] = useState(false);
   const [uploadingThumb, setUploadingThumb] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [deleteUploadConfirm, setDeleteUploadConfirm] = useState<ContentItem | null>(null);
+  const [deletingUpload, setDeletingUpload] = useState(false);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [libraryTab, setLibraryTab] = useState<'files' | 'all' | 'uploads' | 'saved'>('files');
+
+  const safeSeasonIdx = Math.min(activeSeasonIdx, Math.max(0, seriesSeasons.length - 1));
+  const currentSeason = seriesSeasons[safeSeasonIdx] ?? seriesSeasons[0];
 
   const currentQueryKey = `${type}::${title.trim().toLowerCase()}::${year}`;
   const isAutoPreviewFresh = Boolean(autoPreview && autoPreviewKey === currentQueryKey);
   const effectiveStreamUrl =
-    type === 'series' ? seriesEpisodes[0]?.streamUrl?.trim() || streamUrl.trim() : streamUrl.trim();
+    type === 'series'
+      ? seriesSeasons
+          .flatMap((s) => s.episodes)
+          .find((ep) => ep.streamUrl.trim().length > 0)
+          ?.streamUrl.trim() || streamUrl.trim()
+      : streamUrl.trim();
   const urlLangSignature = useMemo(
     () => extractUrlLangSignature(effectiveStreamUrl),
     [effectiveStreamUrl],
@@ -147,11 +181,12 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     return (
       items.find(
         (item) =>
-          normalizeDuplicateKey(item.title, item.year) === key ||
-          (cleanUrl.length > 10 && item.streamUrl.trim() === cleanUrl),
+          item.id !== editingUploadId &&
+          (normalizeDuplicateKey(item.title, item.year) === key ||
+            (cleanUrl.length > 10 && item.streamUrl.trim() === cleanUrl)),
       ) ?? null
     );
-  }, [items, streamUrl, title, year]);
+  }, [editingUploadId, items, streamUrl, title, year]);
 
   const combinedUserItems = useMemo(() => {
     const map = new Map<string, ContentItem>();
@@ -474,12 +509,20 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     }
   };
 
-  const openTelegramVaultPicker = async (target: 'movie' | number = 'movie') => {
+  const openTelegramVaultPicker = async (
+    target: 'movie' | { seasonIdx: number; epIdx: number } = 'movie',
+  ) => {
     if (!user) {
       openAuthModal('user');
       return;
     }
-    const isSameTargetOpen = tgVaultOpen && tgVaultTarget === target;
+    const isSameTargetOpen =
+      tgVaultOpen &&
+      ((target === 'movie' && tgVaultTarget === 'movie') ||
+        (typeof target === 'object' &&
+          typeof tgVaultTarget === 'object' &&
+          target.seasonIdx === tgVaultTarget.seasonIdx &&
+          target.epIdx === tgVaultTarget.epIdx));
     if (isSameTargetOpen) {
       setTgVaultOpen(false);
       return;
@@ -490,20 +533,27 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   };
 
   const handleSelectTelegramVideo = (v: EnrichedVaultVideo) => {
-    if (typeof tgVaultTarget === 'number') {
-      const targetIdx = tgVaultTarget;
-      setSeriesEpisodes((prev) =>
-        prev.map((row, idx) =>
-          idx === targetIdx
+    if (typeof tgVaultTarget === 'object') {
+      const { seasonIdx, epIdx } = tgVaultTarget;
+      setSeriesSeasons((prev) =>
+        prev.map((season, sIdx) =>
+          sIdx === seasonIdx
             ? {
-                ...row,
-                streamUrl: v.streamUrl,
-                title:
-                  row.title === `Episode ${idx + 1}` && v.suggestedTitle
-                    ? `${v.suggestedTitle} · Ep ${idx + 1}`
-                    : row.title,
+                ...season,
+                episodes: season.episodes.map((row, idx) =>
+                  idx === epIdx
+                    ? {
+                        ...row,
+                        streamUrl: v.streamUrl,
+                        title:
+                          row.title === `Episode ${idx + 1}` && v.suggestedTitle
+                            ? `${v.suggestedTitle} · Ep ${idx + 1}`
+                            : row.title,
+                      }
+                    : row,
+                ),
               }
-            : row,
+            : season,
         ),
       );
     } else {
@@ -543,7 +593,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
         <span className="text-xs font-semibold text-sky-200 inline-flex items-center gap-1.5">
           <Cloud className="w-3.5 h-3.5 text-sky-400" />
           Telegram Vault Channel Videos ($0 Serverless Streaming)
-          {typeof tgVaultTarget === 'number' ? ` · Episode ${tgVaultTarget + 1}` : ''}
+          {typeof tgVaultTarget === 'object'
+            ? ` · S${seriesSeasons[tgVaultTarget.seasonIdx]?.seasonNumber ?? tgVaultTarget.seasonIdx + 1} Episode ${tgVaultTarget.epIdx + 1}`
+            : ''}
         </span>
         <div className="flex items-center gap-2">
           <button
@@ -836,18 +888,42 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
     const activePreview = isAutoPreviewFresh ? autoPreview : null;
 
-    const builtEpisodes: SeriesEpisode[] | undefined =
+    const builtSeasons: SeriesSeason[] | undefined =
       type === 'series'
-        ? seriesEpisodes
-            .filter((ep) => ep.streamUrl.trim().length > 0)
-            .map((ep, idx) => ({
-              id: `s1-e${idx + 1}`,
-              episodeNumber: idx + 1,
-              title: ep.title.trim() || `Episode ${idx + 1}`,
-              duration: activePreview?.duration || '45m',
-              streamUrl: ep.streamUrl.trim(),
-            }))
+        ? seriesSeasons
+            .map((season, sIdx) => {
+              const seasonNum =
+                Number.isInteger(season.seasonNumber) && season.seasonNumber >= 1
+                  ? Math.min(50, season.seasonNumber)
+                  : sIdx + 1;
+              const validEpisodes: SeriesEpisode[] = season.episodes
+                .filter((ep) => ep.streamUrl.trim().length > 0)
+                .map((ep, idx) => ({
+                  id: `s${seasonNum}-e${idx + 1}`,
+                  episodeNumber: idx + 1,
+                  title: ep.title.trim() || `Episode ${idx + 1}`,
+                  duration: ep.duration?.trim() || activePreview?.duration || '45m',
+                  streamUrl: ep.streamUrl.trim(),
+                }));
+              if (validEpisodes.length === 0) return null;
+              return {
+                seasonNumber: seasonNum,
+                title: season.title.trim() || `Season ${seasonNum}`,
+                episodes: validEpisodes,
+              };
+            })
+            .filter((s): s is SeriesSeason => s !== null)
         : undefined;
+
+    if (type === 'series' && (!builtSeasons || builtSeasons.length === 0)) {
+      toast.error('Add at least one Season and Episode with a valid Stream URL.');
+      return;
+    }
+
+    const effectivePrimaryUrl =
+      type === 'series'
+        ? builtSeasons?.[0]?.episodes[0]?.streamUrl || primaryUrl
+        : primaryUrl;
 
     const resolvedThumbToSend =
       thumbnailChoiceMode === 'none'
@@ -858,60 +934,19 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
             ? activePreview.thumbnailUrl
             : undefined;
 
-    setPublishing(true);
-    try {
-      const effectiveQuality =
-        qualityChoice === 'auto'
-          ? activePreview?.quality || undefined
-          : qualityChoice;
-      const effectiveIndustry = customIndustry.trim() || activePreview?.industry;
-      const effectiveGenres =
-        customGenres.length > 0 ? customGenres : activePreview?.genre;
-      const effectiveCollections = activePreview?.collections;
-      const res = await publishUserContent({
-        title: title.trim(),
-        type,
-        year,
-        streamUrl: primaryUrl,
-        ...(activeFolderId ? { folderId: activeFolderId } : {}),
-        ...(customLanguage.trim() ? { language: customLanguage.trim() } : {}),
-        ...(effectiveQuality ? { quality: effectiveQuality } : {}),
-        printType: effectivePrintType,
-        ...(detectedSizeBytes || activePreview?.sizeBytes
-          ? { sizeBytes: detectedSizeBytes || activePreview?.sizeBytes }
-          : {}),
-        ...(sourceMagnet ? { sourceMagnet } : {}),
-        ...(resolvedThumbToSend !== undefined ? { thumbnailUrl: resolvedThumbToSend } : {}),
-        ...(activePreview?.description ? { description: activePreview.description } : {}),
-        ...(effectiveGenres && effectiveGenres.length > 0 ? { genre: effectiveGenres } : {}),
-        ...(activePreview?.imdb ? { imdb: activePreview.imdb } : {}),
-        ...(activePreview?.duration ? { duration: activePreview.duration } : {}),
-        ...(effectiveIndustry ? { industry: effectiveIndustry } : {}),
-        ...(effectiveCollections && effectiveCollections.length > 0
-          ? { collections: effectiveCollections }
-          : {}),
-        ...(builtEpisodes && builtEpisodes.length > 0
-          ? {
-              seasons: [
-                {
-                  seasonNumber: 1,
-                  title: 'Season 1',
-                  episodes: builtEpisodes,
-                },
-              ],
-            }
-          : {}),
-      });
-
-      applyStorageItemIds(res.storageItemIds, res.fileSystem, res.item);
-      toast.success(res.message);
-
+    const resetPublishForm = () => {
+      setEditingUploadId(null);
       setTitle('');
+      setYear(new Date().getFullYear());
       setStreamUrl('');
-      setSeriesEpisodes([{ title: 'Episode 1', streamUrl: '' }]);
+      setSeriesSeasons([makeDefaultSeason(1)]);
+      setActiveSeasonIdx(0);
       setCustomLanguage('');
       setCustomIndustry('');
       setCustomGenres([]);
+      setCustomDescription('');
+      setCustomImdb('');
+      setCustomDuration('');
       setQualityChoice('auto');
       setPrintChoice('auto');
       setUrlDetectedPrint('unknown');
@@ -924,11 +959,173 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setAutoPreview(null);
       setAutoPreviewKey('');
       setShowCustomize(false);
+    };
+
+    const parsedImdbNum = customImdb.trim() ? Number(customImdb.trim()) : NaN;
+    const effectiveImdb =
+      Number.isFinite(parsedImdbNum) && parsedImdbNum >= 1 && parsedImdbNum <= 10
+        ? parsedImdbNum
+        : activePreview?.imdb;
+    const effectiveDescription =
+      customDescription.trim() || activePreview?.description;
+    const effectiveDuration =
+      customDuration.trim() ||
+      (builtSeasons && builtSeasons.length > 0
+        ? summarizeSeriesDuration(builtSeasons)
+        : activePreview?.duration);
+
+    setPublishing(true);
+    try {
+      const effectiveQuality =
+        qualityChoice === 'auto'
+          ? activePreview?.quality || undefined
+          : qualityChoice;
+      const effectiveIndustry = customIndustry.trim() || activePreview?.industry;
+      const effectiveGenres =
+        customGenres.length > 0 ? customGenres : activePreview?.genre;
+      const effectiveCollections = activePreview?.collections;
+      const publishPayload = {
+        title: title.trim(),
+        type,
+        year,
+        streamUrl: effectivePrimaryUrl,
+        ...(!editingUploadId && activeFolderId ? { folderId: activeFolderId } : {}),
+        ...(customLanguage.trim() ? { language: customLanguage.trim() } : {}),
+        ...(effectiveQuality ? { quality: effectiveQuality } : {}),
+        printType: effectivePrintType,
+        ...(detectedSizeBytes || activePreview?.sizeBytes
+          ? { sizeBytes: detectedSizeBytes || activePreview?.sizeBytes }
+          : {}),
+        ...(sourceMagnet ? { sourceMagnet } : {}),
+        ...(resolvedThumbToSend !== undefined ? { thumbnailUrl: resolvedThumbToSend } : {}),
+        ...(effectiveDescription ? { description: effectiveDescription } : {}),
+        ...(effectiveGenres && effectiveGenres.length > 0 ? { genre: effectiveGenres } : {}),
+        ...(effectiveImdb ? { imdb: effectiveImdb } : {}),
+        ...(effectiveDuration ? { duration: effectiveDuration } : {}),
+        ...(effectiveIndustry ? { industry: effectiveIndustry } : {}),
+        ...(effectiveCollections && effectiveCollections.length > 0
+          ? { collections: effectiveCollections }
+          : {}),
+        ...(builtSeasons && builtSeasons.length > 0 ? { seasons: builtSeasons } : {}),
+      };
+
+      if (editingUploadId) {
+        const res = await updateUserUpload(editingUploadId, publishPayload);
+        syncPrivateStorageItem(res.item);
+        toast.success(res.message);
+        resetPublishForm();
+      } else {
+        const res = await publishUserContent(publishPayload);
+        applyStorageItemIds(res.storageItemIds, res.fileSystem, res.item);
+        toast.success(res.message);
+        resetPublishForm();
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Unable to publish to My Storage.');
+      toast.error(err instanceof Error ? err.message : 'Unable to save to My Storage.');
     } finally {
       setPublishing(false);
     }
+  };
+
+  const startEditingUpload = (item: ContentItem) => {
+    setEditingUploadId(item.id);
+    setType(item.type);
+    setTitle(item.title);
+    setYear(item.year);
+    setStreamUrl(item.streamUrl);
+    if (item.type === 'series') {
+      const clonedSeasons: SeriesSeason[] =
+        item.seasons && item.seasons.length > 0
+          ? item.seasons.map((s, sIdx) => ({
+              seasonNumber: s.seasonNumber || sIdx + 1,
+              title: s.title || `Season ${s.seasonNumber || sIdx + 1}`,
+              episodes:
+                s.episodes.length > 0
+                  ? s.episodes.map((ep, eIdx) => ({
+                      id: ep.id || `s${s.seasonNumber || sIdx + 1}-e${eIdx + 1}`,
+                      episodeNumber: ep.episodeNumber || eIdx + 1,
+                      title: ep.title || `Episode ${eIdx + 1}`,
+                      duration: ep.duration || item.duration || '45m',
+                      streamUrl: ep.streamUrl || '',
+                    }))
+                  : [
+                      {
+                        id: `s${s.seasonNumber || sIdx + 1}-e1`,
+                        episodeNumber: 1,
+                        title: 'Episode 1',
+                        duration: item.duration || '45m',
+                        streamUrl: item.streamUrl || '',
+                      },
+                    ],
+            }))
+          : [
+              {
+                seasonNumber: 1,
+                title: 'Season 1',
+                episodes: [
+                  {
+                    id: 's1-e1',
+                    episodeNumber: 1,
+                    title: 'Episode 1',
+                    duration: item.duration || '45m',
+                    streamUrl: item.streamUrl || '',
+                  },
+                ],
+              },
+            ];
+      setSeriesSeasons(clonedSeasons);
+      setActiveSeasonIdx(0);
+    } else {
+      setSeriesSeasons([makeDefaultSeason(1)]);
+      setActiveSeasonIdx(0);
+    }
+    setCustomLanguage(item.language || '');
+    setCustomIndustry(item.industry || '');
+    setCustomGenres(item.genre || []);
+    setCustomDescription(item.description || '');
+    setCustomImdb(item.imdb ? String(item.imdb) : '');
+    setCustomDuration(item.duration || '');
+    setQualityChoice(item.quality || 'auto');
+    setPrintChoice(item.printType || 'auto');
+    setUrlDetectedPrint(item.printType || 'unknown');
+    setPrintVerifyHighlight(false);
+    setDetectedSizeBytes(item.sizeBytes);
+    setSourceMagnet(item.sourceMagnet);
+    setTorrentNotice(null);
+    setCustomThumbnailUrl(item.thumbnailUrl || '');
+    setThumbnailChoiceMode(item.thumbnailUrl ? 'custom' : 'none');
+    setAutoPreview(null);
+    setAutoPreviewKey('');
+    setShowCustomize(true);
+    formSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    toast.info(`Editing "${item.title}" — update any details and click Save Changes.`);
+  };
+
+  const cancelEditingUpload = () => {
+    setEditingUploadId(null);
+    setTitle('');
+    setYear(new Date().getFullYear());
+    setStreamUrl('');
+    setSeriesSeasons([makeDefaultSeason(1)]);
+    setActiveSeasonIdx(0);
+    setCustomLanguage('');
+    setCustomIndustry('');
+    setCustomGenres([]);
+    setCustomDescription('');
+    setCustomImdb('');
+    setCustomDuration('');
+    setQualityChoice('auto');
+    setPrintChoice('auto');
+    setUrlDetectedPrint('unknown');
+    setPrintVerifyHighlight(false);
+    setDetectedSizeBytes(undefined);
+    setSourceMagnet(undefined);
+    setTorrentNotice(null);
+    setCustomThumbnailUrl('');
+    setThumbnailChoiceMode('auto');
+    setAutoPreview(null);
+    setAutoPreviewKey('');
+    setShowCustomize(false);
   };
 
   const playCatalogItem = (item: ContentItem) => {
@@ -1066,12 +1263,36 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       </section>
 
       {/* Quick Publish Form (Title + Release Year + Stream URL only!) */}
-      <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5 sm:p-7 space-y-5">
+      <section
+        ref={formSectionRef}
+        className={`rounded-2xl border p-5 sm:p-7 space-y-5 ${
+          editingUploadId
+            ? 'border-amber-500/50 bg-zinc-900/60 shadow-[0_0_0_1px_rgba(245,158,11,0.2)]'
+            : 'border-zinc-800 bg-zinc-900/40'
+        }`}
+      >
+        {editingUploadId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/25 px-3.5 py-2.5 text-xs">
+            <span className="text-amber-200 font-medium inline-flex items-center gap-1.5">
+              <Pencil className="w-3.5 h-3.5 text-amber-400" />
+              Editing Published Upload — modify Title, Year, URL, Seasons, Quality, Industry, Genres, Poster or Synopsis.
+            </span>
+            <button
+              type="button"
+              onClick={cancelEditingUpload}
+              className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 font-medium cursor-pointer"
+            >
+              Cancel Edit
+            </button>
+          </div>
+        )}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="font-display text-xl font-bold text-white flex items-center gap-2">
               <Database className="w-5 h-5 text-[#E50914]" />
-              Quick Upload to 15 PB My Storage &amp; Community
+              {editingUploadId
+                ? 'Edit Your Published Title'
+                : 'Quick Upload to 15 PB My Storage & Community'}
             </h2>
             <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
               Fill only the <span className="text-zinc-200 font-medium">Title</span>,{' '}
@@ -1366,7 +1587,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <div className="flex flex-wrap items-center gap-2 pt-0.5">
                       <button
                         type="button"
-                        onClick={() => void openTelegramVaultPicker(type === 'series' ? 0 : 'movie')}
+                        onClick={() =>
+                          void openTelegramVaultPicker(
+                            type === 'series' ? { seasonIdx: safeSeasonIdx, epIdx: 0 } : 'movie',
+                          )
+                        }
                         className="px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/45 text-sky-200 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Cloud className="w-3.5 h-3.5" />
@@ -1407,49 +1632,197 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
             </div>
           )}
 
-          {type === 'series' && (
-            <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-zinc-200">
-                  3. Series Episodes (Season 1)
+          {type === 'series' && currentSeason && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-[#E50914]" />
+                  3. Series Seasons &amp; Episodes ({seriesSeasons.length}{' '}
+                  {seriesSeasons.length === 1 ? 'Season' : 'Seasons'})
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
-                    setSeriesEpisodes((prev) => [
-                      ...prev,
-                      { title: `Episode ${prev.length + 1}`, streamUrl: '' },
-                    ])
-                  }
-                  className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
+                  onClick={() => {
+                    const nextNum = Math.min(
+                      50,
+                      Math.max(0, ...seriesSeasons.map((s) => s.seasonNumber)) + 1,
+                    );
+                    const nextList = [...seriesSeasons, makeDefaultSeason(nextNum)];
+                    setSeriesSeasons(nextList);
+                    setActiveSeasonIdx(nextList.length - 1);
+                  }}
+                  className="px-2.5 py-1 rounded-md bg-[#E50914]/15 hover:bg-[#E50914]/25 border border-[#E50914]/40 text-xs font-semibold text-red-200 inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add Episode
+                  Add Season
                 </button>
               </div>
+
+              {/* Season Tabs */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {seriesSeasons.map((season, sIdx) => {
+                  const active = sIdx === safeSeasonIdx;
+                  const filledEps = season.episodes.filter((ep) => ep.streamUrl.trim().length > 0).length;
+                  return (
+                    <button
+                      key={`${sIdx}-${season.seasonNumber}`}
+                      type="button"
+                      onClick={() => setActiveSeasonIdx(sIdx)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium border inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
+                          : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                      }`}
+                    >
+                      <span>Season {season.seasonNumber}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded ${
+                          active ? 'bg-black/25 text-white' : 'bg-zinc-950 text-zinc-400'
+                        }`}
+                      >
+                        {filledEps}/{season.episodes.length}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Active Season Controls */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end pt-1 border-t border-zinc-800/80">
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                    Season Number
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={currentSeason.seasonNumber}
+                    onChange={(e) => {
+                      const nextNum = Math.max(1, Math.min(50, Number(e.target.value) || 1));
+                      setSeriesSeasons((prev) =>
+                        prev.map((s, idx) =>
+                          idx === safeSeasonIdx
+                            ? {
+                                ...s,
+                                seasonNumber: nextNum,
+                                title:
+                                  /^Season \d+$/i.test(s.title.trim()) || !s.title.trim()
+                                    ? `Season ${nextNum}`
+                                    : s.title,
+                              }
+                            : s,
+                        ),
+                      );
+                    }}
+                    className="w-full px-3 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white font-mono-tabular"
+                  />
+                </div>
+                <div className="sm:col-span-5">
+                  <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                    Season Title
+                  </label>
+                  <input
+                    type="text"
+                    value={currentSeason.title}
+                    onChange={(e) =>
+                      setSeriesSeasons((prev) =>
+                        prev.map((s, idx) =>
+                          idx === safeSeasonIdx ? { ...s, title: e.target.value } : s,
+                        ),
+                      )
+                    }
+                    placeholder={`Season ${currentSeason.seasonNumber}`}
+                    className="w-full px-3 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                  />
+                </div>
+                <div className="sm:col-span-4 flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSeriesSeasons((prev) =>
+                        prev.map((s, idx) =>
+                          idx === safeSeasonIdx
+                            ? {
+                                ...s,
+                                episodes: [
+                                  ...s.episodes,
+                                  {
+                                    id: `s${s.seasonNumber}-e${s.episodes.length + 1}`,
+                                    episodeNumber: s.episodes.length + 1,
+                                    title: `Episode ${s.episodes.length + 1}`,
+                                    duration: customDuration.trim() || '45m',
+                                    streamUrl: '',
+                                  },
+                                ],
+                              }
+                            : s,
+                        ),
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Episode
+                  </button>
+                  {seriesSeasons.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSeriesSeasons((prev) => prev.filter((_, idx) => idx !== safeSeasonIdx));
+                        setActiveSeasonIdx((prev) => Math.max(0, prev - 1));
+                      }}
+                      title={`Remove Season ${currentSeason.seasonNumber}`}
+                      className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-red-950/60 border border-zinc-800 hover:border-red-800 text-xs text-zinc-400 hover:text-red-300 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Episodes for Active Season */}
               <div className="space-y-2">
-                {seriesEpisodes.map((ep, idx) => (
-                  <div key={idx} className="space-y-1.5">
+                {currentSeason.episodes.map((ep, epIdx) => (
+                  <div key={`${safeSeasonIdx}-${epIdx}`} className="space-y-1.5">
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                       <input
                         type="text"
                         value={ep.title}
                         onChange={(e) =>
-                          setSeriesEpisodes((prev) =>
-                            prev.map((row, i) => (i === idx ? { ...row, title: e.target.value } : row)),
+                          setSeriesSeasons((prev) =>
+                            prev.map((s, sIdx) =>
+                              sIdx === safeSeasonIdx
+                                ? {
+                                    ...s,
+                                    episodes: s.episodes.map((row, i) =>
+                                      i === epIdx ? { ...row, title: e.target.value } : row,
+                                    ),
+                                  }
+                                : s,
+                            ),
                           )
                         }
-                        placeholder={`Episode ${idx + 1}`}
+                        placeholder={`Episode ${epIdx + 1}`}
                         className="sm:col-span-4 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
                       />
                       <div className="sm:col-span-8 flex items-center gap-2">
                         <input
                           type="text"
-                          required
                           value={ep.streamUrl}
                           onChange={(e) =>
-                            setSeriesEpisodes((prev) =>
-                              prev.map((row, i) => (i === idx ? { ...row, streamUrl: e.target.value } : row)),
+                            setSeriesSeasons((prev) =>
+                              prev.map((s, sIdx) =>
+                                sIdx === safeSeasonIdx
+                                  ? {
+                                      ...s,
+                                      episodes: s.episodes.map((row, i) =>
+                                        i === epIdx ? { ...row, streamUrl: e.target.value } : row,
+                                      ),
+                                    }
+                                  : s,
+                              ),
                             )
                           }
                           placeholder="https://..., t.me/..., tg://msg/..., or pick Telegram Vault"
@@ -1457,16 +1830,43 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         />
                         <button
                           type="button"
-                          title={`Pick Episode ${idx + 1} from Telegram Vault`}
-                          onClick={() => void openTelegramVaultPicker(idx)}
+                          title={`Pick S${currentSeason.seasonNumber} Episode ${epIdx + 1} from Telegram Vault`}
+                          onClick={() =>
+                            void openTelegramVaultPicker({ seasonIdx: safeSeasonIdx, epIdx })
+                          }
                           className="min-h-8.5 px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-sky-300 inline-flex items-center gap-1 cursor-pointer shrink-0"
                         >
                           <Cloud className="w-3.5 h-3.5" />
                           <span className="hidden sm:inline">Vault</span>
                         </button>
+                        {currentSeason.episodes.length > 1 && (
+                          <button
+                            type="button"
+                            title={`Remove Episode ${epIdx + 1}`}
+                            onClick={() =>
+                              setSeriesSeasons((prev) =>
+                                prev.map((s, sIdx) =>
+                                  sIdx === safeSeasonIdx
+                                    ? {
+                                        ...s,
+                                        episodes: s.episodes.filter((_, i) => i !== epIdx),
+                                      }
+                                    : s,
+                                ),
+                              )
+                            }
+                            className="min-h-8.5 px-2 py-1.5 rounded-lg bg-zinc-900 hover:bg-red-950/60 border border-zinc-800 hover:border-red-800 text-zinc-400 hover:text-red-300 inline-flex items-center cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
-                    {tgVaultOpen && tgVaultTarget === idx && renderTelegramVaultDrawer()}
+                    {tgVaultOpen &&
+                      typeof tgVaultTarget === 'object' &&
+                      tgVaultTarget.seasonIdx === safeSeasonIdx &&
+                      tgVaultTarget.epIdx === epIdx &&
+                      renderTelegramVaultDrawer()}
                   </div>
                 ))}
               </div>
@@ -1799,6 +2199,51 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     </div>
                   </div>
                 </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-3 border-t border-zinc-900">
+                  <div className="md:col-span-7">
+                    <label htmlFor="user-desc-input" className="block text-xs font-medium text-zinc-300 mb-1">
+                      Synopsis / Description (Optional)
+                    </label>
+                    <textarea
+                      id="user-desc-input"
+                      rows={2}
+                      value={customDescription}
+                      onChange={(e) => setCustomDescription(e.target.value)}
+                      placeholder="Auto-filled plot summary (override if needed)..."
+                      className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white resize-none"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label htmlFor="user-imdb-input" className="block text-xs font-medium text-zinc-300 mb-1">
+                      IMDb (1-10)
+                    </label>
+                    <input
+                      id="user-imdb-input"
+                      type="number"
+                      step="0.1"
+                      min={1}
+                      max={10}
+                      value={customImdb}
+                      onChange={(e) => setCustomImdb(e.target.value)}
+                      placeholder="7.5"
+                      className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white font-mono-tabular"
+                    />
+                  </div>
+                  <div className="md:col-span-3">
+                    <label htmlFor="user-duration-input" className="block text-xs font-medium text-zinc-300 mb-1">
+                      Duration
+                    </label>
+                    <input
+                      id="user-duration-input"
+                      type="text"
+                      value={customDuration}
+                      onChange={(e) => setCustomDuration(e.target.value)}
+                      placeholder="2h 15m or 45m / ep"
+                      className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
+                    />
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -1807,22 +2252,37 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
             <p className="text-xs text-zinc-500">
               All community uploads appear in the <span className="text-zinc-300">Community Uploads</span> row for every viewer &amp; stay saved in your <span className="text-zinc-300">15 PB My Storage</span>.
             </p>
-            <button
-              type="submit"
-              disabled={publishing}
-              className="min-h-11 px-6 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
-            >
-              {publishing ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Cloud className="w-4 h-4" />
+            <div className="flex flex-wrap items-center gap-2.5">
+              {editingUploadId && (
+                <button
+                  type="button"
+                  onClick={cancelEditingUpload}
+                  className="min-h-11 px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-sm font-medium cursor-pointer transition-colors"
+                >
+                  Cancel
+                </button>
               )}
-              {publishing
-                ? 'Auto-filling & Saving...'
-                : user
-                  ? 'Publish to My Storage & Site'
-                  : 'Sign In & Publish Free'}
-            </button>
+              <button
+                type="submit"
+                disabled={publishing}
+                className="min-h-11 px-6 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
+              >
+                {publishing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : editingUploadId ? (
+                  <Check className="w-4 h-4" />
+                ) : (
+                  <Cloud className="w-4 h-4" />
+                )}
+                {publishing
+                  ? 'Saving Changes...'
+                  : editingUploadId
+                    ? 'Save Changes'
+                    : user
+                      ? 'Publish to My Storage & Site'
+                      : 'Sign In & Publish Free'}
+              </button>
+            </div>
           </div>
         </form>
       </section>
@@ -1870,6 +2330,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
             onFolderChange={setActiveFolderId}
             onPlayItem={playCatalogItem}
             onOpenWatchPage={(itemId) => onNavigate(`/watch/${itemId}`)}
+            currentUserUid={user.uid}
+            onEditUpload={startEditingUpload}
           />
         ) : displayedItems.length === 0 ? (
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-10 text-center space-y-2">
@@ -1985,23 +2447,26 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         <Check className="w-3.5 h-3.5" />
                       </button>
                       {isOwner && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              await deleteUserUpload(item.id);
-                              removePrivateStorageItem(item.id);
-                              toast.success(`Deleted "${item.title}"`);
-                            } catch (err) {
-                              toast.error(err instanceof Error ? err.message : 'Unable to delete');
-                            }
-                          }}
-                          title="Delete community upload"
-                          aria-label={`Delete upload ${item.title}`}
-                          className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-red-950/60 border border-zinc-800 hover:border-red-800 text-zinc-400 hover:text-red-300 text-xs inline-flex items-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => startEditingUpload(item)}
+                            title="Edit upload details"
+                            aria-label={`Edit upload ${item.title}`}
+                            className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 hover:border-amber-500/50 text-zinc-300 hover:text-amber-300 text-xs inline-flex items-center cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteUploadConfirm(item)}
+                            title="Delete community upload"
+                            aria-label={`Delete upload ${item.title}`}
+                            className="min-h-9 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-red-950/60 border border-zinc-800 hover:border-red-800 text-zinc-400 hover:text-red-300 text-xs inline-flex items-center cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -2011,6 +2476,64 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           </div>
         )}
       </section>
+
+      {deleteUploadConfirm && (
+        <div
+          className="fixed inset-0 z-110 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+          onClick={() => !deletingUpload && setDeleteUploadConfirm(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-5 sm:p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-500/15 border border-red-500/30 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5 text-red-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-base font-bold text-white">Delete {deleteUploadConfirm.title}?</h3>
+                <p className="text-xs text-zinc-400 mt-1">
+                  This will permanently remove &ldquo;{deleteUploadConfirm.title}&rdquo; ({deleteUploadConfirm.year}) from your My Storage and Community Uploads.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={deletingUpload}
+                onClick={() => setDeleteUploadConfirm(null)}
+                className="min-h-10 px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingUpload}
+                onClick={async () => {
+                  setDeletingUpload(true);
+                  try {
+                    await deleteUserUpload(deleteUploadConfirm.id);
+                    removePrivateStorageItem(deleteUploadConfirm.id);
+                    toast.success(`Deleted "${deleteUploadConfirm.title}"`);
+                    if (editingUploadId === deleteUploadConfirm.id) {
+                      cancelEditingUpload();
+                    }
+                    setDeleteUploadConfirm(null);
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : 'Unable to delete');
+                  } finally {
+                    setDeletingUpload(false);
+                  }
+                }}
+                className="min-h-10 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {deletingUpload && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

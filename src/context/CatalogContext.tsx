@@ -48,6 +48,10 @@ interface CatalogContextValue {
     language?: string,
   ) => Promise<AutoMetadataSuggestion>;
   publishUserContent: (input: UserPublishInput) => Promise<UserPublishResponse>;
+  updateUserUpload: (
+    id: string,
+    input: UserPublishInput,
+  ) => Promise<{ item: ContentItem; persistedToCloud: boolean; message: string }>;
   deleteUserUpload: (id: string) => Promise<void>;
 }
 
@@ -486,6 +490,69 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const updateUserUpload = useCallback(
+    async (
+      id: string,
+      input: UserPublishInput,
+    ): Promise<{ item: ContentItem; persistedToCloud: boolean; message: string }> => {
+      const err = validateUserPublishInput({
+        title: input.title,
+        type: input.type,
+        year: input.year,
+        streamUrl: input.streamUrl,
+        seasons: input.seasons,
+      });
+      if (err) throw new Error(err);
+
+      const res = await fetch(`/api/user/uploads/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify(input),
+      });
+      const data = (await res.json()) as {
+        item?: ContentItem;
+        persistedToCloud?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.item) {
+        throw new Error(data.error || 'Failed to update upload.');
+      }
+
+      const updated = data.item;
+      if (updated.privateOnly || updated.printType === 'HQ') {
+        recentWritesRef.current.delete(updated.id);
+        setServerItems((prev) => {
+          const next = prev.filter((i) => i.id !== updated.id);
+          writeCachedCatalog(next);
+          return next;
+        });
+      } else {
+        recentDeletesRef.current.delete(updated.id);
+        recentWritesRef.current.set(updated.id, { item: updated, at: Date.now() });
+        setServerItems((prev) => {
+          const exists = prev.some((i) => i.id === updated.id);
+          const next = exists
+            ? prev.map((i) => (i.id === updated.id ? updated : i))
+            : [updated, ...prev];
+          writeCachedCatalog(next);
+          return next;
+        });
+      }
+
+      return {
+        item: updated,
+        persistedToCloud: Boolean(data.persistedToCloud),
+        message: data.message || `Updated "${updated.title}"!`,
+      };
+    },
+    [],
+  );
+
   const deleteUserUpload = useCallback(async (id: string): Promise<void> => {
     const res = await fetch(`/api/user/uploads/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -524,6 +591,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
         toggleFeatured,
         fetchAutoMetadata,
         publishUserContent,
+        updateUserUpload,
         deleteUserUpload,
       }}
     >

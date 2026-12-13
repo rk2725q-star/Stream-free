@@ -1349,11 +1349,45 @@ class CatalogStore {
     await this.ensureSyncedBeforeWrite();
     const target = this.items.find((i) => i.id === id);
     if (!target) return 'not_found';
-    if (target.uploadSource !== 'community' || target.uploadedByUid !== uid) {
+    if (target.uploadedByUid !== uid) {
       return 'forbidden';
     }
     const ok = await this.remove(id);
     return ok ? 'removed' : 'not_found';
+  }
+
+  public async updateCommunityItem(
+    id: string,
+    uid: string,
+    payload: NonNullable<ReturnType<typeof validateServerContentPayload>['data']>,
+  ): Promise<{
+    status: 'updated' | 'forbidden' | 'not_found';
+    item?: ServerContentItem;
+    persistedToCloud?: boolean;
+  }> {
+    await this.ensureSyncedBeforeWrite();
+    const idx = this.items.findIndex((i) => i.id === id);
+    if (idx === -1) return { status: 'not_found' };
+    const current = this.items[idx];
+    if (current.uploadedByUid !== uid) {
+      return { status: 'forbidden' };
+    }
+    const updated: ServerContentItem = {
+      ...current,
+      ...payload,
+      featured: current.featured,
+      updatedAtMs: Date.now(),
+    };
+    this.items[idx] = updated;
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    const persistedToCloud = await this.pushToTelegramNow();
+    if (this.isTelegramEnabled() && !persistedToCloud) {
+      throw new Error(this.lastTelegramError || 'Failed to save edited upload to Telegram storage.');
+    }
+    return { status: 'updated', item: updated, persistedToCloud };
   }
 
   public async recordDeadReportAndMaybePromote(params: {
@@ -2579,6 +2613,11 @@ export async function createStreamVaultApp(): Promise<Express> {
       resolvedSizeBytes = probedQuality.sizeBytes;
     }
 
+    const seriesDurationSummary =
+      rawType === 'series' && normalizedSeasons
+        ? `${normalizedSeasons.length} ${normalizedSeasons.length === 1 ? 'Season' : 'Seasons'} · ${normalizedSeasons.reduce((sum, s) => sum + (s.episodes?.length || 0), 0)} Eps`
+        : undefined;
+
     const validated = validateServerContentPayload(
       {
         title: rawTitle,
@@ -2591,7 +2630,9 @@ export async function createStreamVaultApp(): Promise<Express> {
         duration:
           typeof body.duration === 'string' && body.duration.trim()
             ? body.duration.trim()
-            : autoMeta?.duration || (rawType === 'series' ? '1 Season · 1 Ep' : '2h 05m'),
+            : rawType === 'series'
+              ? seriesDurationSummary || '1 Season · 1 Ep'
+              : autoMeta?.duration || '2h 05m',
         genre:
           Array.isArray(body.genre) && body.genre.length > 0
             ? body.genre
@@ -2776,6 +2817,191 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
     await handleThumbnailUploadRequest(req, res);
+  });
+
+  app.put('/api/user/uploads/:id', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required to edit your upload.' });
+      return;
+    }
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+
+    await catalogStore.ensureFresh();
+    let existing = catalogStore.getById(id);
+    if (!existing) {
+      await catalogStore.syncFromTelegram();
+      existing = catalogStore.getById(id);
+    }
+    if (!existing) {
+      res.status(404).json({ error: 'Upload not found.' });
+      return;
+    }
+    if (existing.uploadedByUid !== user.uid) {
+      res.status(403).json({ error: 'You can only edit your own uploaded titles.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawTitle = typeof body.title === 'string' ? body.title.trim() : existing.title;
+    const rawType = body.type === 'series' ? 'series' : body.type === 'movie' ? 'movie' : existing.type;
+    const rawYear = body.year !== undefined ? Number(body.year) : existing.year;
+    let rawStreamUrl =
+      typeof body.streamUrl === 'string' && body.streamUrl.trim()
+        ? body.streamUrl.trim()
+        : existing.streamUrl;
+
+    let resolvedSizeBytes =
+      typeof body.sizeBytes === 'number' && body.sizeBytes > 0 ? body.sizeBytes : existing.sizeBytes;
+    let sourceMagnet =
+      typeof body.sourceMagnet === 'string' && isMagnetUri(body.sourceMagnet)
+        ? body.sourceMagnet.trim()
+        : existing.sourceMagnet;
+
+    const tgMsgId = extractTelegramStreamMessageId(rawStreamUrl);
+    if (tgMsgId) {
+      rawStreamUrl = `/api/tg/stream/${tgMsgId}`;
+      if (telegramStorage.isReady()) {
+        const tgMeta = await telegramStorage.inspectMediaById(tgMsgId).catch(() => null);
+        if (tgMeta?.totalBytes) resolvedSizeBytes = tgMeta.totalBytes;
+      }
+    } else if (isMagnetUri(rawStreamUrl)) {
+      sourceMagnet = rawStreamUrl;
+      const magParsed = parseMagnetUri(rawStreamUrl);
+      if (magParsed?.sizeBytes && !resolvedSizeBytes) resolvedSizeBytes = magParsed.sizeBytes;
+      const engineAttempt = await torrentEngine.resolveTorrentToStream({
+        magnetUri: rawStreamUrl,
+        targetName: magParsed?.name || rawTitle,
+        waitMs: 5500,
+      });
+      if (engineAttempt.status === 'ready' && engineAttempt.streamUrl) {
+        rawStreamUrl = engineAttempt.streamUrl;
+        if (engineAttempt.sizeBytes) resolvedSizeBytes = engineAttempt.sizeBytes;
+      }
+    }
+
+    const normalizedSeasons =
+      rawType === 'series'
+        ? Array.isArray(body.seasons) && body.seasons.length > 0
+          ? (body.seasons as ServerSeriesSeason[]).map((s) => ({
+              ...s,
+              episodes: Array.isArray(s.episodes)
+                ? s.episodes.map((ep) => ({
+                    ...ep,
+                    streamUrl:
+                      typeof ep.streamUrl === 'string'
+                        ? normalizeTelegramStreamUrl(ep.streamUrl)
+                        : ep.streamUrl,
+                  }))
+                : [],
+            }))
+          : existing.seasons
+        : undefined;
+
+    if (rawType === 'series' && normalizedSeasons && normalizedSeasons.length > 0) {
+      const firstEp = normalizedSeasons.flatMap((s) => s.episodes).find((ep) => ep.streamUrl?.trim());
+      if (firstEp?.streamUrl?.trim()) {
+        rawStreamUrl = normalizeTelegramStreamUrl(firstEp.streamUrl);
+      }
+    }
+
+    const seriesDurationSummary =
+      rawType === 'series' && normalizedSeasons
+        ? `${normalizedSeasons.length} ${normalizedSeasons.length === 1 ? 'Season' : 'Seasons'} · ${normalizedSeasons.reduce((sum, s) => sum + (s.episodes?.length || 0), 0)} Eps`
+        : undefined;
+
+    const bodyPrint =
+      typeof body.printType === 'string' && (body.printType === 'HD' || body.printType === 'HQ')
+        ? body.printType
+        : existing.printType;
+    const finalLanguage =
+      typeof body.language === 'string' && body.language.trim()
+        ? body.language.trim().slice(0, 80)
+        : existing.language;
+    const finalIndustry =
+      typeof body.industry === 'string' && body.industry.trim()
+        ? body.industry.trim().slice(0, 60)
+        : existing.industry;
+    const finalThumb =
+      Object.prototype.hasOwnProperty.call(body, 'thumbnailUrl')
+        ? typeof body.thumbnailUrl === 'string'
+          ? body.thumbnailUrl.trim()
+          : ''
+        : existing.thumbnailUrl;
+
+    const validated = validateServerContentPayload(
+      {
+        title: rawTitle,
+        type: rawType,
+        year: rawYear,
+        imdb:
+          typeof body.imdb === 'number' && !Number.isNaN(body.imdb)
+            ? body.imdb
+            : existing.imdb,
+        duration:
+          typeof body.duration === 'string' && body.duration.trim()
+            ? body.duration.trim()
+            : rawType === 'series'
+              ? seriesDurationSummary || existing.duration
+              : existing.duration,
+        genre:
+          Array.isArray(body.genre) && body.genre.length > 0
+            ? body.genre
+            : existing.genre,
+        language: finalLanguage,
+        industry: finalIndustry,
+        collections:
+          Array.isArray(body.collections)
+            ? body.collections
+            : existing.collections,
+        description:
+          typeof body.description === 'string' && body.description.trim()
+            ? body.description.trim()
+            : existing.description,
+        thumbnailUrl: finalThumb,
+        streamUrl: rawStreamUrl,
+        quality:
+          (typeof body.quality === 'string' && body.quality.trim().toUpperCase()) ||
+          existing.quality,
+        ...(bodyPrint ? { printType: bodyPrint, privateOnly: bodyPrint === 'HQ' } : {}),
+        ...(resolvedSizeBytes ? { sizeBytes: resolvedSizeBytes } : {}),
+        ...(sourceMagnet ? { sourceMagnet } : {}),
+        ...(normalizedSeasons ? { seasons: normalizedSeasons } : {}),
+        featured: existing.featured,
+      },
+      { allowEmptyThumbnail: true },
+    );
+
+    if (validated.error || !validated.data) {
+      res.status(400).json({ error: validated.error || 'Invalid edit data.' });
+      return;
+    }
+
+    try {
+      const result = await catalogStore.updateCommunityItem(id, user.uid, validated.data);
+      if (result.status === 'not_found' || !result.item) {
+        res.status(404).json({ error: 'Upload not found.' });
+        return;
+      }
+      if (result.status === 'forbidden') {
+        res.status(403).json({ error: 'You can only edit your own uploaded titles.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        item: result.item,
+        persistedToCloud: Boolean(result.persistedToCloud),
+        message: `Updated "${result.item.title}" successfully!`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to save edits to Telegram storage.',
+      });
+    }
   });
 
   app.delete('/api/user/uploads/:id', verifyCsrfOrigin, async (req: Request, res: Response) => {
