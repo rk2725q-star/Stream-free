@@ -316,24 +316,32 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
               </button>
 
               {platform === 'desktop' ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    downloadVlcPlaylistFile(
-                      resolved.directUrl,
-                      resolved.item.title,
-                      resolved.item.id,
-                      resolved.episode?.id,
-                      false,
-                      'xspf',
-                    );
-                    toast.success('VLC (.xspf) playlist ready — open with VLC Player!');
-                  }}
-                  className="min-h-13 px-4 py-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                >
-                  <ExternalLink className="w-4 h-4 text-amber-400" />
-                  Open in Laptop VLC (.xspf)
-                </button>
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      downloadVlcPlaylistFile(
+                        resolved.directUrl,
+                        resolved.item.title,
+                        resolved.item.id,
+                        resolved.episode?.id,
+                        false,
+                        'xspf',
+                      );
+                      toast.success('VLC (.xspf) playlist ready — open with VLC Player!');
+                    }}
+                    className="min-h-13 px-4 py-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  >
+                    <ExternalLink className="w-4 h-4 text-amber-400" />
+                    Open in Laptop VLC (.xspf)
+                  </button>
+                  <a
+                    href={`intent://${resolved.directUrl.replace(/^https?:\/\//i, '')}#Intent;scheme=${resolved.directUrl.startsWith('http://') ? 'http' : 'https'};action=android.intent.action.VIEW;type=video/*;package=org.videolan.vlc;end`}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-amber-300 text-center font-medium"
+                  >
+                    On Android TV? Launch TV VLC directly
+                  </a>
+                </div>
               ) : (
                 resolvedVlcInfo && (
                   <a
