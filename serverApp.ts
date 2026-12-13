@@ -3379,6 +3379,61 @@ export async function createStreamVaultApp(): Promise<Express> {
       .join('\n');
   }
 
+  // Direct VLC .m3u playlist generator for Laptop & Android TV browsers
+  app.get('/api/vlc/playlist/:id', async (req: Request, res: Response) => {
+    const rawId = (req.params.id || '').replace(/\.m3u8?$/i, '');
+    if (!rawId || !/^[a-zA-Z0-9_-]{1,128}$/.test(rawId)) {
+      res.status(400).send('Invalid content ID.');
+      return;
+    }
+    const epId =
+      typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
+        ? req.query.ep
+        : undefined;
+    const useProxy = req.query.proxy === '1';
+
+    await catalogStore.ensureFresh();
+    let item = catalogStore.getById(rawId);
+    if (!item) {
+      await catalogStore.syncFromTelegram();
+      item = catalogStore.getById(rawId);
+    }
+    const streamUrl = await resolveContentStreamUrl(rawId, epId);
+    if (!item || !streamUrl) {
+      res.status(404).send('Stream not found.');
+      return;
+    }
+
+    const originProto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+    const baseOrigin = `${originProto}://${String(host).split(',')[0].trim()}`;
+    const epSuffix = epId ? `?ep=${encodeURIComponent(epId)}` : '';
+    const targetPlayUrl = useProxy
+      ? `${baseOrigin}/api/stream-proxy/${encodeURIComponent(rawId)}${epSuffix}`
+      : streamUrl;
+
+    const activeEp = epId
+      ? item.seasons?.flatMap((s) => s.episodes).find((e) => e.id === epId)
+      : undefined;
+    const displayTitle = (
+      activeEp ? `${item.title} - Ep ${activeEp.episodeNumber}` : item.title
+    )
+      .replace(/[\r\n]+/g, ' ')
+      .trim();
+    const safeSlug =
+      displayTitle
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60) || 'streamvault';
+
+    const m3uContent = `#EXTM3U\n#EXTINF:-1,${displayTitle}\n${targetPlayUrl}\n`;
+    res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.m3u"`);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.send(m3uContent);
+  });
+
   app.get('/api/stream-probe/:id', async (req: Request, res: Response) => {
     const id = req.params.id;
     if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {

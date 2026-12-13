@@ -395,7 +395,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
             <button
               type="button"
               onClick={() => startBrowserLandscape(content, activeEpisode)}
-              className="w-full min-h-11.5 py-3 px-4 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full min-h-11.5 py-3 px-4 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
             >
               <Play className="w-4 h-4 fill-white" />
               {activeEpisode
@@ -409,7 +409,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               <button
                 type="button"
                 onClick={() => handleOpenVlc(activeEpisode)}
-                className="col-span-2 min-h-11 py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="col-span-2 min-h-11 py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
                 <ExternalLink className="w-4 h-4" />
                 {probingStream && !effectiveProbe
@@ -422,7 +422,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 type="button"
                 onClick={() => void handleCopyStreamUrl()}
                 aria-label="Copy stream URL"
-                className="min-h-11 py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                className="min-h-11 py-2.5 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
               >
                 <Copy className="w-3.5 h-3.5" />
                 Copy

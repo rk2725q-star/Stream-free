@@ -32,8 +32,43 @@ export function normalizeAbsoluteStreamUrl(targetUrl: string): string {
 function isLikelyDirectMediaUrl(url: string): boolean {
   return (
     /\.(mp4|mkv|m4v|webm|mov|avi|ts|m2ts|flv|m3u8|aac|mp3)(\?|$)/i.test(url) ||
-    /\/(ff_get|get_file|stream|dl|download)\//i.test(url)
+    /\/(ff_get|get_file|stream|stream-proxy|dl|download)\//i.test(url)
   );
+}
+
+export type VlcTargetPlatform = 'android_tv' | 'android' | 'ios' | 'desktop';
+
+export function detectVlcPlatform(): VlcTargetPlatform {
+  if (typeof navigator === 'undefined') return 'desktop';
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+  const isTvUa = /(Android TV|GoogleTV|BRAVIA|AFT[A-Z0-9]|MIBOX|SHIELD|TV Bro|BrowseHere|Odin|SMART-TV|SmartTV)/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+  const hasCoarseTouch =
+    typeof window !== 'undefined' && navigator.maxTouchPoints > 0;
+  if (isTvUa || (isAndroid && (!/Mobile/i.test(ua) && !hasCoarseTouch))) {
+    return 'android_tv';
+  }
+  if (isAndroid) return 'android';
+  return 'desktop';
+}
+
+export function buildServerPlaylistUrl(contentId?: string, episodeId?: string, useProxy = false): string | null {
+  if (!contentId) return null;
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const qs = new URLSearchParams();
+  if (episodeId) qs.set('ep', episodeId);
+  if (useProxy) qs.set('proxy', '1');
+  const query = qs.toString();
+  return `${origin}/api/vlc/playlist/${encodeURIComponent(contentId)}.m3u${query ? `?${query}` : ''}`;
+}
+
+function resolveVlcMimeType(cleanUrl: string): string {
+  if (/\.m3u8(\?|$)/i.test(cleanUrl)) return 'application/x-mpegURL';
+  if (/\.mkv(\?|$)/i.test(cleanUrl)) return 'video/x-matroska';
+  if (/\.(mp4|m4v)(\?|$)/i.test(cleanUrl)) return 'video/mp4';
+  if (/\.webm(\?|$)/i.test(cleanUrl)) return 'video/webm';
+  return 'video/*';
 }
 
 export function buildVlcLaunchUri(
@@ -42,35 +77,32 @@ export function buildVlcLaunchUri(
 ): {
   uri: string;
   altUri: string;
-  platform: 'android' | 'ios' | 'desktop';
+  chooserUri?: string;
+  platform: VlcTargetPlatform;
   platformLabel: string;
   cleanUrl: string;
 } {
   const cleanUrl = normalizeAbsoluteStreamUrl(targetUrl);
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-  const isAndroid = /Android/i.test(ua);
-  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const platform = detectVlcPlatform();
 
-  if (isAndroid) {
+  if (platform === 'android' || platform === 'android_tv') {
     const parsed = new URL(cleanUrl);
     const scheme = parsed.protocol.replace(':', '');
     const withoutScheme = cleanUrl.replace(/^https?:\/\//i, '');
-    const isHls = /\.m3u8(\?|$)/i.test(cleanUrl);
-    const mimeType = isHls ? 'application/x-mpegURL' : 'video/*';
+    const mimeType = resolveVlcMimeType(cleanUrl);
     const safeTitle = encodeURIComponent(title.replace(/[\r\n]+/g, ' ').trim() || 'StreamVault');
-    const fallbackUrl = encodeURIComponent(
-      'https://play.google.com/store/apps/details?id=org.videolan.vlc',
-    );
+    // Omit S.browser_fallback_url so Android/Android TV browsers never hijack the tab to Play Store
     return {
-      uri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mimeType};package=org.videolan.vlc;S.title=${safeTitle};S.browser_fallback_url=${fallbackUrl};end`,
+      uri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mimeType};package=org.videolan.vlc;S.title=${safeTitle};end`,
+      chooserUri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mimeType};S.title=${safeTitle};end`,
       altUri: `vlc://${cleanUrl}`,
-      platform: 'android',
-      platformLabel: 'VLC for Android',
+      platform,
+      platformLabel: platform === 'android_tv' ? 'VLC for Android TV' : 'VLC for Android',
       cleanUrl,
     };
   }
 
-  if (isIos) {
+  if (platform === 'ios') {
     return {
       uri: `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(cleanUrl)}`,
       altUri: `vlc://${cleanUrl}`,
@@ -84,12 +116,29 @@ export function buildVlcLaunchUri(
     uri: `vlc://${cleanUrl}`,
     altUri: cleanUrl,
     platform: 'desktop',
-    platformLabel: 'VLC Media Player',
+    platformLabel: 'VLC Media Player (Laptop / Desktop)',
     cleanUrl,
   };
 }
 
-export function downloadVlcPlaylistFile(streamUrl: string, title = 'StreamVault'): void {
+export function downloadVlcPlaylistFile(
+  streamUrl: string,
+  title = 'StreamVault',
+  contentId?: string,
+  episodeId?: string,
+  useProxy = false,
+): void {
+  const serverPlaylistUrl = buildServerPlaylistUrl(contentId, episodeId, useProxy);
+  if (serverPlaylistUrl) {
+    const a = document.createElement('a');
+    a.href = serverPlaylistUrl;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return;
+  }
+
   const cleanUrl = normalizeAbsoluteStreamUrl(streamUrl);
   const safeTitle = title.replace(/[\r\n]+/g, ' ').trim() || 'StreamVault';
   const safeSlug =
@@ -165,8 +214,11 @@ interface ChoiceRequest {
 }
 
 interface PendingVlcPrompt {
+  contentId?: string;
+  episodeId?: string;
   title: string;
   directUrl: string;
+  proxyUrl?: string;
 }
 
 interface PlaybackContextValue {
@@ -295,57 +347,85 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
 
       void recordPlayView(content);
 
-      const triggerImmediateVlc = (rawUrl: string) => {
+      const triggerImmediateVlc = (rawUrl: string, resolvedProxyUrl?: string) => {
         const direct = normalizeAbsoluteStreamUrl(rawUrl);
         if (!/^https?:\/\//i.test(direct)) {
           toast.error('Invalid stream URL.');
           return;
         }
         const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
+        const promptPayload: PendingVlcPrompt = {
+          contentId: content.id,
+          episodeId: ep?.id,
+          title: displayTitle,
+          directUrl: cleanUrl,
+          proxyUrl: resolvedProxyUrl ? normalizeAbsoluteStreamUrl(resolvedProxyUrl) : undefined,
+        };
+
         if (platform === 'desktop') {
-          downloadVlcPlaylistFile(cleanUrl, displayTitle);
-          setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
-          toast.success('Downloaded .m3u file — open it with VLC, or copy URL into VLC (Ctrl+N).');
+          downloadVlcPlaylistFile(cleanUrl, displayTitle, content.id, ep?.id);
+          setPendingVlcPrompt(promptPayload);
+          toast.success('VLC playlist (.m3u) ready — open it or enable auto-open in Chrome/Edge!');
           return;
         }
+
         toast.info(`Opening ${displayTitle} in ${platformLabel}...`);
+        // On Android TV, always also keep launcher prompt open with D-Pad alternatives & raw stream
+        if (platform === 'android_tv') {
+          setPendingVlcPrompt(promptPayload);
+        } else {
+          window.setTimeout(() => {
+            if (document.visibilityState === 'visible') {
+              setPendingVlcPrompt(promptPayload);
+            }
+          }, 700);
+        }
         // Navigate synchronously while user click activation is still active
         window.location.href = uri;
-        window.setTimeout(() => {
-          if (document.visibilityState === 'visible') {
-            setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
-          }
-        }, 700);
       };
 
+      const epQuery = ep ? `?ep=${encodeURIComponent(ep.id)}` : '';
+      const defaultProxy = `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
       const cached = probeCacheRef.current.get(cacheKeyFor(content, ep));
       if (cached) {
-        triggerImmediateVlc(('directUrl' in cached && cached.directUrl) || fallbackUrl);
+        triggerImmediateVlc(
+          ('directUrl' in cached && cached.directUrl) || fallbackUrl,
+          ('proxyUrl' in cached && cached.proxyUrl) || defaultProxy,
+        );
         return;
       }
 
       if (isLikelyDirectMediaUrl(fallbackUrl)) {
-        triggerImmediateVlc(fallbackUrl);
+        triggerImmediateVlc(fallbackUrl, defaultProxy);
         return;
       }
 
       const data = await prefetchProbe(content, ep);
       const direct = normalizeAbsoluteStreamUrl(('directUrl' in data && data.directUrl) || fallbackUrl);
+      const resolvedProxy = ('proxyUrl' in data && data.proxyUrl) || defaultProxy;
       if (!/^https?:\/\//i.test(direct)) {
         toast.error('Invalid stream URL.');
         return;
       }
 
       const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
+      const promptPayload: PendingVlcPrompt = {
+        contentId: content.id,
+        episodeId: ep?.id,
+        title: displayTitle,
+        directUrl: cleanUrl,
+        proxyUrl: normalizeAbsoluteStreamUrl(resolvedProxy),
+      };
+
       if (platform === 'desktop') {
-        downloadVlcPlaylistFile(cleanUrl, displayTitle);
-        setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
-        toast.success('Downloaded .m3u file — open it with VLC, or copy URL into VLC (Ctrl+N).');
+        downloadVlcPlaylistFile(cleanUrl, displayTitle, content.id, ep?.id);
+        setPendingVlcPrompt(promptPayload);
+        toast.success('VLC playlist (.m3u) ready — click to open in VLC!');
         return;
       }
 
       toast.info(`Opening ${displayTitle} in ${platformLabel}...`);
-      setPendingVlcPrompt({ title: displayTitle, directUrl: cleanUrl });
+      setPendingVlcPrompt(promptPayload);
       window.location.href = uri;
     },
     [prefetchProbe, recordPlayView],
