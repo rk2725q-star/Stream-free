@@ -18,13 +18,16 @@ import QRCode from 'qrcode';
 import { toast } from 'sonner';
 import {
   buildServerPlaylistUrl,
+  buildShortTvStreamUrl,
   buildVlcLaunchUri,
   describeContentAudio,
   downloadVlcPlaylistFile,
+  downloadWindowsVlcProtocolReg,
   resolveDefaultEpisode,
   usePlayback,
 } from '../context/PlaybackContext';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
+import { formatTvCodeDisplay } from '../lib/tvCode';
 import { summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode } from '../types/streamvault';
 import { MediaThumbnail } from './MediaThumbnail';
@@ -47,6 +50,7 @@ export function PlayerChoiceModal() {
   const [selectedSeasonIdx, setSelectedSeasonIdx] = useState(0);
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string>('');
   const [showQr, setShowQr] = useState(false);
+  const [showPhoneQr, setShowPhoneQr] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
 
   const seasons = useMemo(() => {
@@ -103,13 +107,15 @@ export function PlayerChoiceModal() {
 
   useEffect(() => {
     setShowQr(false);
+    setShowPhoneQr(false);
     setQrDataUrl('');
   }, [pendingVlcPrompt]);
 
   useEffect(() => {
-    if (!showQr || !pendingVlcPrompt) return;
+    if (!showPhoneQr || !pendingVlcPrompt) return;
     let active = true;
     const qrTarget =
+      pendingVlcPrompt.shortUrl ||
       buildServerPlaylistUrl(pendingVlcPrompt.contentId, pendingVlcPrompt.episodeId) ||
       pendingVlcPrompt.directUrl;
     void QRCode.toDataURL(qrTarget, { width: 180, margin: 1 })
@@ -122,7 +128,7 @@ export function PlayerChoiceModal() {
     return () => {
       active = false;
     };
-  }, [showQr, pendingVlcPrompt]);
+  }, [showPhoneQr, pendingVlcPrompt]);
 
   useEffect(() => {
     if (!choiceRequest && !pendingVlcPrompt) return;
@@ -422,6 +428,32 @@ export function PlayerChoiceModal() {
                         {choiceRequest.content.type === 'series' ? 'All Episodes & Info' : 'Title Info'}
                       </button>
                     )}
+                    {(() => {
+                      const tvBadge = buildShortTvStreamUrl(
+                        choiceRequest.content.id,
+                        choiceRequest.content.title,
+                        selectedEpisode?.id,
+                      );
+                      if (!tvBadge) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(tvBadge.code);
+                              toast.success(`TV Code ${formatTvCodeDisplay(tvBadge.code)} copied! Enter on /tv or paste ${tvBadge.shortUrl} in VLC`);
+                            } catch {
+                              toast.info(`TV Code: ${formatTvCodeDisplay(tvBadge.code)}`);
+                            }
+                          }}
+                          title="Copy 8-character TV stream code"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 font-mono text-[11px] font-semibold text-amber-300 hover:text-white cursor-pointer"
+                        >
+                          <Tv className="w-3 h-3" />
+                          {formatTvCodeDisplay(tvBadge.code)}
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -431,7 +463,7 @@ export function PlayerChoiceModal() {
                       key={opt.value}
                       type="button"
                       onClick={() => setPlaybackMode(opt.value, true)}
-                      className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`min-h-9.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                         playbackMode === opt.value
                           ? 'bg-zinc-100 text-zinc-950 font-semibold'
                           : 'text-zinc-400 hover:text-zinc-100'
@@ -453,10 +485,17 @@ export function PlayerChoiceModal() {
           const vlcInfo = buildVlcLaunchUri(pendingVlcPrompt.directUrl, pendingVlcPrompt.title);
           const isDesktop = vlcInfo.platform === 'desktop';
           const isTv = vlcInfo.platform === 'android_tv';
-          const serverPlaylistHref = buildServerPlaylistUrl(
-            pendingVlcPrompt.contentId,
-            pendingVlcPrompt.episodeId,
-          );
+          const computedTv =
+            pendingVlcPrompt.tvCode && pendingVlcPrompt.shortUrl
+              ? { code: pendingVlcPrompt.tvCode, shortUrl: pendingVlcPrompt.shortUrl }
+              : buildShortTvStreamUrl(
+                  pendingVlcPrompt.contentId,
+                  pendingVlcPrompt.rawTitle || pendingVlcPrompt.title,
+                  pendingVlcPrompt.episodeId,
+                );
+          const desktopDirectVlcHref = computedTv
+            ? `vlc://${computedTv.shortUrl}`
+            : vlcInfo.uri;
           return (
             <motion.div
               initial={{ opacity: 0, y: 20 }}
@@ -466,16 +505,23 @@ export function PlayerChoiceModal() {
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="text-xs font-medium text-amber-400 inline-flex items-center gap-1.5">
-                    {isTv ? (
-                      <Tv className="w-3.5 h-3.5" />
-                    ) : isDesktop ? (
-                      <Laptop className="w-3.5 h-3.5" />
-                    ) : (
-                      <ExternalLink className="w-3.5 h-3.5" />
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <p className="text-xs font-medium text-amber-400 inline-flex items-center gap-1.5">
+                      {isTv ? (
+                        <Tv className="w-3.5 h-3.5" />
+                      ) : isDesktop ? (
+                        <Laptop className="w-3.5 h-3.5" />
+                      ) : (
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      )}
+                      {vlcInfo.platformLabel} Ready
+                    </p>
+                    {computedTv && (
+                      <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 font-mono text-[11px] font-bold text-amber-300">
+                        TV: {formatTvCodeDisplay(computedTv.code)}
+                      </span>
                     )}
-                    {vlcInfo.platformLabel} Ready
-                  </p>
+                  </div>
                   <p className="text-sm font-semibold text-white truncate">
                     {pendingVlcPrompt.title}
                   </p>
@@ -516,16 +562,6 @@ export function PlayerChoiceModal() {
                     >
                       vlc://
                     </a>
-                    {isTv && (
-                      <a
-                        href={pendingVlcPrompt.directUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="min-h-11 px-3 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                      >
-                        Direct Link
-                      </a>
-                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -534,13 +570,15 @@ export function PlayerChoiceModal() {
                           pendingVlcPrompt.title,
                           pendingVlcPrompt.contentId,
                           pendingVlcPrompt.episodeId,
+                          false,
+                          'xspf',
                         );
-                        toast.success('.m3u file downloaded — open it with VLC');
+                        toast.success('.xspf playlist downloaded — open with VLC');
                       }}
                       className="min-h-11 px-3 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      .m3u
+                      .xspf
                     </button>
                   </>
                 ) : (
@@ -553,16 +591,18 @@ export function PlayerChoiceModal() {
                           pendingVlcPrompt.title,
                           pendingVlcPrompt.contentId,
                           pendingVlcPrompt.episodeId,
+                          false,
+                          'xspf',
                         );
-                        toast.success('Playlist .m3u ready — open with VLC!');
+                        toast.success('VLC (.xspf) playlist downloaded — open with VLC Player!');
                       }}
                       className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
                       <Download className="w-4 h-4" />
-                      Play .m3u in VLC
+                      Open .xspf in VLC
                     </button>
                     <a
-                      href={vlcInfo.uri}
+                      href={desktopDirectVlcHref}
                       className="min-h-11 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
                       vlc:// Direct
@@ -573,9 +613,14 @@ export function PlayerChoiceModal() {
                 <button
                   type="button"
                   onClick={async () => {
+                    const copyTarget = computedTv?.shortUrl || pendingVlcPrompt.directUrl;
                     try {
-                      await navigator.clipboard.writeText(pendingVlcPrompt.directUrl);
-                      toast.success('Stream URL copied — in Laptop VLC press Ctrl+N (Cmd+N on Mac) & paste!');
+                      await navigator.clipboard.writeText(copyTarget);
+                      toast.success(
+                        computedTv
+                          ? `Short URL copied (${computedTv.shortUrl}) — press Ctrl+N in VLC & paste!`
+                          : 'Stream URL copied — press Ctrl+N in VLC & paste!',
+                      );
                     } catch {
                       toast.error('Unable to copy link');
                     }
@@ -583,50 +628,101 @@ export function PlayerChoiceModal() {
                   className="min-h-11 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
                   <Copy className="w-3.5 h-3.5" />
-                  Copy URL
+                  {computedTv ? 'Short Link' : 'Copy URL'}
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setShowQr((v) => !v)}
-                  aria-label="Show TV and mobile QR code"
+                  aria-label="Show 8-character TV stream code"
                   className={`min-h-11 px-3 py-2.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${
                     showQr
                       ? 'bg-zinc-100 border-zinc-100 text-zinc-950 font-semibold'
                       : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-200'
                   }`}
                 >
-                  <QrCode className="w-3.5 h-3.5" />
-                  TV QR
+                  <Tv className="w-3.5 h-3.5" />
+                  TV Code
                 </button>
               </div>
 
-              {isDesktop && (
+              {isDesktop ? (
+                <div className="space-y-1.5 text-[11px] text-zinc-400 leading-relaxed">
+                  <p>
+                    <strong className="text-zinc-200">PC Fix:</strong> Chrome/Edge won&apos;t open <code className="text-zinc-300">vlc://</code> until enabled once, and Windows maps <code className="text-zinc-300">.m3u</code> to Media Player — use{' '}
+                    <strong className="text-zinc-200">Open .xspf in VLC</strong>, press <kbd className="px-1 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-200 font-mono">Ctrl+N</kbd> in VLC with <strong className="text-zinc-200">Short Link</strong>, or install the 1-time helper:
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadWindowsVlcProtocolReg();
+                        toast.success('Double-click the .reg file once to enable 1-click vlc:// launches on Windows!');
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-amber-300 font-medium cursor-pointer"
+                    >
+                      Enable 1-Click vlc:// (Windows .reg)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadVlcPlaylistFile(
+                          pendingVlcPrompt.directUrl,
+                          pendingVlcPrompt.title,
+                          pendingVlcPrompt.contentId,
+                          pendingVlcPrompt.episodeId,
+                          false,
+                          'm3u',
+                        );
+                      }}
+                      className="text-zinc-400 hover:text-white underline cursor-pointer"
+                    >
+                      Download .m3u
+                    </button>
+                  </div>
+                </div>
+              ) : (
                 <p className="text-[11px] text-zinc-400 leading-relaxed">
-                  Laptop tip: Click <strong className="text-zinc-200">Play .m3u in VLC</strong> and pick{' '}
-                  <span className="text-zinc-200">&ldquo;Always open files of this type&rdquo;</span> in Chrome/Edge for 1-click auto-play, or press <kbd className="px-1 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-200 font-mono">Ctrl+N</kbd> in VLC after Copy URL.
+                  <strong className="text-amber-300">No Audio in Mobile VLC?</strong> Tap the Speech-Bubble icon inside VLC → select Audio Track, or in VLC Settings → Audio → change <strong className="text-zinc-200">Audio Output = OpenSL ES</strong> &amp; turn <strong className="text-zinc-200">Passthrough OFF</strong> (for DD+5.1/EAC3).
                 </p>
               )}
 
-              {isTv && (
-                <p className="text-[11px] text-zinc-400 leading-relaxed">
-                  Android TV tip: Try <strong className="text-zinc-200">Open VLC (Android TV)</strong> first, or{' '}
-                  <strong className="text-zinc-200">TV Player Chooser</strong> / <strong className="text-zinc-200">.m3u</strong> if your TV browser blocks deep links.
-                </p>
-              )}
-
-              {showQr && qrDataUrl && (
-                <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3 flex items-center gap-3">
-                  <img
-                    src={qrDataUrl}
-                    alt="Scan to open VLC stream on TV or Phone"
-                    className="w-24 h-24 rounded-lg bg-white p-1 shrink-0"
-                  />
-                  <div className="min-w-0 space-y-1 text-xs">
-                    <p className="font-semibold text-white">Send to Android TV / Phone VLC</p>
-                    <p className="text-[11px] text-zinc-400 leading-relaxed">
-                      Scan with your Phone or TV QR app to open the {serverPlaylistHref ? 'VLC .m3u stream' : 'video stream'} directly.
-                    </p>
+              {showQr && computedTv && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-900/80 p-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-white inline-flex items-center gap-1.5">
+                      <Tv className="w-3.5 h-3.5 text-amber-400" />
+                      TV Stream Code (No QR Scan Needed)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(computedTv.code);
+                          toast.success(`TV Code ${formatTvCodeDisplay(computedTv.code)} copied`);
+                        } catch {
+                          toast.error('Unable to copy code');
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-zinc-950 border border-zinc-700 font-mono text-sm font-bold tracking-widest text-amber-300 hover:text-white cursor-pointer"
+                    >
+                      {formatTvCodeDisplay(computedTv.code)}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-zinc-300 leading-relaxed">
+                    1. On TV Browser open <code className="text-white font-mono">/tv</code> &amp; type code <strong className="text-amber-300 font-mono">{computedTv.code}</strong>
+                    <br />
+                    2. Or in <strong className="text-white">TV VLC → Stream</strong> type: <code className="text-emerald-300 font-mono break-all">{computedTv.shortUrl}</code>
+                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-zinc-800">
+                    <button
+                      type="button"
+                      onClick={() => setShowPhoneQr((v) => !v)}
+                      className="text-[11px] text-zinc-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <QrCode className="w-3 h-3" />
+                      {showPhoneQr ? 'Hide Phone QR' : 'Show Phone QR'}
+                    </button>
                     {pendingVlcPrompt.proxyUrl && (
                       <button
                         type="button"
@@ -637,15 +733,28 @@ export function PlayerChoiceModal() {
                             pendingVlcPrompt.contentId,
                             pendingVlcPrompt.episodeId,
                             true,
+                            'xspf',
                           );
-                          toast.success('Backup Proxy .m3u downloaded');
+                          toast.success('Backup Proxy .xspf downloaded');
                         }}
                         className="text-[11px] text-amber-300 underline cursor-pointer"
                       >
-                        Need StreamVault Proxy .m3u? Download Backup
+                        Backup Proxy .xspf
                       </button>
                     )}
                   </div>
+                  {showPhoneQr && qrDataUrl && (
+                    <div className="pt-1 flex items-center gap-3">
+                      <img
+                        src={qrDataUrl}
+                        alt="Scan with another phone camera"
+                        className="w-20 h-20 rounded-lg bg-white p-1 shrink-0"
+                      />
+                      <span className="text-[11px] text-zinc-400">
+                        Scan with a second phone camera to open this stream directly.
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
             </motion.div>

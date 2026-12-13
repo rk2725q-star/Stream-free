@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
+import { computeTvShortCode } from '../lib/tvCode';
 import { useCatalog } from './CatalogContext';
 import type {
   ContentItem,
@@ -101,6 +102,7 @@ export function buildServerPlaylistUrl(
   episodeId?: string,
   useProxy = false,
   explicitMirrorId?: string | null,
+  format: 'm3u' | 'xspf' = 'm3u',
 ): string | null {
   if (!contentId) return null;
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -110,7 +112,49 @@ export function buildServerPlaylistUrl(
   if (mirrorId) qs.set('mirror', mirrorId);
   if (useProxy) qs.set('proxy', '1');
   const query = qs.toString();
-  return `${origin}/api/vlc/playlist/${encodeURIComponent(contentId)}.m3u${query ? `?${query}` : ''}`;
+  const ext = format === 'xspf' ? 'xspf' : 'm3u';
+  return `${origin}/api/vlc/playlist/${encodeURIComponent(contentId)}.${ext}${query ? `?${query}` : ''}`;
+}
+
+export function buildShortTvStreamUrl(
+  contentId?: string,
+  title?: string,
+  episodeId?: string,
+): { code: string; shortUrl: string } | null {
+  if (!contentId || !title) return null;
+  const code = computeTvShortCode(title, contentId, episodeId);
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return {
+    code,
+    shortUrl: `${origin}/t/${code}`,
+  };
+}
+
+export function downloadWindowsVlcProtocolReg(): void {
+  const regLines = [
+    'Windows Registry Editor Version 5.00',
+    '',
+    '[HKEY_CURRENT_USER\\Software\\Classes\\vlc]',
+    '@="URL:VLC Protocol"',
+    '"URL Protocol"=""',
+    '',
+    '[HKEY_CURRENT_USER\\Software\\Classes\\vlc\\shell]',
+    '',
+    '[HKEY_CURRENT_USER\\Software\\Classes\\vlc\\shell\\open]',
+    '',
+    '[HKEY_CURRENT_USER\\Software\\Classes\\vlc\\shell\\open\\command]',
+    '@="powershell.exe -NoProfile -WindowStyle Hidden -Command \\"$u=(\'%1\' -replace \'^vlc://\',\'\'); $p=\'C:\\\\Program Files\\\\VideoLAN\\\\VLC\\\\vlc.exe\'; if(!(Test-Path $p)){$p=\'C:\\\\Program Files (x86)\\\\VideoLAN\\\\VLC\\\\vlc.exe\'}; Start-Process $p -ArgumentList $u\\""',
+    '',
+  ].join('\r\n');
+  const blob = new Blob([regLines], { type: 'application/octet-stream' });
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = 'streamvault-enable-vlc-1click.reg';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 }
 
 function resolveVlcMimeType(cleanUrl: string): string {
@@ -177,8 +221,15 @@ export function downloadVlcPlaylistFile(
   contentId?: string,
   episodeId?: string,
   useProxy = false,
+  format: 'm3u' | 'xspf' = 'm3u',
 ): void {
-  const serverPlaylistUrl = buildServerPlaylistUrl(contentId, episodeId, useProxy);
+  const serverPlaylistUrl = buildServerPlaylistUrl(
+    contentId,
+    episodeId,
+    useProxy,
+    undefined,
+    format,
+  );
   if (serverPlaylistUrl) {
     const a = document.createElement('a');
     a.href = serverPlaylistUrl;
@@ -197,12 +248,19 @@ export function downloadVlcPlaylistFile(
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 48) || 'stream';
-  const m3u = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${cleanUrl}\n`;
-  const blob = new Blob([m3u], { type: 'audio/x-mpegurl;charset=utf-8' });
+  const escapeXml = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const content =
+    format === 'xspf'
+      ? `<?xml version="1.0" encoding="UTF-8"?>\n<playlist version="1" xmlns="http://xspf.org/ns/0/">\n  <title>${escapeXml(safeTitle)}</title>\n  <trackList>\n    <track>\n      <location>${escapeXml(cleanUrl)}</location>\n      <title>${escapeXml(safeTitle)}</title>\n    </track>\n  </trackList>\n</playlist>\n`
+      : `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${cleanUrl}\n`;
+  const blob = new Blob([content], {
+    type: format === 'xspf' ? 'application/xspf+xml;charset=utf-8' : 'audio/x-mpegurl;charset=utf-8',
+  });
   const objectUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = objectUrl;
-  a.download = `${safeSlug}.m3u`;
+  a.download = `${safeSlug}.${format}`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -267,6 +325,9 @@ interface PendingVlcPrompt {
   contentId?: string;
   episodeId?: string;
   title: string;
+  rawTitle?: string;
+  tvCode?: string;
+  shortUrl?: string;
   directUrl: string;
   proxyUrl?: string;
 }
@@ -436,18 +497,22 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
+        const tvInfo = buildShortTvStreamUrl(content.id, content.title, ep?.id);
         const promptPayload: PendingVlcPrompt = {
           contentId: content.id,
           episodeId: ep?.id,
           title: displayTitle,
+          rawTitle: content.title,
+          tvCode: tvInfo?.code,
+          shortUrl: tvInfo?.shortUrl,
           directUrl: cleanUrl,
           proxyUrl: resolvedProxyUrl ? normalizeAbsoluteStreamUrl(resolvedProxyUrl) : undefined,
         };
 
         if (platform === 'desktop') {
-          downloadVlcPlaylistFile(cleanUrl, displayTitle, content.id, ep?.id);
+          downloadVlcPlaylistFile(cleanUrl, displayTitle, content.id, ep?.id, false, 'xspf');
           setPendingVlcPrompt(promptPayload);
-          toast.success('VLC playlist (.m3u) ready — open it or enable auto-open in Chrome/Edge!');
+          toast.success('VLC playlist (.xspf) ready — open it with VLC (or paste the 8-char /t/ code in Ctrl+N)!');
           return;
         }
 

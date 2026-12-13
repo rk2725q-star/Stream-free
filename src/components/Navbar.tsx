@@ -150,6 +150,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
     { label: 'Series', path: '/search?type=series' },
     { label: 'My List', path: '/my-list' },
     { label: 'My Storage', path: '/my-storage' },
+    { label: 'TV Code', path: '/tv' },
   ];
 
   const displayName = profile?.name || user?.displayName || user?.email?.split('@')[0] || 'Account';

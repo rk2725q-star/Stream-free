@@ -9,6 +9,10 @@
   },
   "rewrites": [
     {
+      "source": "/t/:code",
+      "destination": "/api/tv/stream/:code"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index"
     },

@@ -468,7 +468,7 @@ class DirectTelegramStorage {
         this.client = null;
         void c.disconnect().catch(() => undefined);
       }
-    }, 350);
+    }, 5000);
   }
 
   private async getConnectedClient(): Promise<TelegramClient> {
@@ -510,9 +510,10 @@ class DirectTelegramStorage {
     let lastErr: unknown;
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
+        let usedClient: TelegramClient | null = null;
         try {
-          const client = await this.getConnectedClient();
-          return await op(client);
+          usedClient = await this.getConnectedClient();
+          return await op(usedClient);
         } catch (err) {
           lastErr = err;
           const msg = err instanceof Error ? err.message : String(err);
@@ -523,7 +524,12 @@ class DirectTelegramStorage {
           if (!isTransient || attempt === 1) {
             throw err;
           }
-          await this.resetClient();
+          // Only tear down the shared client if it's still the failing instance and no sibling ops are mid-flight
+          if (usedClient && this.client === usedClient && this.activeMtprotoOps <= 1) {
+            await this.resetClient();
+          } else {
+            await new Promise((r) => setTimeout(r, 250));
+          }
         }
       }
       throw lastErr;

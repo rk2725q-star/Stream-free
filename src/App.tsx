@@ -14,6 +14,7 @@ import { MyListPage } from './pages/MyListPage';
 import { MyStoragePage } from './pages/MyStoragePage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { SearchPage } from './pages/SearchPage';
+import { TvConnectPage } from './pages/TvConnectPage';
 import { WatchPage } from './pages/WatchPage';
 
 function StreamVaultRouter() {
@@ -55,6 +56,8 @@ function StreamVaultRouter() {
     pageView = <MyListPage onNavigate={navigate} />;
   } else if (pathname === '/my-storage') {
     pageView = <MyStoragePage onNavigate={navigate} />;
+  } else if (pathname === '/tv') {
+    pageView = <TvConnectPage queryString={search} onNavigate={navigate} />;
   } else if (pathname.startsWith('/watch/')) {
     const contentId = decodeURIComponent(pathname.slice('/watch/'.length));
     pageView = <WatchPage contentId={contentId} queryString={search} onNavigate={navigate} />;

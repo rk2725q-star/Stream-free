@@ -32,6 +32,7 @@ import {
   writeStoredUserMirror,
 } from '../context/PlaybackContext';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
+import { computeTvShortCode, formatTvCodeDisplay } from '../lib/tvCode';
 import { formatBytesCompact, summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode, StreamProbeResult } from '../types/streamvault';
 
@@ -56,12 +57,14 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   } = usePlayback();
 
   const playerRef = useRef<VideoPlayerHandle | null>(null);
-  const [playerActive, setPlayerActive] = useState(
-    () => new URLSearchParams(queryString).get('play') === 'browser',
-  );
-  const [autoLandscape, setAutoLandscape] = useState(
-    () => new URLSearchParams(queryString).get('play') === 'browser',
-  );
+  const [playerActive, setPlayerActive] = useState(() => {
+    const p = new URLSearchParams(queryString);
+    return p.get('play') === 'browser' || p.get('tv') === '1';
+  });
+  const [autoLandscape, setAutoLandscape] = useState(() => {
+    const p = new URLSearchParams(queryString);
+    return p.get('play') === 'browser' || p.get('tv') === '1';
+  });
   const [selectedEpId, setSelectedEpId] = useState<string>(
     () => new URLSearchParams(queryString).get('ep') || '',
   );
@@ -93,7 +96,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
 
   useEffect(() => {
     const params = new URLSearchParams(queryString);
-    const autoBrowser = params.get('play') === 'browser';
+    const autoBrowser = params.get('play') === 'browser' || params.get('tv') === '1';
     const epParam = params.get('ep') || '';
     setPlayerActive(autoBrowser);
     setAutoLandscape(autoBrowser);
@@ -559,6 +562,38 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                 Copy
               </button>
             </div>
+
+            {(() => {
+              const tvCode = computeTvShortCode(content.title, content.id, activeEpisode?.id);
+              const shortTvUrl =
+                typeof window !== 'undefined' ? `${window.location.origin}/t/${tvCode}` : `/t/${tvCode}`;
+              return (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="text-[11px] text-zinc-400 block">TV / PC VLC Short Code</span>
+                    <span className="font-mono font-bold tracking-wider text-amber-300">
+                      {formatTvCodeDisplay(tvCode)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(shortTvUrl);
+                          toast.success(`Copied ${shortTvUrl} — paste in TV/PC VLC or enter ${tvCode} at /tv`);
+                        } catch {
+                          toast.info(`TV Code: ${formatTvCodeDisplay(tvCode)}`);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 font-medium cursor-pointer"
+                    >
+                      Copy /t/ Link
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
 
             {effectiveProbe?.kind !== 'embed' &&
               effectiveProbe?.kind !== 'hls' &&

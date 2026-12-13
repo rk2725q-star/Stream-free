@@ -1344,7 +1344,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             {onOpenVlc && (
               <button
                 type="button"
-                onClick={onOpenVlc}
+                onClick={launchVlcFromPlayer}
                 className="min-h-10 px-4 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
@@ -1428,7 +1428,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             {onOpenVlc && (
               <button
                 type="button"
-                onClick={onOpenVlc}
+                onClick={launchVlcFromPlayer}
                 className="min-h-11 px-4 py-2.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="w-4 h-4" />

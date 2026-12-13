@@ -50,6 +50,7 @@ import {
   patchMkvDefaultAudioTrack,
   type MkvAudioTrackInfo,
 } from './lib/mkvTracks.js';
+import { computeTvShortCode, normalizeTvCodeInput } from './src/lib/tvCode.js';
 
 function isValidEmailFormat(email: unknown): email is string {
   return (
@@ -3534,14 +3535,33 @@ export async function createStreamVaultApp(): Promise<Express> {
         let end = wantsDownload && !rangeHeader ? total - 1 : Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
         let statusCode = rangeHeader ? 206 : !wantsDownload && total > MAX_SERVERLESS_SLICE ? 206 : 200;
 
+        if (req.method === 'HEAD' && !rangeHeader) {
+          res.status(200);
+          res.setHeader('Content-Length', String(total));
+          res.end();
+          return;
+        }
+
         if (rangeHeader) {
           const m = String(rangeHeader).match(/^bytes=(\d*)-(\d*)$/i);
-          if (!m) {
+          if (!m || (!m[1] && !m[2])) {
             res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
             return;
           }
-          start = m[1] ? Number(m[1]) : 0;
-          const requestedEnd = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+          let requestedEnd: number;
+          if (!m[1] && m[2]) {
+            // Suffix byte range (e.g. bytes=-65536 for MKV Cues / MP4 moov tail metadata)
+            const suffixLen = Number(m[2]);
+            if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+              res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+              return;
+            }
+            start = Math.max(0, total - suffixLen);
+            requestedEnd = total - 1;
+          } else {
+            start = Number(m[1]);
+            requestedEnd = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+          }
           if (!Number.isFinite(start) || !Number.isFinite(requestedEnd) || start > requestedEnd || start >= total) {
             res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
             return;
@@ -3562,12 +3582,32 @@ export async function createStreamVaultApp(): Promise<Express> {
           return;
         }
 
-        await telegramStorage.streamMediaRange(msgId, start, end, async (chunk) => {
-          if (!res.writableEnded) {
-            res.write(chunk);
-          }
+        let clientClosed = false;
+        req.on('close', () => {
+          if (!res.writableEnded) clientClosed = true;
         });
-        res.end();
+
+        await telegramStorage.streamMediaRange(msgId, start, end, async (chunk) => {
+          if (clientClosed || res.writableEnded) {
+            throw new Error('Client closed stream');
+          }
+          if (!res.write(chunk)) {
+            await new Promise<void>((resolve) => {
+              const onDone = () => {
+                res.off('drain', onDone);
+                res.off('close', onDone);
+                resolve();
+              };
+              res.once('drain', onDone);
+              res.once('close', onDone);
+            });
+          }
+        }).catch((err) => {
+          if (!clientClosed) throw err;
+        });
+        if (!res.writableEnded) {
+          res.end();
+        }
         return;
       }
 
@@ -3594,6 +3634,8 @@ export async function createStreamVaultApp(): Promise<Express> {
   app.get('/api/tg/media/:messageId', handleTelegramMediaGet);
   app.get('/api/tg/stream/:messageId', handleTelegramMediaGet);
   app.head('/api/tg/stream/:messageId', handleTelegramMediaGet);
+  app.get('/api/tg/stream/:messageId/:fileName', handleTelegramMediaGet);
+  app.head('/api/tg/stream/:messageId/:fileName', handleTelegramMediaGet);
 
   app.get('/api/tg/file/:fileId', async (req: Request, res: Response) => {
     const fileId = req.params.fileId;
@@ -4234,9 +4276,87 @@ export async function createStreamVaultApp(): Promise<Express> {
       .join('\n');
   }
 
-  // Direct VLC .m3u playlist generator for Laptop & Android TV browsers
+  function escapeXml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  function findContentByTvCode(rawCode: string): {
+    code: string;
+    item: ServerContentItem;
+    episode?: ServerSeriesEpisode;
+  } | null {
+    const clean = normalizeTvCodeInput(rawCode);
+    if (clean.length !== 8) return null;
+    const allItems = catalogStore.getSnapshot().items;
+    for (const item of allItems) {
+      if (computeTvShortCode(item.title, item.id) === clean) {
+        return { code: clean, item };
+      }
+      if (item.type === 'series' && Array.isArray(item.seasons)) {
+        for (const s of item.seasons) {
+          for (const ep of s.episodes) {
+            if (computeTvShortCode(item.title, item.id, ep.id) === clean) {
+              return { code: clean, item, episode: ep };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function buildPlaylistPayload(options: {
+    format: 'm3u' | 'xspf';
+    displayTitle: string;
+    directUrl: string;
+    proxyUrl: string;
+    useProxyOnly: boolean;
+  }): { body: string; contentType: string; ext: 'm3u' | 'xspf' } {
+    const tracks: Array<{ label: string; url: string }> = [];
+    if (options.useProxyOnly) {
+      tracks.push({ label: `${options.displayTitle} (Proxy)`, url: options.proxyUrl });
+      if (options.directUrl !== options.proxyUrl) {
+        tracks.push({ label: `${options.displayTitle} (Direct)`, url: options.directUrl });
+      }
+    } else {
+      tracks.push({ label: options.displayTitle, url: options.directUrl });
+      if (options.proxyUrl !== options.directUrl && !options.directUrl.includes('/api/tg/stream/')) {
+        tracks.push({ label: `${options.displayTitle} (StreamVault Proxy Backup)`, url: options.proxyUrl });
+      }
+    }
+
+    if (options.format === 'xspf') {
+      const trackXml = tracks
+        .map(
+          (t) =>
+            `    <track>\n      <location>${escapeXml(t.url)}</location>\n      <title>${escapeXml(t.label)}</title>\n    </track>`,
+        )
+        .join('\n');
+      return {
+        body: `<?xml version="1.0" encoding="UTF-8"?>\n<playlist version="1" xmlns="http://xspf.org/ns/0/">\n  <title>${escapeXml(options.displayTitle)}</title>\n  <trackList>\n${trackXml}\n  </trackList>\n</playlist>\n`,
+        contentType: 'application/xspf+xml; charset=utf-8',
+        ext: 'xspf',
+      };
+    }
+
+    const m3uLines = tracks.map((t) => `#EXTINF:-1,${t.label}\n${t.url}`).join('\n');
+    return {
+      body: `#EXTM3U\n${m3uLines}\n`,
+      contentType: 'audio/x-mpegurl; charset=utf-8',
+      ext: 'm3u',
+    };
+  }
+
+  // Direct VLC .m3u / .xspf playlist generator for Laptop & Android TV browsers
   app.get('/api/vlc/playlist/:id', async (req: Request, res: Response) => {
-    const rawId = (req.params.id || '').replace(/\.m3u8?$/i, '');
+    const requestedXspf =
+      /\.xspf$/i.test(req.params.id || '') || String(req.query.format || '').toLowerCase() === 'xspf';
+    const rawId = (req.params.id || '').replace(/\.(?:m3u8?|xspf)$/i, '');
     if (!rawId || !/^[a-zA-Z0-9_-]{1,128}$/.test(rawId)) {
       res.status(400).send('Invalid content ID.');
       return;
@@ -4277,9 +4397,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (mirrorId) qParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
     const epSuffix = qParts.length > 0 ? `?${qParts.join('&')}` : '';
     const absoluteStreamUrl = streamUrl.startsWith('/') ? `${baseOrigin}${streamUrl}` : streamUrl;
-    const targetPlayUrl = useProxy
-      ? `${baseOrigin}/api/stream-proxy/${encodeURIComponent(rawId)}${epSuffix}`
-      : absoluteStreamUrl;
+    const proxyStreamUrl = `${baseOrigin}/api/stream-proxy/${encodeURIComponent(rawId)}${epSuffix}`;
 
     const activeEp = epId
       ? item.seasons?.flatMap((s) => s.episodes).find((e) => e.id === epId)
@@ -4296,12 +4414,150 @@ export async function createStreamVaultApp(): Promise<Express> {
         .replace(/^-+|-+$/g, '')
         .slice(0, 60) || 'streamvault';
 
-    const m3uContent = `#EXTM3U\n#EXTINF:-1,${displayTitle}\n${targetPlayUrl}\n`;
-    res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.m3u"`);
+    const playlist = buildPlaylistPayload({
+      format: requestedXspf ? 'xspf' : 'm3u',
+      displayTitle,
+      directUrl: absoluteStreamUrl,
+      proxyUrl: proxyStreamUrl,
+      useProxyOnly: useProxy,
+    });
+    res.setHeader('Content-Type', playlist.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.${playlist.ext}"`);
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-    res.send(m3uContent);
+    res.send(playlist.body);
   });
+
+  // JSON lookup for 8-character TV stream codes (/tv page on Smart TV / Android TV / PC)
+  app.get('/api/tv/resolve/:code', async (req: Request, res: Response) => {
+    await catalogStore.ensureFresh();
+    let match = findContentByTvCode(req.params.code || '');
+    if (!match) {
+      await catalogStore.syncFromTelegram();
+      match = findContentByTvCode(req.params.code || '');
+    }
+    if (!match) {
+      res.status(404).json({ error: 'Invalid or unknown 8-character TV stream code.' });
+      return;
+    }
+
+    const { code, item, episode } = match;
+    const epId = episode?.id;
+    const resolved = await resolveContentStreamWithState(item.id, epId);
+    const originProto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+    const baseOrigin = `${originProto}://${String(host).split(',')[0].trim()}`;
+
+    const rawUrl = resolved?.url || episode?.streamUrl || item.streamUrl;
+    const directUrl = rawUrl.startsWith('/') ? `${baseOrigin}${rawUrl}` : rawUrl;
+    const epQuery = epId ? `?ep=${encodeURIComponent(epId)}` : '';
+    const proxyUrl = `${baseOrigin}/api/stream-proxy/${encodeURIComponent(item.id)}${epQuery}`;
+    const shortStreamUrl = `${baseOrigin}/t/${code}`;
+
+    res.json({
+      code,
+      watchPath: `/watch/${encodeURIComponent(item.id)}${epId ? `?ep=${encodeURIComponent(epId)}&tv=1` : '?tv=1'}`,
+      shortStreamUrl,
+      directUrl,
+      proxyUrl,
+      isMagnet: isMagnetUri(rawUrl),
+      item: {
+        id: item.id,
+        title: item.title,
+        type: item.type,
+        year: item.year,
+        language: item.language,
+        quality: item.quality,
+        duration: item.duration,
+        thumbnailUrl: item.thumbnailUrl,
+      },
+      episode: episode
+        ? {
+            id: episode.id,
+            episodeNumber: episode.episodeNumber,
+            title: episode.title,
+            duration: episode.duration,
+          }
+        : null,
+    });
+  });
+
+  // Short 8-character TV & VLC Network Stream endpoint (/t/FALL8K3P or /api/tv/stream/FALL8K3P)
+  const handleTvShortStream = async (req: Request, res: Response) => {
+    const rawParam = (req.params.code || '').trim();
+    const extMatch = rawParam.match(/^([a-zA-Z0-9-]{6,12})\.(m3u8?|xspf|mp4|mkv|webm)$/i);
+    const cleanCode = normalizeTvCodeInput(extMatch ? extMatch[1] : rawParam);
+    const requestedExt = extMatch ? extMatch[2].toLowerCase() : '';
+
+    await catalogStore.ensureFresh();
+    let match = findContentByTvCode(cleanCode);
+    if (!match) {
+      await catalogStore.syncFromTelegram();
+      match = findContentByTvCode(cleanCode);
+    }
+    if (!match) {
+      if (requestedExt || req.query.raw === '1') {
+        res.status(404).json({ error: 'Unknown 8-character TV code.' });
+        return;
+      }
+      res.redirect(302, `/tv?code=${encodeURIComponent(cleanCode)}&notfound=1`);
+      return;
+    }
+
+    const { code, item, episode } = match;
+    const epId = episode?.id;
+    const streamUrl = await resolveContentStreamUrl(item.id, epId);
+    if (!streamUrl || isMagnetUri(streamUrl)) {
+      res.redirect(
+        302,
+        `/watch/${encodeURIComponent(item.id)}${epId ? `?ep=${encodeURIComponent(epId)}&tv=1` : '?tv=1'}`,
+      );
+      return;
+    }
+
+    const originProto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+    const baseOrigin = `${originProto}://${String(host).split(',')[0].trim()}`;
+    const absoluteStreamUrl = streamUrl.startsWith('/') ? `${baseOrigin}${streamUrl}` : streamUrl;
+    const epQuery = epId ? `?ep=${encodeURIComponent(epId)}` : '';
+    const proxyStreamUrl = `${baseOrigin}/api/stream-proxy/${encodeURIComponent(item.id)}${epQuery}`;
+    const displayTitle = episode ? `${item.title} - Ep ${episode.episodeNumber}` : item.title;
+
+    if (requestedExt === 'm3u' || requestedExt === 'xspf' || req.query.playlist === '1') {
+      const playlist = buildPlaylistPayload({
+        format: requestedExt === 'xspf' ? 'xspf' : 'm3u',
+        displayTitle,
+        directUrl: absoluteStreamUrl,
+        proxyUrl: proxyStreamUrl,
+        useProxyOnly: req.query.proxy === '1',
+      });
+      res.setHeader('Content-Type', playlist.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${code}.${playlist.ext}"`);
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.send(playlist.body);
+      return;
+    }
+
+    const ua = String(req.headers['user-agent'] || '');
+    const isMediaPlayerUa =
+      /(VLC|LibVLC|Lavf|ExoPlayer|mpv|Kodi|NSPlayer|Stagefright|MXPlayer|Dalvik|AppleCoreMedia|curl|Wget|ffmpeg)/i.test(
+        ua,
+      );
+
+    if (isMediaPlayerUa || req.query.raw === '1' || /^(mp4|mkv|webm|m3u8)$/i.test(requestedExt)) {
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.redirect(307, req.query.proxy === '1' ? proxyStreamUrl : absoluteStreamUrl);
+      return;
+    }
+
+    res.redirect(
+      302,
+      `/watch/${encodeURIComponent(item.id)}${epId ? `?ep=${encodeURIComponent(epId)}&tv=1` : '?tv=1'}`,
+    );
+  };
+  app.get('/api/tv/stream/:code', handleTvShortStream);
+  app.head('/api/tv/stream/:code', handleTvShortStream);
+  app.get('/t/:code', handleTvShortStream);
+  app.head('/t/:code', handleTvShortStream);
 
   // Direct high-speed CDN or Telegram download (auto-resolves magnet via Custom Torrent Engine)
   app.get('/api/download/:id', async (req: Request, res: Response) => {
