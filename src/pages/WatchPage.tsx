@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Clock,
@@ -12,7 +13,10 @@ import {
   Layers,
   Play,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Star,
+  Wrench,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ContentRow } from '../components/ContentRow';
@@ -20,9 +24,14 @@ import { MediaThumbnail } from '../components/MediaThumbnail';
 import { VideoPlayer, type VideoPlayerHandle } from '../components/VideoPlayer';
 import { useAuth } from '../context/AuthContext';
 import { useCatalog } from '../context/CatalogContext';
-import { describeContentAudio, usePlayback } from '../context/PlaybackContext';
+import {
+  describeContentAudio,
+  readStoredUserMirror,
+  usePlayback,
+  writeStoredUserMirror,
+} from '../context/PlaybackContext';
 import { enterBrowserFullscreenLandscape } from '../lib/fullscreen';
-import { summarizeSeriesDuration } from '../lib/validation';
+import { formatBytesCompact, summarizeSeriesDuration } from '../lib/validation';
 import type { PlaybackMode, SeriesEpisode, StreamProbeResult } from '../types/streamvault';
 
 interface WatchPageProps {
@@ -33,8 +42,16 @@ interface WatchPageProps {
 
 export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPageProps) {
   const { items, loading, recordPlayView } = useCatalog();
-  const { profile, privateStorageItems, toggleWatchlist, toggleStorageItem } = useAuth();
-  const { playbackMode, setPlaybackMode, getCachedProbe, prefetchProbe, launchVlc, requestPlay } = usePlayback();
+  const { user, profile, privateStorageItems, openAuthModal, toggleWatchlist, toggleStorageItem } = useAuth();
+  const {
+    playbackMode,
+    setPlaybackMode,
+    getCachedProbe,
+    prefetchProbe,
+    clearProbeCacheForContent,
+    launchVlc,
+    requestPlay,
+  } = usePlayback();
 
   const playerRef = useRef<VideoPlayerHandle | null>(null);
   const [playerActive, setPlayerActive] = useState(
@@ -49,6 +66,14 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   const [browseSeasonIdx, setBrowseSeasonIdx] = useState(0);
   const [streamProbe, setStreamProbe] = useState<StreamProbeResult | null>(null);
   const [probingStream, setProbingStream] = useState(false);
+  const [activeMirrorId, setActiveMirrorId] = useState<string | null>(() =>
+    readStoredUserMirror(contentId),
+  );
+  const [reportingDead, setReportingDead] = useState(false);
+  const [repairOpen, setRepairOpen] = useState(false);
+  const [repairInput, setRepairInput] = useState('');
+  const [repairBusy, setRepairBusy] = useState(false);
+  const [reportNotice, setReportNotice] = useState<string | null>(null);
 
   const content = useMemo(
     () =>
@@ -70,6 +95,9 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
     setPlayerActive(autoBrowser);
     setAutoLandscape(autoBrowser);
     setSelectedEpId(epParam);
+    setActiveMirrorId(readStoredUserMirror(contentId));
+    setReportNotice(null);
+    setRepairOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [contentId, queryString]);
 
@@ -233,8 +261,104 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   const isMultiAudio = audioSummary.isMultiAudio;
   const resolvedStreamUrl =
     (effectiveProbe && 'directUrl' in effectiveProbe && effectiveProbe.directUrl) ||
+    (activeMirrorId && content.backupSources?.find((b) => b.id === activeMirrorId)?.streamUrl) ||
     activeEpisode?.streamUrl ||
     content.streamUrl;
+
+  const activeMirrorObj = activeMirrorId
+    ? content.backupSources?.find((b) => b.id === activeMirrorId) ?? null
+    : null;
+
+  const switchUserMirror = async (mirrorId: string | null) => {
+    writeStoredUserMirror(content.id, mirrorId);
+    setActiveMirrorId(mirrorId);
+    clearProbeCacheForContent(content.id);
+    setProbingStream(true);
+    try {
+      const fresh = await prefetchProbe(content, activeEpisode);
+      setStreamProbe(fresh);
+    } finally {
+      setProbingStream(false);
+    }
+  };
+
+  const handleReportDeadOrSwitch = async () => {
+    setReportingDead(true);
+    try {
+      const res = await fetch(`/api/catalog/${encodeURIComponent(content.id)}/report-dead`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ episodeId: activeEpisode?.id }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        scope?: 'global_promoted' | 'global_renewed' | 'user_only';
+        activeMirrorId?: string | null;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Could not check stream link.');
+      if (data.scope === 'user_only' && data.activeMirrorId) {
+        await switchUserMirror(data.activeMirrorId);
+        setReportNotice(data.message || 'Switched to backup mirror just for you.');
+        toast.info('Switched to Backup Mirror only for your player (Undo anytime).');
+      } else if (data.scope === 'global_renewed' || data.scope === 'global_promoted') {
+        await switchUserMirror(null);
+        setReportNotice(data.message || 'Expired link renewed / upgraded.');
+        toast.success(data.message || 'Link repaired automatically!');
+      } else {
+        setReportNotice(data.message || 'No backup mirror found — paste a replacement URL/magnet below.');
+        setRepairOpen(true);
+        toast.info(data.message || 'No backup mirror available yet — you can paste a new link below.');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to check link health.');
+    } finally {
+      setReportingDead(false);
+    }
+  };
+
+  const handleRepairSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) {
+      openAuthModal('user');
+      return;
+    }
+    if (!repairInput.trim()) return;
+    setRepairBusy(true);
+    try {
+      const res = await fetch(`/api/catalog/${encodeURIComponent(content.id)}/repair`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'StreamVault',
+        },
+        body: JSON.stringify({ urlOrMagnet: repairInput.trim() }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        scope?: 'global_repaired' | 'user_only';
+        mirrorId?: string | null;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Could not apply replacement link.');
+      setRepairInput('');
+      setRepairOpen(false);
+      await switchUserMirror(data.scope === 'user_only' ? data.mirrorId || null : null);
+      setReportNotice(data.message || 'Replacement mirror active.');
+      toast.success(data.message || 'Replacement stream active!');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Repair failed.');
+    } finally {
+      setRepairBusy(false);
+    }
+  };
 
   const handlePosterPlay = () => {
     requestPlay(content, (_chosen, chosenEp) => startBrowserLandscape(content, chosenEp), {
@@ -437,9 +561,13 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               effectiveProbe?.kind !== 'hls' &&
               !/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(resolvedStreamUrl) && (
                 <a
-                  href={`/api/download/${encodeURIComponent(content.id)}${
-                    activeEpisode ? `?ep=${encodeURIComponent(activeEpisode.id)}` : ''
-                  }`}
+                  href={`/api/download/${encodeURIComponent(content.id)}${(() => {
+                    const p = new URLSearchParams();
+                    if (activeEpisode) p.set('ep', activeEpisode.id);
+                    if (activeMirrorId) p.set('mirror', activeMirrorId);
+                    const q = p.toString();
+                    return q ? `?${q}` : '';
+                  })()}`}
                   target="_blank"
                   rel="noreferrer"
                   className="w-full min-h-11 py-2.5 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-sm font-medium flex items-center justify-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
@@ -450,6 +578,131 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                     : 'Download Movie Direct'}
                 </a>
               )}
+
+            {/* User-Scoped Mirror Failover, Undo & Dead-Link Repair */}
+            <div className="rounded-xl border border-zinc-800 bg-zinc-950/75 p-3 space-y-2.5">
+              {activeMirrorId ? (
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2 text-xs text-amber-200">
+                    <span className="font-medium">
+                      Using Backup Mirror Only For You
+                      {activeMirrorObj?.quality ? ` (${activeMirrorObj.quality}` : ''}
+                      {activeMirrorObj?.sizeBytes
+                        ? ` · ${formatBytesCompact(activeMirrorObj.sizeBytes)})`
+                        : activeMirrorObj?.quality
+                          ? ')'
+                          : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void switchUserMirror(null);
+                        setReportNotice(null);
+                        toast.success('Switched back to Original primary stream');
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Undo
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-zinc-400">
+                    Other viewers stay on the original link unless it fails health verification.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={reportingDead}
+                    onClick={() => void handleReportDeadOrSwitch()}
+                    className="min-h-9 px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {reportingDead ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                    )}
+                    {reportingDead
+                      ? 'Checking Link...'
+                      : content.backupSources && content.backupSources.length > 0
+                        ? `Not Playing? Switch Mirror (${content.backupSources.length})`
+                        : 'Link Expired / Not Playing?'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRepairOpen((v) => !v)}
+                    className="text-[11px] text-zinc-400 hover:text-zinc-200 underline underline-offset-4 cursor-pointer inline-flex items-center gap-1"
+                  >
+                    <Wrench className="w-3 h-3" />
+                    {repairOpen ? 'Hide Repair' : 'Fix / Replace URL'}
+                  </button>
+                </div>
+              )}
+
+              {content.backupSources && content.backupSources.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-zinc-900">
+                  <button
+                    type="button"
+                    onClick={() => void switchUserMirror(null)}
+                    className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer ${
+                      !activeMirrorId
+                        ? 'bg-[#E50914]/20 border-[#E50914] text-white font-semibold'
+                        : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Original ({content.quality || 'HD'})
+                  </button>
+                  {content.backupSources.map((b, idx) => {
+                    const sizeLbl = formatBytesCompact(b.sizeBytes);
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => void switchUserMirror(b.id)}
+                        className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer ${
+                          activeMirrorId === b.id
+                            ? 'bg-emerald-500/20 border-emerald-500 text-emerald-200 font-semibold'
+                            : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        Backup {idx + 1} · {b.quality || 'HD'}
+                        {sizeLbl ? ` (${sizeLbl})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {reportNotice && (
+                <p className="text-[11px] text-zinc-300 leading-relaxed">{reportNotice}</p>
+              )}
+
+              {repairOpen && (
+                <form onSubmit={handleRepairSubmit} className="space-y-2 pt-1.5 border-t border-zinc-900">
+                  <p className="text-[11px] text-zinc-400">
+                    Paste a fresh stream URL or magnet:? link. If the main link is still working for others, it activates only for you cleanly.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={repairInput}
+                      onChange={(e) => setRepairInput(e.target.value)}
+                      placeholder="https://... or magnet:?xt=urn:btih:..."
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
+                    />
+                    <button
+                      type="submit"
+                      disabled={repairBusy}
+                      className="min-h-8 px-3 py-1.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer shrink-0"
+                    >
+                      {repairBusy ? 'Checking...' : 'Apply'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
 
             {isMultiAudio ? (
               <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 leading-relaxed space-y-0.5">

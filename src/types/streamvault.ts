@@ -46,6 +46,16 @@ export type StreamProbeResult =
   | { kind: 'embed'; embedUrl: string; directUrl?: string }
   | { kind: 'webpage'; pageUrl: string; directUrl?: string };
 
+export interface BackupStreamSource {
+  id: string;
+  streamUrl: string;
+  sourceMagnet?: string;
+  quality?: StreamQuality;
+  sizeBytes?: number;
+  addedByName?: string;
+  addedAtMs: number;
+}
+
 export interface ContentItem {
   id: string;
   title: string;
@@ -67,6 +77,7 @@ export interface ContentItem {
   privateOnly?: boolean;
   sizeBytes?: number;
   sourceMagnet?: string;
+  backupSources?: BackupStreamSource[];
   views: number;
   weeklyViews: number;
   dailyViews: number;

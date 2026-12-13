@@ -473,6 +473,16 @@ interface ServerSeriesSeason {
   episodes: ServerSeriesEpisode[];
 }
 
+export interface ServerBackupStreamSource {
+  id: string;
+  streamUrl: string;
+  sourceMagnet?: string;
+  quality?: StreamQuality;
+  sizeBytes?: number;
+  addedByName?: string;
+  addedAtMs: number;
+}
+
 interface ServerContentItem {
   id: string;
   title: string;
@@ -494,6 +504,8 @@ interface ServerContentItem {
   privateOnly?: boolean;
   sizeBytes?: number;
   sourceMagnet?: string;
+  backupSources?: ServerBackupStreamSource[];
+  deadReportKeys?: string[];
   views: number;
   weeklyViews: number;
   dailyViews: number;
@@ -1152,6 +1164,22 @@ class CatalogStore {
           (incomingAlive === existingAlive && incomingScore > existingScore));
 
       if (shouldUpgrade) {
+        const mergedBackups: ServerBackupStreamSource[] = [...(existing.backupSources || [])];
+        if (
+          existingAlive &&
+          existing.streamUrl.trim() !== payload.streamUrl.trim() &&
+          !mergedBackups.some((b) => b.streamUrl.trim() === existing.streamUrl.trim())
+        ) {
+          mergedBackups.unshift({
+            id: `m_${crypto.randomBytes(4).toString('hex')}`,
+            streamUrl: existing.streamUrl,
+            ...(existing.sourceMagnet ? { sourceMagnet: existing.sourceMagnet } : {}),
+            quality: existingQuality,
+            ...(existingSizeBytes ? { sizeBytes: existingSizeBytes } : {}),
+            addedByName: existing.uploadedByName || existing.createdBy,
+            addedAtMs: existing.updatedAtMs || Date.now(),
+          });
+        }
         const upgraded: ServerContentItem = {
           ...existing,
           streamUrl: payload.streamUrl,
@@ -1160,6 +1188,8 @@ class CatalogStore {
           privateOnly: false,
           sizeBytes: (incomingSizeBytes || existingSizeBytes) || undefined,
           sourceMagnet: payload.sourceMagnet ?? existing.sourceMagnet,
+          backupSources: mergedBackups.slice(0, 5),
+          deadReportKeys: [],
           seasons: payload.seasons ?? existing.seasons,
           collections:
             payload.collections && payload.collections.length > 0
@@ -1202,10 +1232,36 @@ class CatalogStore {
         };
       }
 
-      if (strayDuplicateIds.size > 0) {
-        const now = Date.now();
-        for (const remId of strayDuplicateIds) this.deletedIds[remId] = now;
-        this.items = this.items.filter((it) => !strayDuplicateIds.has(it.id));
+      // Preserve distinct live incoming URLs as backup mirrors even when keeping a higher-quality primary
+      let addedBackupMirror = false;
+      const existingBackups = [...(existing.backupSources || [])];
+      if (
+        incomingAlive &&
+        cleanIncomingUrl !== existing.streamUrl.trim() &&
+        !existingBackups.some((b) => b.streamUrl.trim() === cleanIncomingUrl)
+      ) {
+        existingBackups.unshift({
+          id: `m_${crypto.randomBytes(4).toString('hex')}`,
+          streamUrl: cleanIncomingUrl,
+          ...(payload.sourceMagnet ? { sourceMagnet: payload.sourceMagnet } : {}),
+          quality: incomingQuality,
+          ...(incomingSizeBytes ? { sizeBytes: incomingSizeBytes } : {}),
+          addedByName: uploader.name,
+          addedAtMs: Date.now(),
+        });
+        this.items[bestIdx] = {
+          ...existing,
+          backupSources: existingBackups.slice(0, 5),
+        };
+        addedBackupMirror = true;
+      }
+
+      if (strayDuplicateIds.size > 0 || addedBackupMirror) {
+        if (strayDuplicateIds.size > 0) {
+          const now = Date.now();
+          for (const remId of strayDuplicateIds) this.deletedIds[remId] = now;
+          this.items = this.items.filter((it) => !strayDuplicateIds.has(it.id));
+        }
         this.version += 1;
         this.recomputeEtag();
         this.flushNow();
@@ -1215,7 +1271,7 @@ class CatalogStore {
 
       return {
         status: isLowerQualityThanExisting ? 'skipped_lower_quality' : 'deduplicated',
-        item: existing,
+        item: this.items[bestIdx] ?? existing,
         persistedToCloud: true,
         removedDuplicateCount: strayDuplicateIds.size,
       };
@@ -1263,6 +1319,171 @@ class CatalogStore {
     }
     const ok = await this.remove(id);
     return ok ? 'removed' : 'not_found';
+  }
+
+  public async recordDeadReportAndMaybePromote(params: {
+    contentId: string;
+    reporterKey: string;
+    primaryAlive: boolean;
+    renewedPrimaryUrl?: string;
+    verifiedBackupMirrorId?: string;
+  }): Promise<{
+    scope: 'global_promoted' | 'global_renewed' | 'user_only';
+    item: ServerContentItem | null;
+    promotedMirror?: ServerBackupStreamSource;
+    reportCount: number;
+  }> {
+    await this.ensureSyncedBeforeWrite();
+    const idx = this.items.findIndex((i) => i.id === params.contentId);
+    if (idx === -1) {
+      return { scope: 'user_only', item: null, reportCount: 0 };
+    }
+    const current = this.items[idx];
+    const reports = new Set<string>(current.deadReportKeys || []);
+    reports.add(params.reporterKey);
+    const deadReportKeys = Array.from(reports).slice(-25);
+
+    // Hybrid consensus: never alter global primary from 1 accidental click while link is alive.
+    // Promote globally only when server confirms primary is dead OR >=3 unique reporters flag it.
+    const shouldPromoteGlobally =
+      !params.primaryAlive ||
+      (current.uploadSource === 'community' ? deadReportKeys.length >= 3 : deadReportKeys.length >= 5);
+
+    if (shouldPromoteGlobally && params.renewedPrimaryUrl && params.renewedPrimaryUrl !== current.streamUrl) {
+      const updated: ServerContentItem = {
+        ...current,
+        streamUrl: params.renewedPrimaryUrl,
+        deadReportKeys: [],
+        updatedAtMs: Date.now(),
+      };
+      this.items[idx] = updated;
+      this.version += 1;
+      this.recomputeEtag();
+      this.flushNow();
+      this.broadcast();
+      await this.pushToTelegramNow().catch(() => undefined);
+      return { scope: 'global_renewed', item: updated, reportCount: 0 };
+    }
+
+    if (shouldPromoteGlobally && params.verifiedBackupMirrorId) {
+      const backups = current.backupSources || [];
+      const chosen = backups.find((b) => b.id === params.verifiedBackupMirrorId);
+      if (chosen) {
+        const remainingBackups = backups.filter((b) => b.id !== chosen.id);
+        // Keep previous URL at the tail just in case user wants Undo or later recovery
+        if (current.streamUrl.trim() && current.streamUrl.trim() !== chosen.streamUrl.trim()) {
+          remainingBackups.push({
+            id: `m_${crypto.randomBytes(4).toString('hex')}`,
+            streamUrl: current.streamUrl,
+            ...(current.sourceMagnet ? { sourceMagnet: current.sourceMagnet } : {}),
+            ...(current.quality ? { quality: current.quality } : {}),
+            ...(current.sizeBytes ? { sizeBytes: current.sizeBytes } : {}),
+            addedByName: current.uploadedByName || current.createdBy,
+            addedAtMs: current.updatedAtMs || Date.now(),
+          });
+        }
+        const updated: ServerContentItem = {
+          ...current,
+          streamUrl: chosen.streamUrl,
+          sourceMagnet: chosen.sourceMagnet ?? current.sourceMagnet,
+          quality: chosen.quality ?? current.quality,
+          sizeBytes: chosen.sizeBytes ?? current.sizeBytes,
+          backupSources: remainingBackups.slice(0, 5),
+          deadReportKeys: [],
+          updatedAtMs: Date.now(),
+        };
+        this.items[idx] = updated;
+        this.version += 1;
+        this.recomputeEtag();
+        this.flushNow();
+        this.broadcast();
+        await this.pushToTelegramNow().catch(() => undefined);
+        return {
+          scope: 'global_promoted',
+          item: updated,
+          promotedMirror: chosen,
+          reportCount: 0,
+        };
+      }
+    }
+
+    this.items[idx] = { ...current, deadReportKeys };
+    this.flushNow();
+    await this.pushToTelegramNow().catch(() => undefined);
+    return {
+      scope: 'user_only',
+      item: this.items[idx],
+      reportCount: deadReportKeys.length,
+    };
+  }
+
+  public async addOrPromoteRepairMirror(params: {
+    contentId: string;
+    newSource: ServerBackupStreamSource;
+    replacePrimary: boolean;
+  }): Promise<{
+    scope: 'global_repaired' | 'user_only';
+    item: ServerContentItem | null;
+    mirror: ServerBackupStreamSource;
+  }> {
+    await this.ensureSyncedBeforeWrite();
+    const idx = this.items.findIndex((i) => i.id === params.contentId);
+    if (idx === -1) {
+      return { scope: 'user_only', item: null, mirror: params.newSource };
+    }
+    const current = this.items[idx];
+    const existingBackups = [...(current.backupSources || [])];
+
+    if (params.replacePrimary) {
+      if (
+        current.streamUrl.trim() &&
+        current.streamUrl.trim() !== params.newSource.streamUrl.trim() &&
+        !existingBackups.some((b) => b.streamUrl.trim() === current.streamUrl.trim())
+      ) {
+        existingBackups.unshift({
+          id: `m_${crypto.randomBytes(4).toString('hex')}`,
+          streamUrl: current.streamUrl,
+          ...(current.sourceMagnet ? { sourceMagnet: current.sourceMagnet } : {}),
+          ...(current.quality ? { quality: current.quality } : {}),
+          ...(current.sizeBytes ? { sizeBytes: current.sizeBytes } : {}),
+          addedByName: current.uploadedByName || current.createdBy,
+          addedAtMs: current.updatedAtMs || Date.now(),
+        });
+      }
+      const updated: ServerContentItem = {
+        ...current,
+        streamUrl: params.newSource.streamUrl,
+        sourceMagnet: params.newSource.sourceMagnet ?? current.sourceMagnet,
+        quality: params.newSource.quality ?? current.quality,
+        sizeBytes: params.newSource.sizeBytes ?? current.sizeBytes,
+        backupSources: existingBackups.slice(0, 5),
+        deadReportKeys: [],
+        updatedAtMs: Date.now(),
+      };
+      this.items[idx] = updated;
+      this.version += 1;
+      this.recomputeEtag();
+      this.flushNow();
+      this.broadcast();
+      await this.pushToTelegramNow().catch(() => undefined);
+      return { scope: 'global_repaired', item: updated, mirror: params.newSource };
+    }
+
+    const deduped = existingBackups.filter(
+      (b) => b.streamUrl.trim() !== params.newSource.streamUrl.trim(),
+    );
+    deduped.unshift(params.newSource);
+    const updated: ServerContentItem = {
+      ...current,
+      backupSources: deduped.slice(0, 5),
+    };
+    this.items[idx] = updated;
+    this.version += 1;
+    this.recomputeEtag();
+    this.flushNow();
+    this.broadcast();
+    await this.pushToTelegramNow().catch(() => undefined);
+    return { scope: 'user_only', item: updated, mirror: params.newSource };
   }
 
   public async update(
@@ -3339,7 +3560,11 @@ export async function createStreamVaultApp(): Promise<Express> {
     return rawUrl;
   }
 
-  async function resolveContentStreamUrl(contentId: string, episodeId?: string): Promise<string | null> {
+  async function resolveContentStreamUrl(
+    contentId: string,
+    episodeId?: string,
+    mirrorId?: string,
+  ): Promise<string | null> {
     await catalogStore.ensureFresh();
     let fromStore = catalogStore.getById(contentId);
     if (!fromStore) {
@@ -3356,8 +3581,39 @@ export async function createStreamVaultApp(): Promise<Express> {
         }
       }
     }
+    if (mirrorId && Array.isArray(fromStore.backupSources)) {
+      const mirror = fromStore.backupSources.find((b) => b.id === mirrorId);
+      if (mirror?.streamUrl) {
+        return resolvePlayableStreamFromStored(
+          mirror.streamUrl,
+          mirror.sourceMagnet ?? fromStore.sourceMagnet,
+          fromStore.title,
+        );
+      }
+    }
     if (!fromStore.streamUrl) return null;
-    return resolvePlayableStreamFromStored(fromStore.streamUrl, fromStore.sourceMagnet, fromStore.title);
+    const resolvedPrimary = await resolvePlayableStreamFromStored(
+      fromStore.streamUrl,
+      fromStore.sourceMagnet,
+      fromStore.title,
+    );
+    // If primary was still an unresolved magnet or expired Seedr URL and backup mirrors exist, fail over seamlessly
+    const stillUnresolvedSeedrOrMagnet =
+      /^magnet:\?xt=urn:btih:/i.test(resolvedPrimary) ||
+      (/seedr\.cc\/ff_get\//i.test(resolvedPrimary) && !(await checkStreamUrlAlive(resolvedPrimary)));
+    if (stillUnresolvedSeedrOrMagnet && Array.isArray(fromStore.backupSources) && fromStore.backupSources.length > 0) {
+      for (const backup of fromStore.backupSources) {
+        const candidate = await resolvePlayableStreamFromStored(
+          backup.streamUrl,
+          backup.sourceMagnet,
+          fromStore.title,
+        );
+        if (!/^magnet:/i.test(candidate) && (await checkStreamUrlAlive(candidate))) {
+          return candidate;
+        }
+      }
+    }
+    return resolvedPrimary;
   }
 
   function signProxyTarget(contentId: string, targetUrl: string): string {
@@ -3606,6 +3862,10 @@ export async function createStreamVaultApp(): Promise<Express> {
       typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
         ? req.query.ep
         : undefined;
+    const mirrorId =
+      typeof req.query.mirror === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(req.query.mirror)
+        ? req.query.mirror
+        : undefined;
     const useProxy = req.query.proxy === '1';
 
     await catalogStore.ensureFresh();
@@ -3614,7 +3874,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       await catalogStore.syncFromTelegram();
       item = catalogStore.getById(rawId);
     }
-    const streamUrl = await resolveContentStreamUrl(rawId, epId);
+    const streamUrl = await resolveContentStreamUrl(rawId, epId, mirrorId);
     if (!item || !streamUrl) {
       res.status(404).send('Stream not found.');
       return;
@@ -3623,7 +3883,10 @@ export async function createStreamVaultApp(): Promise<Express> {
     const originProto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
     const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
     const baseOrigin = `${originProto}://${String(host).split(',')[0].trim()}`;
-    const epSuffix = epId ? `?ep=${encodeURIComponent(epId)}` : '';
+    const qParts: string[] = [];
+    if (epId) qParts.push(`ep=${encodeURIComponent(epId)}`);
+    if (mirrorId) qParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
+    const epSuffix = qParts.length > 0 ? `?${qParts.join('&')}` : '';
     const targetPlayUrl = useProxy
       ? `${baseOrigin}/api/stream-proxy/${encodeURIComponent(rawId)}${epSuffix}`
       : streamUrl;
@@ -3661,8 +3924,12 @@ export async function createStreamVaultApp(): Promise<Express> {
       typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
         ? req.query.ep
         : undefined;
+    const mirrorId =
+      typeof req.query.mirror === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(req.query.mirror)
+        ? req.query.mirror
+        : undefined;
 
-    const resolvedUrl = await resolveContentStreamUrl(id, epId);
+    const resolvedUrl = await resolveContentStreamUrl(id, epId, mirrorId);
     if (!resolvedUrl) {
       res.status(404).json({ error: 'File stream not found.' });
       return;
@@ -3692,9 +3959,16 @@ export async function createStreamVaultApp(): Promise<Express> {
       typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
         ? req.query.ep
         : undefined;
-    const epSuffix = epId ? `?ep=${encodeURIComponent(epId)}` : '';
+    const mirrorId =
+      typeof req.query.mirror === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(req.query.mirror)
+        ? req.query.mirror
+        : undefined;
+    const qParts: string[] = [];
+    if (epId) qParts.push(`ep=${encodeURIComponent(epId)}`);
+    if (mirrorId) qParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
+    const epSuffix = qParts.length > 0 ? `?${qParts.join('&')}` : '';
 
-    const streamUrl = await resolveContentStreamUrl(id, epId);
+    const streamUrl = await resolveContentStreamUrl(id, epId, mirrorId);
     if (!streamUrl) {
       res.status(404).json({ error: 'Stream not found.' });
       return;
@@ -3929,6 +4203,173 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
   });
 
+  app.post('/api/catalog/:id/report-dead', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    await catalogStore.ensureFresh();
+    const item = catalogStore.getById(id);
+    if (!item) {
+      res.status(404).json({ error: 'Title not found.' });
+      return;
+    }
+
+    const reqUser = await getRequestUser(req).catch(() => null);
+    const ipHash = crypto
+      .createHash('sha1')
+      .update(`${req.ip || 'anon'}|${req.headers['user-agent'] || ''}`)
+      .digest('hex')
+      .slice(0, 12);
+    const reporterKey = reqUser ? `u:${reqUser.uid}` : `g:${ipHash}`;
+
+    const rawUrl = item.streamUrl.trim();
+    const primaryAlive = rawUrl
+      ? !/^magnet:/i.test(rawUrl) && (await checkStreamUrlAlive(rawUrl))
+      : false;
+
+    let renewedPrimaryUrl: string | undefined;
+    if (!primaryAlive && item.sourceMagnet) {
+      const candidate = await resolvePlayableStreamFromStored(rawUrl, item.sourceMagnet, item.title);
+      if (candidate !== rawUrl && !/^magnet:/i.test(candidate) && (await checkStreamUrlAlive(candidate))) {
+        renewedPrimaryUrl = candidate;
+      }
+    }
+
+    const backups = Array.isArray(item.backupSources) ? item.backupSources : [];
+    let verifiedBackup: ServerBackupStreamSource | undefined;
+    for (const b of backups) {
+      const candidate = await resolvePlayableStreamFromStored(
+        b.streamUrl,
+        b.sourceMagnet ?? item.sourceMagnet,
+        item.title,
+      );
+      if (!/^magnet:/i.test(candidate) && (await checkStreamUrlAlive(candidate))) {
+        verifiedBackup = b;
+        break;
+      }
+    }
+    const chosenFallback = verifiedBackup || backups[0];
+
+    const outcome = await catalogStore.recordDeadReportAndMaybePromote({
+      contentId: id,
+      reporterKey,
+      primaryAlive,
+      renewedPrimaryUrl,
+      verifiedBackupMirrorId: verifiedBackup?.id,
+    });
+
+    res.json({
+      ok: true,
+      scope: outcome.scope,
+      primaryStillAlive: primaryAlive,
+      activeMirrorId:
+        outcome.scope === 'user_only' ? chosenFallback?.id || null : null,
+      renewedStreamUrl: renewedPrimaryUrl || null,
+      backups: (outcome.item?.backupSources || backups).map((b) => ({
+        id: b.id,
+        quality: b.quality,
+        sizeBytes: b.sizeBytes,
+        addedByName: b.addedByName,
+      })),
+      message:
+        outcome.scope === 'global_renewed'
+          ? 'Expired link detected & auto-renewed via Seedr magnet for all viewers!'
+          : outcome.scope === 'global_promoted'
+            ? 'Dead link verified — switched primary stream to a working backup mirror.'
+            : chosenFallback
+              ? 'Primary link is still live for others — switched to Backup Mirror only for your player (click Undo anytime).'
+              : 'No backup mirror stored yet. Paste a replacement URL or magnet link below to repair.',
+    });
+  });
+
+  app.post('/api/catalog/:id/repair', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    if (!(await hasUserOrAdminAuth(req))) {
+      res.status(401).json({ error: 'Sign in required to submit a replacement link.' });
+      return;
+    }
+    const id = req.params.id;
+    if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid content ID.' });
+      return;
+    }
+    await catalogStore.ensureFresh();
+    const item = catalogStore.getById(id);
+    if (!item) {
+      res.status(404).json({ error: 'Title not found.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const input = typeof body.urlOrMagnet === 'string' ? body.urlOrMagnet.trim() : '';
+    if (!input) {
+      res.status(400).json({ error: 'Paste a working stream URL or magnet:? link.' });
+      return;
+    }
+
+    let resolvedStream = input;
+    let magnetUri: string | undefined;
+    let parsedMeta: ReturnType<typeof parseMagnetUri> = null;
+    if (/^magnet:\?xt=urn:btih:/i.test(input)) {
+      parsedMeta = parseMagnetUri(input);
+      if (!parsedMeta) {
+        res.status(400).json({ error: 'Invalid magnet link.' });
+        return;
+      }
+      magnetUri = input;
+      if (await seedrCloud.isConfigured()) {
+        const s = await seedrCloud.resolveTorrentToStream({
+          magnetUri: input,
+          targetName: parsedMeta.name || item.title,
+          waitMs: 6500,
+        });
+        if (s.status === 'ready' && s.streamUrl) {
+          resolvedStream = s.streamUrl;
+        }
+      }
+    }
+
+    const safeCheck = validateStreamUrlSafety(resolvedStream);
+    if (!safeCheck.valid) {
+      res.status(400).json({ error: safeCheck.reason || 'Invalid replacement stream URL.' });
+      return;
+    }
+
+    const reqUser = await getRequestUser(req).catch(() => null);
+    const primaryDead = !(await checkStreamUrlAlive(item.streamUrl));
+    const detected = await detectQualityFromStreamUrl(magnetUri || resolvedStream);
+
+    const newMirror: ServerBackupStreamSource = {
+      id: `m_${crypto.randomBytes(4).toString('hex')}`,
+      streamUrl: resolvedStream,
+      ...(magnetUri ? { sourceMagnet: magnetUri } : {}),
+      ...(detected.quality ? { quality: detected.quality } : {}),
+      ...((parsedMeta?.sizeBytes || detected.sizeBytes)
+        ? { sizeBytes: parsedMeta?.sizeBytes || detected.sizeBytes }
+        : {}),
+      addedByName: reqUser?.name || 'Admin',
+      addedAtMs: Date.now(),
+    };
+
+    const result = await catalogStore.addOrPromoteRepairMirror({
+      contentId: id,
+      newSource: newMirror,
+      replacePrimary: primaryDead,
+    });
+
+    res.json({
+      ok: true,
+      scope: result.scope,
+      mirrorId: result.scope === 'user_only' ? newMirror.id : null,
+      item: result.item,
+      message:
+        result.scope === 'global_repaired'
+          ? 'Expired primary stream repaired & updated for all viewers!'
+          : 'Original link is still healthy for others — saved & activated your new mirror only for you (Undo anytime)!',
+    });
+  });
+
   app.get('/api/stream-proxy/:id', async (req: Request, res: Response) => {
     const id = req.params.id;
     if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
@@ -3938,6 +4379,10 @@ export async function createStreamVaultApp(): Promise<Express> {
     const epId =
       typeof req.query.ep === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.ep)
         ? req.query.ep
+        : undefined;
+    const mirrorId =
+      typeof req.query.mirror === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(req.query.mirror)
+        ? req.query.mirror
         : undefined;
 
     let targetUrl: string | null = null;
@@ -3951,7 +4396,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
       targetUrl = segParam;
     } else {
-      targetUrl = await resolveContentStreamUrl(id, epId);
+      targetUrl = await resolveContentStreamUrl(id, epId, mirrorId);
     }
 
     if (!targetUrl) {

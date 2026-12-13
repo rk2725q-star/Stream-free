@@ -10,6 +10,30 @@ import type {
 } from '../types/streamvault';
 
 const PLAYBACK_MODE_KEY = 'streamvault_playback_mode';
+const MIRROR_PREF_PREFIX = 'sv_mirror_';
+
+export function readStoredUserMirror(contentId?: string): string | null {
+  if (!contentId || typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${MIRROR_PREF_PREFIX}${contentId}`);
+    return raw && /^[a-zA-Z0-9_-]{1,64}$/.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStoredUserMirror(contentId: string, mirrorId: string | null): void {
+  if (!contentId || typeof window === 'undefined') return;
+  try {
+    if (mirrorId) {
+      localStorage.setItem(`${MIRROR_PREF_PREFIX}${contentId}`, mirrorId);
+    } else {
+      localStorage.removeItem(`${MIRROR_PREF_PREFIX}${contentId}`);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function readStoredPlaybackMode(): PlaybackMode {
   try {
@@ -53,11 +77,18 @@ export function detectVlcPlatform(): VlcTargetPlatform {
   return 'desktop';
 }
 
-export function buildServerPlaylistUrl(contentId?: string, episodeId?: string, useProxy = false): string | null {
+export function buildServerPlaylistUrl(
+  contentId?: string,
+  episodeId?: string,
+  useProxy = false,
+  explicitMirrorId?: string | null,
+): string | null {
   if (!contentId) return null;
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const mirrorId = explicitMirrorId !== undefined ? explicitMirrorId : readStoredUserMirror(contentId);
   const qs = new URLSearchParams();
   if (episodeId) qs.set('ep', episodeId);
+  if (mirrorId) qs.set('mirror', mirrorId);
   if (useProxy) qs.set('proxy', '1');
   const query = qs.toString();
   return `${origin}/api/vlc/playlist/${encodeURIComponent(contentId)}.m3u${query ? `?${query}` : ''}`;
@@ -230,6 +261,7 @@ interface PlaybackContextValue {
   dismissVlcPrompt: () => void;
   getCachedProbe: (content: ContentItem, episode?: SeriesEpisode) => StreamProbeResult | null;
   prefetchProbe: (content: ContentItem, episode?: SeriesEpisode) => Promise<StreamProbeResult>;
+  clearProbeCacheForContent: (contentId: string) => void;
   launchVlc: (content: ContentItem, episode?: SeriesEpisode) => Promise<void>;
   triggerVlcUri: (targetUrl: string, title?: string) => void;
   requestPlay: (
@@ -277,9 +309,20 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
 
   const cacheKeyFor = (content: ContentItem, episode?: SeriesEpisode) => {
     const ep = resolveDefaultEpisode(content, episode);
+    const mirrorId = readStoredUserMirror(content.id) || 'primary';
     const streamUrl = ep?.streamUrl || content.streamUrl;
-    return `${content.id}:${ep?.id || 'main'}:${streamUrl}`;
+    return `${content.id}:${ep?.id || 'main'}:${mirrorId}:${streamUrl}`;
   };
+
+  const clearProbeCacheForContent = useCallback((contentId: string) => {
+    const prefix = `${contentId}:`;
+    for (const k of Array.from(probeCacheRef.current.keys())) {
+      if (k.startsWith(prefix)) probeCacheRef.current.delete(k);
+    }
+    for (const k of Array.from(inflightRef.current.keys())) {
+      if (k.startsWith(prefix)) inflightRef.current.delete(k);
+    }
+  }, []);
 
   const getCachedProbe = useCallback(
     (content: ContentItem, episode?: SeriesEpisode): StreamProbeResult | null => {
@@ -298,8 +341,15 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       const existing = inflightRef.current.get(key);
       if (existing) return existing;
 
-      const epQuery = ep ? `?ep=${encodeURIComponent(ep.id)}` : '';
-      const targetStreamUrl = ep?.streamUrl || content.streamUrl;
+      const mirrorId = readStoredUserMirror(content.id);
+      const qsParts: string[] = [];
+      if (ep) qsParts.push(`ep=${encodeURIComponent(ep.id)}`);
+      if (mirrorId) qsParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
+      const epQuery = qsParts.length > 0 ? `?${qsParts.join('&')}` : '';
+      const targetStreamUrl =
+        (mirrorId && content.backupSources?.find((b) => b.id === mirrorId)?.streamUrl) ||
+        ep?.streamUrl ||
+        content.streamUrl;
 
       const promise = (async (): Promise<StreamProbeResult> => {
         try {
@@ -384,7 +434,11 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         window.location.href = uri;
       };
 
-      const epQuery = ep ? `?ep=${encodeURIComponent(ep.id)}` : '';
+      const mirrorId = readStoredUserMirror(content.id);
+      const qsParts: string[] = [];
+      if (ep) qsParts.push(`ep=${encodeURIComponent(ep.id)}`);
+      if (mirrorId) qsParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
+      const epQuery = qsParts.length > 0 ? `?${qsParts.join('&')}` : '';
       const defaultProxy = `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
       const cached = probeCacheRef.current.get(cacheKeyFor(content, ep));
       if (cached) {
@@ -395,7 +449,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      if (isLikelyDirectMediaUrl(fallbackUrl)) {
+      if (!mirrorId && isLikelyDirectMediaUrl(fallbackUrl)) {
         triggerImmediateVlc(fallbackUrl, defaultProxy);
         return;
       }
@@ -480,6 +534,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         dismissVlcPrompt,
         getCachedProbe,
         prefetchProbe,
+        clearProbeCacheForContent,
         launchVlc,
         triggerVlcUri,
         requestPlay,

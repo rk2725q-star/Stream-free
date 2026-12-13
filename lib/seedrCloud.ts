@@ -454,6 +454,41 @@ export class SeedrCloudClient {
     };
   }
 
+  private async freeOldestSeedrFolders(protectedName?: string): Promise<boolean> {
+    try {
+      const root = await this.callResource<SeedrFolderResponse>('folder');
+      const normProtected = protectedName ? normalizeTitleForMatch(protectedName) : '';
+      const deleteTargets: Array<{ type: 'folder' | 'torrent'; id: string }> = [];
+
+      const folders = [...(root.folders || [])]
+        .filter((f) => typeof f.id === 'number')
+        .filter((f) => {
+          if (!normProtected || !f.name) return true;
+          return normalizeTitleForMatch(f.name) !== normProtected;
+        })
+        .sort((a, b) => {
+          const ta = Date.parse(a.last_update || '') || 0;
+          const tb = Date.parse(b.last_update || '') || 0;
+          return ta - tb;
+        });
+
+      for (const f of folders.slice(0, 2)) {
+        deleteTargets.push({ type: 'folder', id: String(f.id) });
+      }
+
+      if (deleteTargets.length === 0 && Array.isArray(root.torrents) && root.torrents.length > 0) {
+        const stalled = root.torrents.find((t) => typeof t.id === 'number');
+        if (stalled?.id) deleteTargets.push({ type: 'torrent', id: String(stalled.id) });
+      }
+
+      if (deleteTargets.length === 0) return false;
+      await this.callResource('delete', { delete_arr: JSON.stringify(deleteTargets) });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public async resolveTorrentToStream(input: {
     magnetUri?: string;
     torrentBuffer?: Buffer;
@@ -468,6 +503,47 @@ export class SeedrCloudClient {
         message: 'Connect Seedr Cloud in Admin Console (1-click device code) to stream magnet / .torrent links directly.',
       };
     }
+
+    const submitTorrent = async (): Promise<{
+      result?: boolean | number;
+      user_torrent_id?: number;
+      title?: string;
+      error?: string;
+    }> => {
+      if (input.torrentBuffer) {
+        const accessToken = await this.getValidAccessToken();
+        const form = new FormData();
+        form.append('access_token', accessToken);
+        form.append('func', 'add_torrent');
+        form.append(
+          'torrent_file',
+          new Blob([new Uint8Array(input.torrentBuffer)], { type: 'application/x-bittorrent' }),
+          input.torrentFileName || 'upload.torrent',
+        );
+        const resp = await fetch('https://www.seedr.cc/oauth_test/resource.php', {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(10000),
+        });
+        return (await resp.json().catch(() => ({}))) as {
+          result?: boolean | number;
+          user_torrent_id?: number;
+          title?: string;
+          error?: string;
+        };
+      }
+      if (input.magnetUri) {
+        return this.callResource<{
+          result?: boolean | number;
+          user_torrent_id?: number;
+          title?: string;
+          error?: string;
+        }>('add_torrent', {
+          torrent_magnet: input.magnetUri,
+        });
+      }
+      return { result: false, error: 'missing_input' };
+    };
 
     try {
       const rootBefore = await this.callResource<SeedrFolderResponse>('folder');
@@ -486,29 +562,22 @@ export class SeedrCloudClient {
         }
       }
 
-      let addedRes: { result?: boolean | number; user_torrent_id?: number; title?: string; error?: string };
-      if (input.torrentBuffer) {
-        const accessToken = await this.getValidAccessToken();
-        const form = new FormData();
-        form.append('access_token', accessToken);
-        form.append('func', 'add_torrent');
-        form.append(
-          'torrent_file',
-          new Blob([new Uint8Array(input.torrentBuffer)], { type: 'application/x-bittorrent' }),
-          input.torrentFileName || 'upload.torrent',
-        );
-        const resp = await fetch('https://www.seedr.cc/oauth_test/resource.php', {
-          method: 'POST',
-          body: form,
-          signal: AbortSignal.timeout(10000),
-        });
-        addedRes = (await resp.json().catch(() => ({}))) as typeof addedRes;
-      } else if (input.magnetUri) {
-        addedRes = await this.callResource<typeof addedRes>('add_torrent', {
-          torrent_magnet: input.magnetUri,
-        });
-      } else {
+      if (!input.torrentBuffer && !input.magnetUri) {
         return { status: 'error', message: 'Provide a magnet link or .torrent file.' };
+      }
+
+      let addedRes = await submitTorrent();
+      const isSpaceErr =
+        addedRes.result === false &&
+        addedRes.error &&
+        (addedRes.error === 'not_enough_space_added_to_wishlist' || addedRes.error.includes('space'));
+
+      // LRU space cleanup: automatically remove oldest cached Seedr folders when free tier fills up, then retry
+      if (isSpaceErr) {
+        const freed = await this.freeOldestSeedrFolders(input.targetName);
+        if (freed) {
+          addedRes = await submitTorrent();
+        }
       }
 
       if (addedRes.result === false && addedRes.error) {
@@ -517,7 +586,7 @@ export class SeedrCloudClient {
           message:
             addedRes.error === 'not_enough_space_added_to_wishlist' ||
             addedRes.error.includes('space')
-              ? 'Seedr Cloud storage is full — free up space in Seedr to convert new torrents.'
+              ? 'Seedr Cloud storage is full — clear older folders or upgrade Seedr storage.'
               : `Seedr error: ${addedRes.error}`,
         };
       }
