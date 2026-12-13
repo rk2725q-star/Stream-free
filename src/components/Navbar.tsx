@@ -149,7 +149,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
     { label: 'Movies', path: '/search?type=movie' },
     { label: 'Series', path: '/search?type=series' },
     { label: 'My List', path: '/my-list' },
-    { label: '15 PB Storage', path: '/my-storage' },
+    { label: 'My Storage', path: '/my-storage' },
   ];
 
   const displayName = profile?.name || user?.displayName || user?.email?.split('@')[0] || 'Account';
