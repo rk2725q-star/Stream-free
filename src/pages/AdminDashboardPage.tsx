@@ -82,6 +82,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     createContent,
     updateContent,
     deleteContent,
+    bulkDeleteContent,
     toggleFeatured,
   } = useCatalog();
 
@@ -140,6 +141,9 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [genreFilter, setGenreFilter] = useState<string>('all');
   const [industryFilter, setIndustryFilter] = useState<string>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBulkAction, setConfirmBulkAction] = useState<'selected' | 'all' | null>(null);
+  const [bulkDeleteBusy, setBulkDeleteBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -1035,10 +1039,78 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const handleDelete = async (item: ContentItem) => {
     try {
       await deleteContent(item.id);
+      setSelectedIds((prev) => prev.filter((id) => id !== item.id));
       toast.success(`Deleted "${item.title}"`);
       setConfirmDeleteId(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    }
+  };
+
+  const validSelectedIds = useMemo(() => {
+    const existingSet = new Set(items.map((i) => i.id));
+    return selectedIds.filter((id) => existingSet.has(id));
+  }, [items, selectedIds]);
+
+  const selectedSet = useMemo(() => new Set(validSelectedIds), [validSelectedIds]);
+
+  const allFilteredSelected =
+    filteredRows.length > 0 && filteredRows.every((row) => selectedSet.has(row.id));
+
+  const toggleSelectOne = (id: string) => {
+    setConfirmBulkAction(null);
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const toggleSelectAllFiltered = () => {
+    setConfirmBulkAction(null);
+    if (allFilteredSelected) {
+      const visibleSet = new Set(filteredRows.map((r) => r.id));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+      return;
+    }
+    const merged = new Set(validSelectedIds);
+    for (const row of filteredRows) merged.add(row.id);
+    setSelectedIds(Array.from(merged));
+  };
+
+  const handleBulkDeleteSelected = async () => {
+    if (validSelectedIds.length === 0) return;
+    setBulkDeleteBusy(true);
+    try {
+      const res = await bulkDeleteContent({ ids: validSelectedIds });
+      setSelectedIds([]);
+      setConfirmBulkAction(null);
+      toast.success(
+        `Deleted ${res.deletedCount} selected ${res.deletedCount === 1 ? 'title' : 'titles'}${
+          res.persistedToCloud ? ' & synced to Telegram Storage' : ''
+        }`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Bulk delete failed');
+    } finally {
+      setBulkDeleteBusy(false);
+    }
+  };
+
+  const handleDeleteAllCatalog = async () => {
+    if (items.length === 0) return;
+    setBulkDeleteBusy(true);
+    try {
+      const res = await bulkDeleteContent({ deleteAll: true });
+      setSelectedIds([]);
+      setConfirmBulkAction(null);
+      toast.success(
+        `Deleted all ${res.deletedCount} movies & series${
+          res.persistedToCloud ? ' & synced to Telegram Storage' : ''
+        }`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Delete all failed');
+    } finally {
+      setBulkDeleteBusy(false);
     }
   };
 
@@ -2273,10 +2345,28 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
         {/* Content Catalog Management Table */}
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900/40 overflow-hidden">
-          <div className="p-5 sm:p-6 border-b border-zinc-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <h2 className="font-display text-lg font-bold text-white">Catalog Library</h2>
+          <div className="p-5 sm:p-6 border-b border-zinc-800 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <h2 className="font-display text-lg font-bold text-white">
+                  Catalog Library ({items.length})
+                </h2>
+                {items.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={bulkDeleteBusy}
+                    onClick={() =>
+                      setConfirmBulkAction((prev) => (prev === 'all' ? null : 'all'))
+                    }
+                    className="min-h-8.5 px-3 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900/70 disabled:opacity-50 border border-red-800/70 text-xs font-semibold text-red-200 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete All Movies &amp; Series ({items.length})
+                  </button>
+                )}
+              </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto min-w-0">
+              <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto min-w-0">
               <div className="relative w-full sm:w-auto min-w-0">
                 <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
@@ -2341,13 +2431,110 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 ))}
               </select>
             </div>
+            </div>
+
+            {/* Multi-Select Action Bar */}
+            {(filteredRows.length > 0 || validSelectedIds.length > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={filteredRows.length === 0 || bulkDeleteBusy}
+                    onClick={toggleSelectAllFiltered}
+                    className="min-h-8 px-3 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 border border-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
+                  >
+                    {allFilteredSelected
+                      ? `Unselect Filtered (${filteredRows.length})`
+                      : `Select Filtered (${filteredRows.length})`}
+                  </button>
+                  {validSelectedIds.length > 0 && (
+                    <>
+                      <span className="text-xs font-semibold text-amber-300 font-mono-tabular">
+                        {validSelectedIds.length} selected
+                      </span>
+                      <button
+                        type="button"
+                        disabled={bulkDeleteBusy}
+                        onClick={() => {
+                          setSelectedIds([]);
+                          setConfirmBulkAction(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-400 hover:text-white cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {validSelectedIds.length > 0 && confirmBulkAction !== 'selected' && (
+                  <button
+                    type="button"
+                    disabled={bulkDeleteBusy}
+                    onClick={() => setConfirmBulkAction('selected')}
+                    className="min-h-8.5 px-3.5 py-1.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete Selected ({validSelectedIds.length})
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* 2-Step Confirmation Banner for Bulk Delete / Delete All */}
+            {confirmBulkAction && (
+              <div className="rounded-xl border border-red-500/45 bg-red-950/35 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <p className="text-red-100 font-medium">
+                  {confirmBulkAction === 'all'
+                    ? `Permanently delete ALL ${items.length} movies & series from Telegram Storage & all users?`
+                    : `Permanently delete ${validSelectedIds.length} selected ${
+                        validSelectedIds.length === 1 ? 'title' : 'titles'
+                      } from Telegram Storage & all users?`}
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={bulkDeleteBusy}
+                    onClick={() => setConfirmBulkAction(null)}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 font-medium cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkDeleteBusy}
+                    onClick={() =>
+                      void (confirmBulkAction === 'all'
+                        ? handleDeleteAllCatalog()
+                        : handleBulkDeleteSelected())
+                    }
+                    className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {bulkDeleteBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {confirmBulkAction === 'all'
+                      ? `Yes, Delete All (${items.length})`
+                      : `Confirm Delete (${validSelectedIds.length})`}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-zinc-800 text-xs font-medium text-zinc-400">
-                  <th className="py-3.5 px-5">Title</th>
+                  <th className="py-3.5 pl-5 pr-2 w-10">
+                    <input
+                      type="checkbox"
+                      checked={allFilteredSelected}
+                      disabled={filteredRows.length === 0 || bulkDeleteBusy}
+                      onChange={toggleSelectAllFiltered}
+                      aria-label="Select all filtered titles"
+                      className="w-4 h-4 accent-[#E50914] cursor-pointer rounded"
+                    />
+                  </th>
+                  <th className="py-3.5 px-4">Title</th>
                   <th className="py-3.5 px-3">Type</th>
                   <th className="py-3.5 px-3 text-right">Year</th>
                   <th className="py-3.5 px-3 text-right">IMDb</th>
@@ -2360,7 +2547,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               <tbody className="divide-y divide-zinc-800/70 text-sm">
                 {filteredRows.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-12 text-center text-sm text-zinc-400">
+                    <td colSpan={9} className="py-12 text-center text-sm text-zinc-400">
                       <Film className="w-6 h-6 text-zinc-600 mx-auto mb-2" />
                       {items.length === 0
                         ? 'No titles published yet. Upload your first movie or series above.'
@@ -2368,9 +2555,26 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     </td>
                   </tr>
                 ) : (
-                  filteredRows.map((item) => (
-                    <tr key={item.id} className="hover:bg-zinc-900/70 transition-colors">
-                      <td className="py-3 px-5">
+                  filteredRows.map((item) => {
+                    const isChecked = selectedSet.has(item.id);
+                    return (
+                      <tr
+                        key={item.id}
+                        className={`transition-colors ${
+                          isChecked ? 'bg-[#E50914]/10 hover:bg-[#E50914]/15' : 'hover:bg-zinc-900/70'
+                        }`}
+                      >
+                        <td className="py-3 pl-5 pr-2 w-10">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            disabled={bulkDeleteBusy}
+                            onChange={() => toggleSelectOne(item.id)}
+                            aria-label={`Select ${item.title}`}
+                            className="w-4 h-4 accent-[#E50914] cursor-pointer rounded"
+                          />
+                        </td>
+                        <td className="py-3 px-4">
                         <div className="flex items-center gap-3 min-w-50">
                           <div className="w-16 aspect-video rounded overflow-hidden bg-zinc-950 border border-zinc-800 shrink-0">
                             <MediaThumbnail
@@ -2483,7 +2687,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         </div>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

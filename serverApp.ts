@@ -1197,20 +1197,50 @@ class CatalogStore {
   }
 
   public async remove(id: string): Promise<boolean> {
+    const res = await this.removeMany({ ids: [id] });
+    return res.deletedIds.length > 0;
+  }
+
+  public async removeMany(options: {
+    ids?: string[];
+    deleteAll?: boolean;
+  }): Promise<{ deletedIds: string[]; persistedToCloud: boolean }> {
     await this.ensureSyncedBeforeWrite();
-    const next = this.items.filter((i) => i.id !== id);
-    if (next.length === this.items.length) return false;
-    this.deletedIds[id] = Date.now();
+    const now = Date.now();
+    const idSet = new Set(options.ids ?? []);
+    const removedIds: string[] = [];
+
+    const next = options.deleteAll
+      ? (() => {
+          for (const item of this.items) {
+            removedIds.push(item.id);
+            this.deletedIds[item.id] = now;
+          }
+          return [] as ServerContentItem[];
+        })()
+      : this.items.filter((item) => {
+          if (idSet.has(item.id)) {
+            removedIds.push(item.id);
+            this.deletedIds[item.id] = now;
+            return false;
+          }
+          return true;
+        });
+
+    if (removedIds.length === 0) {
+      return { deletedIds: [], persistedToCloud: true };
+    }
+
     this.items = next;
     this.version += 1;
     this.recomputeEtag();
     this.flushNow();
     this.broadcast();
-    const persisted = await this.pushToTelegramNow();
-    if (this.isTelegramEnabled() && !persisted) {
-      throw new Error(this.lastTelegramError || 'Failed to delete title from Telegram storage.');
+    const persistedToCloud = await this.pushToTelegramNow();
+    if (this.isTelegramEnabled() && !persistedToCloud) {
+      throw new Error(this.lastTelegramError || 'Failed to delete selected titles from Telegram storage.');
     }
-    return true;
+    return { deletedIds: removedIds, persistedToCloud };
   }
 
   public async recordView(id: string): Promise<boolean> {
@@ -2864,6 +2894,62 @@ export async function createStreamVaultApp(): Promise<Express> {
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to delete title from Telegram storage.',
+      });
+    }
+  });
+
+  app.post('/api/admin/contents/bulk-delete', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const { ids, deleteAll } = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      ids?: unknown;
+      deleteAll?: unknown;
+    };
+
+    if (deleteAll === true) {
+      try {
+        const result = await catalogStore.removeMany({ deleteAll: true });
+        res.json({
+          ok: true,
+          deletedCount: result.deletedIds.length,
+          deletedIds: result.deletedIds,
+          persistedToCloud: result.persistedToCloud,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to clear catalog from Telegram storage.',
+        });
+      }
+      return;
+    }
+
+    if (!Array.isArray(ids) || ids.length === 0) {
+      res.status(400).json({ error: 'Select at least one movie or series to delete.' });
+      return;
+    }
+
+    const validIds = Array.from(
+      new Set(
+        ids.filter(
+          (id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id),
+        ),
+      ),
+    ).slice(0, 2000);
+
+    if (validIds.length === 0) {
+      res.status(400).json({ error: 'No valid content IDs provided.' });
+      return;
+    }
+
+    try {
+      const result = await catalogStore.removeMany({ ids: validIds });
+      res.json({
+        ok: true,
+        deletedCount: result.deletedIds.length,
+        deletedIds: result.deletedIds,
+        persistedToCloud: result.persistedToCloud,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to delete selected titles from Telegram storage.',
       });
     }
   });

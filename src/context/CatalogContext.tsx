@@ -35,6 +35,10 @@ interface CatalogContextValue {
   createContent: (input: ContentFormInput) => Promise<{ id: string; persistedToCloud: boolean }>;
   updateContent: (id: string, input: ContentFormInput) => Promise<{ persistedToCloud: boolean }>;
   deleteContent: (id: string) => Promise<void>;
+  bulkDeleteContent: (options: {
+    ids?: string[];
+    deleteAll?: boolean;
+  }) => Promise<{ deletedCount: number; persistedToCloud: boolean }>;
   toggleFeatured: (item: ContentItem) => Promise<void>;
   fetchAutoMetadata: (
     title: string,
@@ -326,6 +330,63 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const bulkDeleteContent = useCallback(
+    async (options: {
+      ids?: string[];
+      deleteAll?: boolean;
+    }): Promise<{ deletedCount: number; persistedToCloud: boolean }> => {
+      const res = await fetch('/api/admin/contents/bulk-delete', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify(options),
+      });
+      const data = (await res.json()) as {
+        deletedCount?: number;
+        deletedIds?: string[];
+        persistedToCloud?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to delete selected titles.');
+      }
+
+      const now = Date.now();
+      const deletedList = Array.isArray(data.deletedIds)
+        ? data.deletedIds
+        : options.ids ?? [];
+      const removedSet = new Set(deletedList);
+
+      for (const id of deletedList) {
+        recentWritesRef.current.delete(id);
+        recentDeletesRef.current.set(id, now);
+      }
+
+      if (options.deleteAll) {
+        setServerItems((prev) => {
+          for (const item of prev) {
+            recentWritesRef.current.delete(item.id);
+            recentDeletesRef.current.set(item.id, now);
+          }
+          return [];
+        });
+        writeCachedCatalog([]);
+      } else {
+        setServerItems((prev) => {
+          const next = prev.filter((i) => !removedSet.has(i.id));
+          writeCachedCatalog(next);
+          return next;
+        });
+      }
+
+      return {
+        deletedCount: data.deletedCount ?? deletedList.length,
+        persistedToCloud: Boolean(data.persistedToCloud),
+      };
+    },
+    [],
+  );
+
   const toggleFeatured = useCallback(async (item: ContentItem): Promise<void> => {
     const nextFeatured = !item.featured;
     const res = await fetch(`/api/admin/contents/${encodeURIComponent(item.id)}/featured`, {
@@ -457,6 +518,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
         createContent,
         updateContent,
         deleteContent,
+        bulkDeleteContent,
         toggleFeatured,
         fetchAutoMetadata,
         publishUserContent,
