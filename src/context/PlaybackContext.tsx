@@ -126,7 +126,7 @@ export function buildShortTvStreamUrl(
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return {
     code,
-    shortUrl: `${origin}/t/${code}`,
+    shortUrl: `${origin}/${code.toLowerCase()}`,
   };
 }
 

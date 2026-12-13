@@ -13,6 +13,10 @@
       "destination": "/api/tv/stream/:code"
     },
     {
+      "source": "/:code([a-zA-Z]+[2-9][a-zA-Z0-9]+)",
+      "destination": "/api/tv/stream/:code"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index"
     },

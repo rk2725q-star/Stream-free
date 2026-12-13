@@ -50,7 +50,11 @@ import {
   patchMkvDefaultAudioTrack,
   type MkvAudioTrackInfo,
 } from './lib/mkvTracks.js';
-import { computeTvShortCode, normalizeTvCodeInput } from './src/lib/tvCode.js';
+import {
+  computeLegacyTvShortCode8,
+  computeTvShortCode,
+  normalizeTvCodeInput,
+} from './src/lib/tvCode.js';
 
 function isValidEmailFormat(email: unknown): email is string {
   return (
@@ -4285,23 +4289,144 @@ export async function createStreamVaultApp(): Promise<Express> {
       .replace(/'/g, '&apos;');
   }
 
+  async function readHtmlBody(resp: globalThis.Response): Promise<string> {
+    const reader = resp.body?.getReader();
+    let text = '';
+    if (reader) {
+      const decoder = new TextDecoder();
+      let bytes = 0;
+      while (bytes < 262_144) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        text += decoder.decode(value, { stream: true });
+      }
+      await reader.cancel().catch(() => undefined);
+    }
+    return text;
+  }
+
+  const directMediaExtractCache = new Map<
+    string,
+    { url: string; kind: 'hls' | 'video'; extractedFromHtml: boolean; expiresAt: number }
+  >();
+
+  async function resolveDirectMediaForExternalUrl(rawUrl: string): Promise<{
+    url: string;
+    kind: 'hls' | 'video';
+    extractedFromHtml: boolean;
+  }> {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /^\/api\/tg\/stream\//i.test(trimmed) || isMagnetUri(trimmed)) {
+      return { url: trimmed, kind: 'video', extractedFromHtml: false };
+    }
+    if (/\.m3u8(\?.*)?$/i.test(trimmed)) {
+      return { url: trimmed, kind: 'hls', extractedFromHtml: false };
+    }
+    if (/\.(mp4|mkv|m4v|webm|mov|avi|ts|m2ts)(\?.*)?$/i.test(trimmed)) {
+      return { url: trimmed, kind: 'video', extractedFromHtml: false };
+    }
+
+    const cached = directMediaExtractCache.get(trimmed);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { url: cached.url, kind: cached.kind, extractedFromHtml: cached.extractedFromHtml };
+    }
+
+    const storeAndReturn = (url: string, kind: 'hls' | 'video', extractedFromHtml: boolean) => {
+      if (directMediaExtractCache.size > 300) {
+        directMediaExtractCache.clear();
+      }
+      directMediaExtractCache.set(trimmed, {
+        url,
+        kind,
+        extractedFromHtml,
+        expiresAt: Date.now() + 5 * 60_000,
+      });
+      return { url, kind, extractedFromHtml };
+    };
+
+    try {
+      const { response, finalUrl } = await fetchWithSafeRedirects(trimmed, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-65535' },
+        signal: AbortSignal.timeout(7500),
+      });
+      const ct = (response.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('mpegurl') || ct.includes('x-mpegurl') || /\.m3u8(\?.*)?$/i.test(finalUrl)) {
+        await response.body?.cancel().catch(() => undefined);
+        return storeAndReturn(finalUrl, 'hls', false);
+      }
+
+      if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+        const html = await readHtmlBody(response);
+        let extractedMedia = extractDirectMediaFromHtml(html, finalUrl);
+        if (!extractedMedia) {
+          const nestedIframe = extractNestedIframeFromHtml(html, finalUrl);
+          if (nestedIframe && !detectKnownEmbedUrl(nestedIframe)) {
+            try {
+              const nestedFetch = await fetchWithSafeRedirects(nestedIframe, {
+                method: 'GET',
+                headers: { Range: 'bytes=0-16383' },
+                signal: AbortSignal.timeout(5500),
+              });
+              const nestedCt = (nestedFetch.response.headers.get('content-type') || '').toLowerCase();
+              if (nestedCt.includes('text/html')) {
+                const nestedHtml = await readHtmlBody(nestedFetch.response);
+                extractedMedia = extractDirectMediaFromHtml(nestedHtml, nestedFetch.finalUrl);
+              } else {
+                await nestedFetch.response.body?.cancel().catch(() => undefined);
+                extractedMedia = nestedFetch.finalUrl;
+              }
+            } catch {
+              // Ignore nested probe failure
+            }
+          }
+        }
+        if (extractedMedia) {
+          let resolvedUrl = extractedMedia;
+          let resolvedKind: 'hls' | 'video' = /\.m3u8(\?.*)?$/i.test(extractedMedia) ? 'hls' : 'video';
+          try {
+            const resolved = await resolveFinalMediaUrl(extractedMedia);
+            if (resolved.kind !== 'html') {
+              resolvedUrl = resolved.finalUrl;
+              resolvedKind = resolved.kind;
+            }
+          } catch {
+            // Keep extractedMedia
+          }
+          return storeAndReturn(resolvedUrl, resolvedKind, true);
+        }
+        return { url: finalUrl, kind: 'video', extractedFromHtml: false };
+      }
+
+      await response.body?.cancel().catch(() => undefined);
+      return storeAndReturn(finalUrl, 'video', false);
+    } catch {
+      return { url: trimmed, kind: 'video', extractedFromHtml: false };
+    }
+  }
+
   function findContentByTvCode(rawCode: string): {
     code: string;
     item: ServerContentItem;
     episode?: ServerSeriesEpisode;
   } | null {
     const clean = normalizeTvCodeInput(rawCode);
-    if (clean.length !== 8) return null;
+    if (clean.length !== 5 && clean.length !== 8) return null;
     const allItems = catalogStore.getSnapshot().items;
     for (const item of allItems) {
-      if (computeTvShortCode(item.title, item.id) === clean) {
-        return { code: clean, item };
+      const code5 = computeTvShortCode(item.title, item.id);
+      const code8 = computeLegacyTvShortCode8(item.title, item.id);
+      if (code5 === clean || code8 === clean) {
+        return { code: code5, item };
       }
       if (item.type === 'series' && Array.isArray(item.seasons)) {
         for (const s of item.seasons) {
           for (const ep of s.episodes) {
-            if (computeTvShortCode(item.title, item.id, ep.id) === clean) {
-              return { code: clean, item, episode: ep };
+            const epCode5 = computeTvShortCode(item.title, item.id, ep.id);
+            const epCode8 = computeLegacyTvShortCode8(item.title, item.id, ep.id);
+            if (epCode5 === clean || epCode8 === clean) {
+              return { code: epCode5, item, episode: ep };
             }
           }
         }
@@ -4396,7 +4521,11 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (epId) qParts.push(`ep=${encodeURIComponent(epId)}`);
     if (mirrorId) qParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
     const epSuffix = qParts.length > 0 ? `?${qParts.join('&')}` : '';
-    const absoluteStreamUrl = streamUrl.startsWith('/') ? `${baseOrigin}${streamUrl}` : streamUrl;
+    const extracted = await resolveDirectMediaForExternalUrl(streamUrl);
+    const resolvedStreamUrl = extracted.url;
+    const absoluteStreamUrl = resolvedStreamUrl.startsWith('/')
+      ? `${baseOrigin}${resolvedStreamUrl}`
+      : resolvedStreamUrl;
     const proxyStreamUrl = `${baseOrigin}/api/stream-proxy/${encodeURIComponent(rawId)}${epSuffix}`;
 
     const activeEp = epId
@@ -4436,7 +4565,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       match = findContentByTvCode(req.params.code || '');
     }
     if (!match) {
-      res.status(404).json({ error: 'Invalid or unknown 8-character TV stream code.' });
+      res.status(404).json({ error: 'Invalid or unknown TV stream code.' });
       return;
     }
 
@@ -4448,10 +4577,12 @@ export async function createStreamVaultApp(): Promise<Express> {
     const baseOrigin = `${originProto}://${String(host).split(',')[0].trim()}`;
 
     const rawUrl = resolved?.url || episode?.streamUrl || item.streamUrl;
-    const directUrl = rawUrl.startsWith('/') ? `${baseOrigin}${rawUrl}` : rawUrl;
+    const extracted = await resolveDirectMediaForExternalUrl(rawUrl);
+    const resolvedDirect = extracted.url;
+    const directUrl = resolvedDirect.startsWith('/') ? `${baseOrigin}${resolvedDirect}` : resolvedDirect;
     const epQuery = epId ? `?ep=${encodeURIComponent(epId)}` : '';
     const proxyUrl = `${baseOrigin}/api/stream-proxy/${encodeURIComponent(item.id)}${epQuery}`;
-    const shortStreamUrl = `${baseOrigin}/t/${code}`;
+    const shortStreamUrl = `${baseOrigin}/${code.toLowerCase()}`;
 
     res.json({
       code,
@@ -4484,7 +4615,7 @@ export async function createStreamVaultApp(): Promise<Express> {
   // Short 8-character TV & VLC Network Stream endpoint (/t/FALL8K3P or /api/tv/stream/FALL8K3P)
   const handleTvShortStream = async (req: Request, res: Response) => {
     const rawParam = (req.params.code || '').trim();
-    const extMatch = rawParam.match(/^([a-zA-Z0-9-]{6,12})\.(m3u8?|xspf|mp4|mkv|webm)$/i);
+    const extMatch = rawParam.match(/^([a-zA-Z0-9-]{4,12})\.(m3u8?|xspf|mp4|mkv|webm)$/i);
     const cleanCode = normalizeTvCodeInput(extMatch ? extMatch[1] : rawParam);
     const requestedExt = extMatch ? extMatch[2].toLowerCase() : '';
 
@@ -4496,7 +4627,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
     if (!match) {
       if (requestedExt || req.query.raw === '1') {
-        res.status(404).json({ error: 'Unknown 8-character TV code.' });
+        res.status(404).json({ error: 'Unknown TV code.' });
         return;
       }
       res.redirect(302, `/tv?code=${encodeURIComponent(cleanCode)}&notfound=1`);
@@ -4517,7 +4648,10 @@ export async function createStreamVaultApp(): Promise<Express> {
     const originProto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
     const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
     const baseOrigin = `${originProto}://${String(host).split(',')[0].trim()}`;
-    const absoluteStreamUrl = streamUrl.startsWith('/') ? `${baseOrigin}${streamUrl}` : streamUrl;
+    const extracted = await resolveDirectMediaForExternalUrl(streamUrl);
+    const absoluteStreamUrl = extracted.url.startsWith('/')
+      ? `${baseOrigin}${extracted.url}`
+      : extracted.url;
     const epQuery = epId ? `?ep=${encodeURIComponent(epId)}` : '';
     const proxyStreamUrl = `${baseOrigin}/api/stream-proxy/${encodeURIComponent(item.id)}${epQuery}`;
     const displayTitle = episode ? `${item.title} - Ep ${episode.episodeNumber}` : item.title;
@@ -4545,7 +4679,7 @@ export async function createStreamVaultApp(): Promise<Express> {
 
     if (isMediaPlayerUa || req.query.raw === '1' || /^(mp4|mkv|webm|m3u8)$/i.test(requestedExt)) {
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-      res.redirect(307, req.query.proxy === '1' ? proxyStreamUrl : absoluteStreamUrl);
+      res.redirect(302, req.query.proxy === '1' ? proxyStreamUrl : absoluteStreamUrl);
       return;
     }
 
@@ -4558,6 +4692,8 @@ export async function createStreamVaultApp(): Promise<Express> {
   app.head('/api/tv/stream/:code', handleTvShortStream);
   app.get('/t/:code', handleTvShortStream);
   app.head('/t/:code', handleTvShortStream);
+  app.get('/:code([a-zA-Z]+[2-9][a-zA-Z0-9]+)', handleTvShortStream);
+  app.head('/:code([a-zA-Z]+[2-9][a-zA-Z0-9]+)', handleTvShortStream);
 
   // Direct high-speed CDN or Telegram download (auto-resolves magnet via Custom Torrent Engine)
   app.get('/api/download/:id', async (req: Request, res: Response) => {
@@ -5135,7 +5271,11 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
       targetUrl = segParam;
     } else {
-      targetUrl = await resolveContentStreamUrl(id, epId, mirrorId);
+      const storedUrl = await resolveContentStreamUrl(id, epId, mirrorId);
+      if (storedUrl) {
+        const extracted = await resolveDirectMediaForExternalUrl(storedUrl);
+        targetUrl = extracted.url;
+      }
     }
 
     if (!targetUrl) {
