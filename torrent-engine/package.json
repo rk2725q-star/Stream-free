@@ -1,0 +1,14 @@
+{
+  "name": "streamvault-torrent-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted unlimited Torrent-to-HTTP Range streaming engine for StreamVault (no 2GB Seedr cap)",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "webtorrent": "1.9.7"
+  }
+}

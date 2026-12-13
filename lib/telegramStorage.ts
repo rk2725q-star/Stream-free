@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import QRCode from 'qrcode';
-import { Api, TelegramClient, client as tgClient, password as tgPassword, sessions as tgSessions } from 'telegram';
+import { Api, TelegramClient, client as tgClient, helpers, password as tgPassword, sessions as tgSessions } from 'telegram';
 import type { StringSession } from 'telegram/sessions/index.js';
 
 function normalizePhoneNumber(raw: string): string {
@@ -1317,6 +1317,201 @@ class DirectTelegramStorage {
       }
 
       return { buffer: media, mimeType, fileName };
+    });
+  }
+
+  private mediaMetaCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      totalBytes: number;
+      mimeType: string;
+      fileName: string;
+      isVideo: boolean;
+      dateMs: number;
+    }
+  >();
+
+  private extractDocInfo(msg: Api.Message): {
+    totalBytes: number;
+    mimeType: string;
+    fileName: string;
+    isVideo: boolean;
+  } | null {
+    if (!msg.document) return null;
+    const totalBytes = Number(msg.document.size?.toString?.() ?? msg.document.size ?? 0);
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+    let fileName = `telegram_video_${msg.id}.mp4`;
+    let isVideoAttr = false;
+    for (const attr of msg.document.attributes) {
+      if (attr instanceof Api.DocumentAttributeFilename && attr.fileName) {
+        fileName = attr.fileName;
+      }
+      if (attr instanceof Api.DocumentAttributeVideo) {
+        isVideoAttr = true;
+      }
+    }
+    const lower = fileName.toLowerCase();
+    let mimeType =
+      msg.document.mimeType && msg.document.mimeType !== 'application/octet-stream'
+        ? msg.document.mimeType
+        : 'application/octet-stream';
+    if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) mimeType = 'video/mp4';
+    else if (lower.endsWith('.mkv')) mimeType = 'video/x-matroska';
+    else if (lower.endsWith('.webm')) mimeType = 'video/webm';
+    else if (lower.endsWith('.mov')) mimeType = 'video/quicktime';
+    else if (lower.endsWith('.avi')) mimeType = 'video/x-msvideo';
+    else if (lower.endsWith('.ts') || lower.endsWith('.m2ts')) mimeType = 'video/mp2t';
+    else if (lower.endsWith('.png')) mimeType = 'image/png';
+    else if (lower.endsWith('.webp')) mimeType = 'image/webp';
+    else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mimeType = 'image/jpeg';
+
+    const isVideo =
+      isVideoAttr ||
+      mimeType.startsWith('video/') ||
+      /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|flv)$/i.test(fileName);
+
+    return { totalBytes, mimeType, fileName, isVideo };
+  }
+
+  public async inspectMediaById(
+    messageId: number,
+    chatOverride?: string,
+  ): Promise<{
+    totalBytes: number;
+    mimeType: string;
+    fileName: string;
+    isVideo: boolean;
+    dateMs: number;
+  } | null> {
+    const cacheKey = `${chatOverride || 'default'}:${messageId}`;
+    const cached = this.mediaMetaCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached;
+    }
+
+    return this.withReconnectRetry(async (client) => {
+      const target = await this.resolveTarget(client, chatOverride || this.targetChat);
+      const msgs = await client.getMessages(target, { ids: [messageId] });
+      const msg = msgs[0];
+      if (!msg || !(msg instanceof Api.Message)) return null;
+      const docInfo = this.extractDocInfo(msg);
+      if (!docInfo) return null;
+      const dateMs = (msg.date || Math.floor(Date.now() / 1000)) * 1000;
+      const entry = {
+        ...docInfo,
+        dateMs,
+        expiresAt: Date.now() + 60_000,
+      };
+      if (this.mediaMetaCache.size > 200) this.mediaMetaCache.clear();
+      this.mediaMetaCache.set(cacheKey, entry);
+      return entry;
+    });
+  }
+
+  public async streamMediaRange(
+    messageId: number,
+    start: number,
+    end: number,
+    onChunk: (chunk: Buffer) => Promise<void> | void,
+    chatOverride?: string,
+  ): Promise<{ totalBytes: number; mimeType: string; fileName: string } | null> {
+    return this.withReconnectRetry(async (client) => {
+      const target = await this.resolveTarget(client, chatOverride || this.targetChat);
+      const msgs = await client.getMessages(target, { ids: [messageId] });
+      const msg = msgs[0];
+      if (!msg || !(msg instanceof Api.Message) || !msg.document) return null;
+
+      const docInfo = this.extractDocInfo(msg);
+      if (!docInfo) return null;
+
+      const safeStart = Math.max(0, Math.min(start, docInfo.totalBytes - 1));
+      const safeEnd = Math.max(safeStart, Math.min(end, docInfo.totalBytes - 1));
+      let remaining = safeEnd - safeStart + 1;
+      const requestSize = 512 * 1024;
+      const chunkLimit = Math.ceil(remaining / requestSize) + 2;
+      const bigOffset = helpers.readBigIntFromBuffer(
+        helpers.toSignedLittleBuffer(safeStart, 8),
+        true,
+        false,
+      );
+
+      const iter = client.iterDownload({
+        file: msg.media,
+        offset: bigOffset,
+        requestSize,
+        chunkSize: requestSize,
+        limit: chunkLimit,
+      });
+
+      try {
+        for await (const raw of iter) {
+          if (remaining <= 0) break;
+          const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+          if (buf.length === 0) break;
+          const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+          await onChunk(slice);
+          remaining -= slice.length;
+          if (remaining <= 0) break;
+        }
+      } finally {
+        await iter.close().catch(() => undefined);
+      }
+
+      return {
+        totalBytes: docInfo.totalBytes,
+        mimeType: docInfo.mimeType,
+        fileName: docInfo.fileName,
+      };
+    });
+  }
+
+  public async listRecentVaultVideos(limit = 30): Promise<
+    Array<{
+      messageId: number;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      dateMs: number;
+      tgUrl: string;
+      streamUrl: string;
+      caption?: string;
+    }>
+  > {
+    if (!this.isReady()) return [];
+    return this.withReconnectRetry(async (client) => {
+      const target = await this.resolveTarget(client);
+      const msgs = await client.getMessages(target, { limit: Math.min(100, Math.max(20, limit * 3)) });
+      const results: Array<{
+        messageId: number;
+        fileName: string;
+        mimeType: string;
+        sizeBytes: number;
+        dateMs: number;
+        tgUrl: string;
+        streamUrl: string;
+        caption?: string;
+      }> = [];
+
+      for (const msg of msgs) {
+        if (!(msg instanceof Api.Message)) continue;
+        const caption = (msg.message || '').trim();
+        if (caption.startsWith('SV_KV:') || caption.startsWith('SV_THUMB:')) continue;
+        const info = this.extractDocInfo(msg);
+        if (!info || !info.isVideo) continue;
+        results.push({
+          messageId: msg.id,
+          fileName: info.fileName,
+          mimeType: info.mimeType,
+          sizeBytes: info.totalBytes,
+          dateMs: (msg.date || Math.floor(Date.now() / 1000)) * 1000,
+          tgUrl: `tg://msg/${msg.id}`,
+          streamUrl: `/api/tg/stream/${msg.id}`,
+          caption: caption || undefined,
+        });
+        if (results.length >= limit) break;
+      }
+      return results;
     });
   }
 }

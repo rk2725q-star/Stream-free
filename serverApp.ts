@@ -25,10 +25,9 @@ import {
   type ParsedTorrentInfo,
 } from './lib/torrentParser.js';
 import {
-  SeedrCloudClient,
-  type SeedrResolveResult,
-  type SeedrTokenState,
-} from './lib/seedrCloud.js';
+  CustomTorrentEngineClient,
+  type TorrentResolveResult,
+} from './lib/torrentEngine.js';
 import {
   addContentToPrivateFiles,
   autoOrganizeMxFolders,
@@ -344,6 +343,9 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
     return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
   }
   const trimmed = rawUrl.trim();
+  if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?)$/i.test(trimmed)) {
+    return { valid: true };
+  }
   if (/^magnet:/i.test(trimmed)) {
     if (!parseMagnetUri(trimmed)) {
       return { valid: false, reason: 'Invalid magnet URI (missing btih infohash).' };
@@ -357,20 +359,13 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
     return { valid: false, reason: 'Stream URL is not a valid URL.' };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { valid: false, reason: 'Stream URL must be http(s) or a magnet link.' };
+    return { valid: false, reason: 'Stream URL must be http(s), tg://msg/, or a magnet link.' };
   }
   const lowerPath = parsed.pathname.toLowerCase();
   if (/\.(zip|rar|7z)$/.test(lowerPath) || lowerPath.includes('/get_zip_')) {
     return {
       valid: false,
-      reason: 'Archive links (.zip/.rar) cannot stream. Open the folder in Seedr and copy the inner video/stream URL instead.',
-    };
-  }
-  if (parsed.hostname.toLowerCase().endsWith('seedr.cc') && lowerPath.startsWith('/app/')) {
-    return {
-      valid: false,
-      reason:
-        'Private Seedr account URLs (/app/...) require login cookies and cannot stream publicly. Copy the direct file CDN URL (ff_get/...) or player media URL instead.',
+      reason: 'Archive links (.zip/.rar) cannot stream. Provide the inner direct video URL, magnet link, or Telegram Vault file instead.',
     };
   }
   const hostname = parsed.hostname.toLowerCase();
@@ -1631,7 +1626,6 @@ interface StoredUserRecord {
   watchlist: string[];
   storageItemIds?: string[];
   fileSystem?: UserPrivateFileSystem;
-  seedrToken?: SeedrTokenState | null;
   watchHistory: ServerWatchProgress[];
   createdAtMs: number;
   updatedAtMs: number;
@@ -1825,18 +1819,6 @@ class UserStore {
     return user.watchlist;
   }
 
-  public async setSeedrToken(uid: string, token: SeedrTokenState | null): Promise<void> {
-    await this.ensureFresh(2000);
-    const user = this.findByUid(uid);
-    if (!user) return;
-    user.seedrToken = token;
-    user.updatedAtMs = Date.now();
-    this.flushNow();
-    if (telegramStorage.isReady()) {
-      await telegramStorage.kvPut('streamvault_users', this.users).catch(() => undefined);
-    }
-  }
-
   public async addStorageItem(
     uid: string,
     contentId: string,
@@ -1940,7 +1922,7 @@ export async function createStreamVaultApp(): Promise<Express> {
 
   const catalogStore = new CatalogStore(dataDir);
   const userStore = new UserStore(dataDir);
-  const seedrCloud = new SeedrCloudClient(telegramStorage);
+  const torrentEngine = new CustomTorrentEngineClient(telegramStorage);
   const resolvedMagnetCache = new Map<string, { url: string; expiresAt: number }>();
 
   let adminConfigLoaded = false;
@@ -2087,15 +2069,29 @@ export async function createStreamVaultApp(): Promise<Express> {
   });
 
   // ── User 15 PB Cloud Storage, Auto-Metadata, Quality & Deduplicated Publish ──
+  function extractTelegramStreamMessageId(rawUrl: string): number | null {
+    const m = rawUrl.trim().match(/^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)(\d{1,20})/i);
+    if (!m) return null;
+    const id = Number(m[1]);
+    return Number.isInteger(id) && id > 0 ? id : null;
+  }
+
   async function checkStreamUrlAlive(url: string): Promise<boolean> {
-    if (/^magnet:\?xt=urn:btih:/i.test(url.trim())) return true;
+    const trimmed = url.trim();
+    if (/^magnet:\?xt=urn:btih:/i.test(trimmed)) return true;
+    const tgId = extractTelegramStreamMessageId(trimmed);
+    if (tgId) {
+      if (!telegramStorage.isReady()) return false;
+      const meta = await telegramStorage.inspectMediaById(tgId).catch(() => null);
+      return Boolean(meta);
+    }
     try {
       const check = validateStreamUrlSafety(url);
       if (!check.valid) return false;
       const { response } = await fetchWithSafeRedirects(url, {
         method: 'GET',
         headers: { Range: 'bytes=0-1' },
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(6000),
       });
       await response.body?.cancel().catch(() => undefined);
       return response.ok || response.status === 206;
@@ -2123,6 +2119,21 @@ export async function createStreamVaultApp(): Promise<Express> {
         printLabel: mag?.printLabel ?? pr.label,
         sizeBytes: mag?.sizeBytes,
       };
+    }
+    const tgMsgId = extractTelegramStreamMessageId(trimmed);
+    if (tgMsgId && telegramStorage.isReady()) {
+      const tgMeta = await telegramStorage.inspectMediaById(tgMsgId).catch(() => null);
+      if (tgMeta) {
+        const tgQuality = inferQualityFromTextOrUrl(tgMeta.fileName);
+        const tgPrint = inferPrintTypeFromTextOrUrl(tgMeta.fileName);
+        return {
+          quality: tgQuality || null,
+          source: tgQuality ? 'header' : null,
+          printType: tgPrint.printType,
+          printLabel: tgPrint.label,
+          sizeBytes: tgMeta.totalBytes,
+        };
+      }
     }
     const textQuality = inferQualityFromTextOrUrl(trimmed);
     const textPrint = inferPrintTypeFromTextOrUrl(trimmed);
@@ -2316,28 +2327,32 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
 
-    // If user pasted a magnet URI directly and Seedr Cloud is linked, auto-convert cached/ready torrents immediately
+    // If user pasted a tg://msg/<id> URL, normalize cleanly; if magnet URI & Custom Torrent Engine is linked, resolve immediately
     let resolvedSizeBytes = typeof body.sizeBytes === 'number' && body.sizeBytes > 0 ? body.sizeBytes : undefined;
     let sourceMagnet =
       typeof body.sourceMagnet === 'string' && /^magnet:\?xt=urn:btih:/i.test(body.sourceMagnet.trim())
         ? body.sourceMagnet.trim()
         : undefined;
 
-    if (/^magnet:\?xt=urn:btih:/i.test(rawStreamUrl)) {
+    const tgMsgId = extractTelegramStreamMessageId(rawStreamUrl);
+    if (tgMsgId) {
+      rawStreamUrl = `/api/tg/stream/${tgMsgId}`;
+      if (!resolvedSizeBytes && telegramStorage.isReady()) {
+        const tgMeta = await telegramStorage.inspectMediaById(tgMsgId).catch(() => null);
+        if (tgMeta?.totalBytes) resolvedSizeBytes = tgMeta.totalBytes;
+      }
+    } else if (/^magnet:\?xt=urn:btih:/i.test(rawStreamUrl)) {
       sourceMagnet = rawStreamUrl;
       const magParsed = parseMagnetUri(rawStreamUrl);
       if (magParsed?.sizeBytes && !resolvedSizeBytes) resolvedSizeBytes = magParsed.sizeBytes;
-      const activeSeedr = await getSeedrClientForRequest(req);
-      if (await activeSeedr.isConfigured()) {
-        const seedrAttempt = await activeSeedr.resolveTorrentToStream({
-          magnetUri: rawStreamUrl,
-          targetName: magParsed?.name || rawTitle,
-          waitMs: 5500,
-        });
-        if (seedrAttempt.status === 'ready' && seedrAttempt.streamUrl) {
-          rawStreamUrl = seedrAttempt.streamUrl;
-          if (seedrAttempt.sizeBytes) resolvedSizeBytes = seedrAttempt.sizeBytes;
-        }
+      const engineAttempt = await torrentEngine.resolveTorrentToStream({
+        magnetUri: rawStreamUrl,
+        targetName: magParsed?.name || rawTitle,
+        waitMs: 5500,
+      });
+      if (engineAttempt.status === 'ready' && engineAttempt.streamUrl) {
+        rawStreamUrl = engineAttempt.streamUrl;
+        if (engineAttempt.sizeBytes) resolvedSizeBytes = engineAttempt.sizeBytes;
       }
     }
 
@@ -2989,7 +3004,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.json({ ok: true, count: catalogStore.getSnapshot().items.length });
   });
 
-  // ── Seedr Cloud Torrent-to-Stream Engine & Magnet/.torrent Resolver ─────────
+  // ── Custom Unlimited Torrent Engine & Telegram Vault Streaming ──────────────
   async function hasUserOrAdminAuth(req: Request): Promise<boolean> {
     const cookies = parseCookies(req.headers.cookie);
     const bearerHeader = req.headers.authorization;
@@ -3002,139 +3017,57 @@ export async function createStreamVaultApp(): Promise<Express> {
     return Boolean(u);
   }
 
-  async function getSeedrClientForRequest(req?: Request): Promise<SeedrCloudClient> {
-    if (await seedrCloud.isConfigured()) {
-      return seedrCloud;
-    }
-    if (req) {
-      const user = await getRequestUser(req).catch(() => null);
-      if (user) {
-        return new SeedrCloudClient({
-          isReady: () => true,
-          kvGet: async <T,>() => ({ data: (user.seedrToken ?? null) as T | null }),
-          kvPut: async <T,>(_key: string, payload: T) => {
-            user.seedrToken = (payload as SeedrTokenState | null) ?? null;
-            await userStore.setSeedrToken(user.uid, user.seedrToken);
-          },
-        });
-      }
-    }
-    return seedrCloud;
-  }
-
-  app.get('/api/seedr/status', async (req: Request, res: Response) => {
-    const client = await getSeedrClientForRequest(req);
-    const status = await client.getStatus();
+  app.get('/api/torrent-engine/status', async (_req: Request, res: Response) => {
+    const status = await torrentEngine.getStatus();
     res.json(status);
   });
 
-  app.post('/api/user/seedr/device/start', verifyCsrfOrigin, async (req: Request, res: Response) => {
-    const user = await getRequestUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
+  app.post('/api/admin/torrent-engine/config', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const { url, secret } = req.body as { url?: unknown; secret?: unknown };
+    if (typeof url !== 'string' || !url.trim()) {
+      res.status(400).json({ error: 'Torrent Engine URL is required.' });
       return;
     }
     try {
-      const client = await getSeedrClientForRequest(req);
-      const code = await client.startDeviceAuth();
-      res.json({ ok: true, ...code });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start Seedr linking.' });
-    }
-  });
-
-  app.post('/api/user/seedr/device/poll', verifyCsrfOrigin, async (req: Request, res: Response) => {
-    const user = await getRequestUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    const { deviceCode } = req.body as { deviceCode?: unknown };
-    if (typeof deviceCode !== 'string' || !deviceCode.trim()) {
-      res.status(400).json({ error: 'Missing deviceCode.' });
-      return;
-    }
-    try {
-      const client = await getSeedrClientForRequest(req);
-      const result = await client.pollDeviceAuth(deviceCode.trim());
-      if (result.authorized) {
-        const status = await client.getStatus();
-        res.json({ ok: true, authorized: true, status });
-        return;
-      }
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Seedr poll failed.' });
-    }
-  });
-
-  app.post('/api/user/seedr/login', verifyCsrfOrigin, async (req: Request, res: Response) => {
-    const user = await getRequestUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    const { email, password } = req.body as { email?: unknown; password?: unknown };
-    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
-      res.status(400).json({ error: 'Seedr email and password are required.' });
-      return;
-    }
-    try {
-      const client = await getSeedrClientForRequest(req);
-      await client.loginWithPassword(email.trim(), password);
-      const status = await client.getStatus();
+      const status = await torrentEngine.setConfig(url, typeof secret === 'string' ? secret : '');
       res.json({ ok: true, status });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Seedr login failed.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Torrent Engine URL.' });
     }
   });
 
-  app.post('/api/admin/seedr/device/start', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
-    try {
-      const code = await seedrCloud.startDeviceAuth();
-      res.json({ ok: true, ...code });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start Seedr linking.' });
-    }
-  });
-
-  app.post('/api/admin/seedr/device/poll', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
-    const { deviceCode } = req.body as { deviceCode?: unknown };
-    if (typeof deviceCode !== 'string' || !deviceCode.trim()) {
-      res.status(400).json({ error: 'Missing deviceCode.' });
-      return;
-    }
-    try {
-      const result = await seedrCloud.pollDeviceAuth(deviceCode.trim());
-      if (result.authorized) {
-        const status = await seedrCloud.getStatus();
-        res.json({ ok: true, authorized: true, status });
-        return;
-      }
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Seedr poll failed.' });
-    }
-  });
-
-  app.post('/api/admin/seedr/login', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
-    const { email, password } = req.body as { email?: unknown; password?: unknown };
-    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
-      res.status(400).json({ error: 'Seedr email and password are required.' });
-      return;
-    }
-    try {
-      await seedrCloud.loginWithPassword(email.trim(), password);
-      const status = await seedrCloud.getStatus();
-      res.json({ ok: true, status });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Seedr login failed.' });
-    }
-  });
-
-  app.post('/api/admin/seedr/disconnect', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
-    await seedrCloud.clearAuth();
+  app.post('/api/admin/torrent-engine/disconnect', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
+    await torrentEngine.clearConfig();
     res.json({ ok: true });
+  });
+
+  app.get('/api/tg/videos', async (req: Request, res: Response) => {
+    if (!(await hasUserOrAdminAuth(req))) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    if (!telegramStorage.isReady()) {
+      res.json({ connected: false, videos: [] });
+      return;
+    }
+    try {
+      const videos = await telegramStorage.listRecentVaultVideos(35);
+      const enriched = videos.map((v) => {
+        const meta = extractReleaseDetailsFromName(v.fileName);
+        return {
+          ...v,
+          suggestedTitle: meta.title,
+          suggestedYear: meta.year,
+          quality: inferQualityFromTextOrUrl(v.fileName),
+          printType: inferPrintTypeFromTextOrUrl(v.fileName).printType,
+        };
+      });
+      res.json({ connected: true, videos: enriched });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to list Telegram Vault videos.',
+      });
+    }
   });
 
   app.post('/api/torrent/resolve', verifyCsrfOrigin, async (req: Request, res: Response) => {
@@ -3276,22 +3209,19 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
 
-    const activeSeedr = await getSeedrClientForRequest(req);
     const shouldConvert = resolveToStream !== false;
-    const seedr = shouldConvert
-      ? await activeSeedr.resolveTorrentToStream({
+    const engine = shouldConvert
+      ? await torrentEngine.resolveTorrentToStream({
           magnetUri: parsedTorrent.magnetUri,
           torrentBuffer: torrentBuf,
-          torrentFileName:
-            typeof fileName === 'string' && fileName.trim() ? fileName.trim() : `${parsedTorrent.name}.torrent`,
           targetName: parsedTorrent.name,
           waitMs: 7000,
         })
       : { status: 'unconfigured' as const };
 
-    if (seedr.status === 'ready' && seedr.streamUrl) {
+    if (engine.status === 'ready' && engine.streamUrl) {
       resolvedMagnetCache.set(parsedTorrent.magnetUri, {
-        url: seedr.streamUrl,
+        url: engine.streamUrl,
         expiresAt: Date.now() + 30 * 60_000,
       });
     }
@@ -3299,7 +3229,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.json({
       kind: 'torrent',
       parsed: parsedTorrent,
-      seedr,
+      engine,
     });
   });
 
@@ -3308,17 +3238,25 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
-    const folderId = req.query.folderId ? Number(req.query.folderId) : undefined;
-    const torrentId = req.query.torrentId ? Number(req.query.torrentId) : undefined;
+    const infoHash = typeof req.query.infoHash === 'string' ? req.query.infoHash.trim() : undefined;
+    const fileIdx = req.query.fileIdx !== undefined ? Number(req.query.fileIdx) : undefined;
     const targetName = typeof req.query.targetName === 'string' ? req.query.targetName.trim() : undefined;
     const contentId =
       typeof req.query.contentId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.contentId)
         ? req.query.contentId
         : undefined;
-    const activeSeedr = await getSeedrClientForRequest(req);
-    const status = await activeSeedr.checkTorrentProgress({
-      folderId: folderId && Number.isFinite(folderId) ? folderId : undefined,
-      torrentId: torrentId && Number.isFinite(torrentId) ? torrentId : undefined,
+    let magnetUri: string | undefined;
+    if (contentId) {
+      const existing = catalogStore.getById(contentId);
+      if (existing) {
+        if (/^magnet:/i.test(existing.streamUrl)) magnetUri = existing.streamUrl;
+        else if (existing.sourceMagnet) magnetUri = existing.sourceMagnet;
+      }
+    }
+    const status = await torrentEngine.checkTorrentProgress({
+      infoHash,
+      fileIdx: fileIdx !== undefined && Number.isFinite(fileIdx) ? fileIdx : undefined,
+      magnetUri,
       targetName,
     });
     if (status.status === 'ready' && status.streamUrl && contentId) {
@@ -3342,10 +3280,69 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Invalid Telegram message ID.' });
       return;
     }
+    const msgId = Number(rawId);
+    const wantsDownload = req.query.download === '1';
+
     try {
-      const media = await telegramStorage.downloadMediaById(Number(rawId));
+      const meta = await telegramStorage.inspectMediaById(msgId);
+      if (meta && (meta.isVideo || wantsDownload || req.headers.range || meta.totalBytes > 4 * 1024 * 1024)) {
+        const total = meta.totalBytes;
+        const safeName = path.basename(meta.fileName || `streamvault_${msgId}.mp4`).replace(/["\r\n]/g, '_');
+
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Type', meta.mimeType || 'video/mp4');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+        if (wantsDownload) {
+          res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+        }
+
+        const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 2 * 1024 * 1024 : 8 * 1024 * 1024;
+        const rangeHeader = req.headers.range;
+        let start = 0;
+        let end = Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
+        let statusCode = rangeHeader ? 206 : total > MAX_SERVERLESS_SLICE ? 206 : 200;
+
+        if (rangeHeader) {
+          const m = String(rangeHeader).match(/^bytes=(\d*)-(\d*)$/i);
+          if (!m) {
+            res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+            return;
+          }
+          start = m[1] ? Number(m[1]) : 0;
+          const requestedEnd = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+          if (!Number.isFinite(start) || !Number.isFinite(requestedEnd) || start > requestedEnd || start >= total) {
+            res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+            return;
+          }
+          end = Math.min(requestedEnd, start + MAX_SERVERLESS_SLICE - 1);
+          statusCode = 206;
+        }
+
+        const contentLength = end - start + 1;
+        res.status(statusCode);
+        if (statusCode === 206) {
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        }
+        res.setHeader('Content-Length', String(contentLength));
+
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+
+        await telegramStorage.streamMediaRange(msgId, start, end, async (chunk) => {
+          if (!res.writableEnded) {
+            res.write(chunk);
+          }
+        });
+        res.end();
+        return;
+      }
+
+      const media = await telegramStorage.downloadMediaById(msgId);
       if (!media) {
-        res.status(404).json({ error: 'Thumbnail not found.' });
+        res.status(404).json({ error: 'Media not found in Telegram Vault.' });
         return;
       }
       res.setHeader('Content-Type', media.mimeType);
@@ -3354,13 +3351,18 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.send(media.buffer);
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to fetch thumbnail from Telegram.',
-      });
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to stream media from Telegram.',
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   };
   app.get('/api/tg/media/:messageId', handleTelegramMediaGet);
   app.get('/api/tg/stream/:messageId', handleTelegramMediaGet);
+  app.head('/api/tg/stream/:messageId', handleTelegramMediaGet);
 
   app.get('/api/tg/file/:fileId', async (req: Request, res: Response) => {
     const fileId = req.params.fileId;
@@ -3646,58 +3648,51 @@ export async function createStreamVaultApp(): Promise<Express> {
     });
   }
 
-  async function resolvePlayableWithSeedrState(
+  async function resolvePlayableWithEngineState(
     rawUrl: string,
     sourceMagnet: string | undefined,
     title: string,
-    seedrClient?: SeedrCloudClient,
-  ): Promise<{ url: string; seedrResult?: SeedrResolveResult }> {
-    const isMagnet = /^magnet:\?xt=urn:btih:/i.test(rawUrl.trim());
-    let isExpiredSeedrUrl = false;
-    if (!isMagnet && sourceMagnet && /seedr\.cc\/ff_get\//i.test(rawUrl)) {
-      try {
-        const u = new URL(rawUrl);
-        const expSec = Number(u.searchParams.get('e') || '0');
-        if (Number.isFinite(expSec) && expSec > 0 && expSec <= Math.floor(Date.now() / 1000) + 60) {
-          isExpiredSeedrUrl = true;
-        }
-      } catch {
-        // Ignore parse error
-      }
+  ): Promise<{ url: string; engineResult?: TorrentResolveResult }> {
+    const tgId = extractTelegramStreamMessageId(rawUrl);
+    if (tgId) {
+      return { url: `/api/tg/stream/${tgId}` };
     }
 
-    if (!isMagnet && !isExpiredSeedrUrl) {
+    const isMagnet = /^magnet:\?xt=urn:btih:/i.test(rawUrl.trim());
+    let needsRefreshFromMagnet = false;
+    if (!isMagnet && sourceMagnet && /\/stream\/[a-f0-9]{40}\/\d+/i.test(rawUrl)) {
+      const alive = await checkStreamUrlAlive(rawUrl);
+      if (!alive) needsRefreshFromMagnet = true;
+    }
+
+    if (!isMagnet && !needsRefreshFromMagnet) {
       return { url: rawUrl };
     }
 
     const magnetToUse = isMagnet ? rawUrl.trim() : sourceMagnet!;
     const cached = resolvedMagnetCache.get(magnetToUse);
     if (cached && cached.expiresAt > Date.now()) {
-      return { url: cached.url, seedrResult: { status: 'ready', streamUrl: cached.url } };
+      return { url: cached.url, engineResult: { status: 'ready', streamUrl: cached.url } };
     }
 
-    const client = seedrClient ?? seedrCloud;
-    if (await client.isConfigured()) {
-      const magInfo = parseMagnetUri(magnetToUse);
-      const resolved = await client.resolveTorrentToStream({
-        magnetUri: magnetToUse,
-        targetName: magInfo?.name || title,
-        waitMs: 6500,
+    const magInfo = parseMagnetUri(magnetToUse);
+    const resolved = await torrentEngine.resolveTorrentToStream({
+      magnetUri: magnetToUse,
+      targetName: magInfo?.name || title,
+      waitMs: 6500,
+    });
+    if (resolved.status === 'ready' && resolved.streamUrl) {
+      resolvedMagnetCache.set(magnetToUse, {
+        url: resolved.streamUrl,
+        expiresAt: Date.now() + 30 * 60_000,
       });
-      if (resolved.status === 'ready' && resolved.streamUrl) {
-        resolvedMagnetCache.set(magnetToUse, {
-          url: resolved.streamUrl,
-          expiresAt: Date.now() + 30 * 60_000,
-        });
-        return { url: resolved.streamUrl, seedrResult: resolved };
-      }
-      return { url: rawUrl, seedrResult: { ...resolved, fileName: resolved.fileName || magInfo?.name || title } };
+      return { url: resolved.streamUrl, engineResult: resolved };
     }
     return {
       url: rawUrl,
-      seedrResult: {
-        status: 'unconfigured',
-        message: 'Connect Seedr Cloud (1-click device code) to stream magnet / .torrent links directly.',
+      engineResult: {
+        ...resolved,
+        fileName: resolved.fileName || magInfo?.name || title,
       },
     };
   }
@@ -3706,9 +3701,8 @@ export async function createStreamVaultApp(): Promise<Express> {
     rawUrl: string,
     sourceMagnet: string | undefined,
     title: string,
-    seedrClient?: SeedrCloudClient,
   ): Promise<string> {
-    const out = await resolvePlayableWithSeedrState(rawUrl, sourceMagnet, title, seedrClient);
+    const out = await resolvePlayableWithEngineState(rawUrl, sourceMagnet, title);
     return out.url;
   }
 
@@ -3716,8 +3710,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     contentId: string,
     episodeId?: string,
     mirrorId?: string,
-    req?: Request,
-  ): Promise<{ url: string; seedrResult?: SeedrResolveResult } | null> {
+  ): Promise<{ url: string; engineResult?: TorrentResolveResult } | null> {
     await catalogStore.ensureFresh();
     let fromStore = catalogStore.getById(contentId);
     if (!fromStore) {
@@ -3725,44 +3718,38 @@ export async function createStreamVaultApp(): Promise<Express> {
       fromStore = catalogStore.getById(contentId);
     }
     if (!fromStore) return null;
-    const activeSeedr = await getSeedrClientForRequest(req);
     const cleanEp = episodeId && /^[a-zA-Z0-9_-]{1,128}$/.test(episodeId) ? episodeId : undefined;
     if (cleanEp && fromStore.seasons) {
       for (const s of fromStore.seasons) {
         const found = s.episodes.find((e) => e.id === cleanEp);
         if (found?.streamUrl) {
-          return resolvePlayableWithSeedrState(found.streamUrl, fromStore.sourceMagnet, fromStore.title, activeSeedr);
+          return resolvePlayableWithEngineState(found.streamUrl, fromStore.sourceMagnet, fromStore.title);
         }
       }
     }
     if (mirrorId && Array.isArray(fromStore.backupSources)) {
       const mirror = fromStore.backupSources.find((b) => b.id === mirrorId);
       if (mirror?.streamUrl) {
-        return resolvePlayableWithSeedrState(
+        return resolvePlayableWithEngineState(
           mirror.streamUrl,
           mirror.sourceMagnet ?? fromStore.sourceMagnet,
           fromStore.title,
-          activeSeedr,
         );
       }
     }
     if (!fromStore.streamUrl) return null;
-    const primaryRes = await resolvePlayableWithSeedrState(
+    const primaryRes = await resolvePlayableWithEngineState(
       fromStore.streamUrl,
       fromStore.sourceMagnet,
       fromStore.title,
-      activeSeedr,
     );
-    const stillUnresolvedSeedrOrMagnet =
-      /^magnet:\?xt=urn:btih:/i.test(primaryRes.url) ||
-      (/seedr\.cc\/ff_get\//i.test(primaryRes.url) && !(await checkStreamUrlAlive(primaryRes.url)));
-    if (stillUnresolvedSeedrOrMagnet && Array.isArray(fromStore.backupSources) && fromStore.backupSources.length > 0) {
+    const stillUnresolvedMagnet = /^magnet:\?xt=urn:btih:/i.test(primaryRes.url);
+    if (stillUnresolvedMagnet && Array.isArray(fromStore.backupSources) && fromStore.backupSources.length > 0) {
       for (const backup of fromStore.backupSources) {
-        const candidate = await resolvePlayableWithSeedrState(
+        const candidate = await resolvePlayableWithEngineState(
           backup.streamUrl,
           backup.sourceMagnet,
           fromStore.title,
-          activeSeedr,
         );
         if (!/^magnet:/i.test(candidate.url) && (await checkStreamUrlAlive(candidate.url))) {
           return candidate;
@@ -3776,9 +3763,8 @@ export async function createStreamVaultApp(): Promise<Express> {
     contentId: string,
     episodeId?: string,
     mirrorId?: string,
-    req?: Request,
   ): Promise<string | null> {
-    const res = await resolveContentStreamWithState(contentId, episodeId, mirrorId, req);
+    const res = await resolveContentStreamWithState(contentId, episodeId, mirrorId);
     return res ? res.url : null;
   }
 
@@ -4040,9 +4026,15 @@ export async function createStreamVaultApp(): Promise<Express> {
       await catalogStore.syncFromTelegram();
       item = catalogStore.getById(rawId);
     }
-    const streamUrl = await resolveContentStreamUrl(rawId, epId, mirrorId, req);
+    const streamUrl = await resolveContentStreamUrl(rawId, epId, mirrorId);
     if (!item || !streamUrl) {
       res.status(404).send('Stream not found.');
+      return;
+    }
+    if (/^magnet:\?xt=urn:btih:/i.test(streamUrl)) {
+      res.status(503).json({
+        error: 'Torrent is buffering in Custom Torrent Engine or Engine URL is not linked yet.',
+      });
       return;
     }
 
@@ -4053,9 +4045,10 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (epId) qParts.push(`ep=${encodeURIComponent(epId)}`);
     if (mirrorId) qParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
     const epSuffix = qParts.length > 0 ? `?${qParts.join('&')}` : '';
+    const absoluteStreamUrl = streamUrl.startsWith('/') ? `${baseOrigin}${streamUrl}` : streamUrl;
     const targetPlayUrl = useProxy
       ? `${baseOrigin}/api/stream-proxy/${encodeURIComponent(rawId)}${epSuffix}`
-      : streamUrl;
+      : absoluteStreamUrl;
 
     const activeEp = epId
       ? item.seasons?.flatMap((s) => s.episodes).find((e) => e.id === epId)
@@ -4079,7 +4072,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.send(m3uContent);
   });
 
-  // Direct high-speed CDN download (auto-resolves magnet & refreshes expired Seedr URLs)
+  // Direct high-speed CDN or Telegram download (auto-resolves magnet via Custom Torrent Engine)
   app.get('/api/download/:id', async (req: Request, res: Response) => {
     const id = req.params.id;
     if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
@@ -4095,15 +4088,21 @@ export async function createStreamVaultApp(): Promise<Express> {
         ? req.query.mirror
         : undefined;
 
-    const resolvedUrl = await resolveContentStreamUrl(id, epId, mirrorId, req);
+    const resolvedUrl = await resolveContentStreamUrl(id, epId, mirrorId);
     if (!resolvedUrl) {
       res.status(404).json({ error: 'File stream not found.' });
       return;
     }
     if (/^magnet:\?xt=urn:btih:/i.test(resolvedUrl)) {
       res.status(503).json({
-        error: 'Torrent is still converting in Seedr Cloud (or Seedr is not linked yet). Please retry in a few seconds.',
+        error: 'Torrent is buffering in Custom Torrent Engine (or Engine URL is not linked yet). Please retry shortly.',
       });
+      return;
+    }
+    if (/^\/api\/tg\/stream\/\d+/i.test(resolvedUrl)) {
+      const joinChar = resolvedUrl.includes('?') ? '&' : '?';
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.redirect(302, `${resolvedUrl}${joinChar}download=1`);
       return;
     }
     const check = validateStreamUrlSafety(resolvedUrl);
@@ -4134,31 +4133,43 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (mirrorId) qParts.push(`mirror=${encodeURIComponent(mirrorId)}`);
     const epSuffix = qParts.length > 0 ? `?${qParts.join('&')}` : '';
 
-    const resolvedState = await resolveContentStreamWithState(id, epId, mirrorId, req);
+    const resolvedState = await resolveContentStreamWithState(id, epId, mirrorId);
     if (!resolvedState) {
       res.status(404).json({ error: 'Stream not found.' });
       return;
     }
     const streamUrl = resolvedState.url;
 
+    if (/^\/api\/tg\/stream\/\d+/i.test(streamUrl)) {
+      res.json({
+        kind: 'video',
+        directUrl: streamUrl,
+        proxyUrl: streamUrl,
+      });
+      return;
+    }
+
     if (/^magnet:\?xt=urn:btih:/i.test(streamUrl)) {
-      if (resolvedState.seedrResult?.status === 'downloading') {
+      if (resolvedState.engineResult?.status === 'downloading') {
         res.json({
-          kind: 'seedr_downloading',
-          progress: resolvedState.seedrResult.progress ?? 0,
-          torrentId: resolvedState.seedrResult.torrentId,
-          folderId: resolvedState.seedrResult.folderId,
-          targetName: resolvedState.seedrResult.fileName,
-          message: resolvedState.seedrResult.message,
+          kind: 'torrent_buffering',
+          progress: resolvedState.engineResult.progress ?? 0,
+          infoHash: resolvedState.engineResult.infoHash,
+          fileIdx: resolvedState.engineResult.fileIdx,
+          targetName: resolvedState.engineResult.fileName,
+          numPeers: resolvedState.engineResult.numPeers,
+          downloadSpeed: resolvedState.engineResult.downloadSpeed,
+          message: resolvedState.engineResult.message,
           directUrl: streamUrl,
         });
         return;
       }
-      if (resolvedState.seedrResult?.status === 'unconfigured') {
+      if (resolvedState.engineResult?.status === 'unconfigured') {
         res.json({
-          kind: 'seedr_unconfigured',
+          kind: 'torrent_engine_unconfigured',
           magnetUri: streamUrl,
-          message: resolvedState.seedrResult.message,
+          infoHash: resolvedState.engineResult.infoHash,
+          message: resolvedState.engineResult.message,
           directUrl: streamUrl,
         });
         return;
@@ -4463,7 +4474,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       })),
       message:
         outcome.scope === 'global_renewed'
-          ? 'Expired link detected & auto-renewed via Seedr magnet for all viewers!'
+          ? 'Expired link detected & auto-renewed via Custom Torrent Engine for all viewers!'
           : outcome.scope === 'global_promoted'
             ? 'Dead link verified — switched primary stream to a working backup mirror.'
             : chosenFallback
@@ -4506,16 +4517,13 @@ export async function createStreamVaultApp(): Promise<Express> {
         return;
       }
       magnetUri = input;
-      const activeSeedr = await getSeedrClientForRequest(req);
-      if (await activeSeedr.isConfigured()) {
-        const s = await activeSeedr.resolveTorrentToStream({
-          magnetUri: input,
-          targetName: parsedMeta.name || item.title,
-          waitMs: 6500,
-        });
-        if (s.status === 'ready' && s.streamUrl) {
-          resolvedStream = s.streamUrl;
-        }
+      const engineRes = await torrentEngine.resolveTorrentToStream({
+        magnetUri: input,
+        targetName: parsedMeta.name || item.title,
+        waitMs: 6500,
+      });
+      if (engineRes.status === 'ready' && engineRes.streamUrl) {
+        resolvedStream = engineRes.streamUrl;
       }
     }
 
@@ -4585,11 +4593,16 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
       targetUrl = segParam;
     } else {
-      targetUrl = await resolveContentStreamUrl(id, epId, mirrorId, req);
+      targetUrl = await resolveContentStreamUrl(id, epId, mirrorId);
     }
 
     if (!targetUrl) {
       res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+
+    if (/^\/api\/tg\/stream\/\d+/i.test(targetUrl)) {
+      res.redirect(307, targetUrl);
       return;
     }
 

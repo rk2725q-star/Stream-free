@@ -118,22 +118,21 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [tgDialogs, setTgDialogs] = useState<Array<{ id: string; title: string; type: string }>>([]);
   const [tgSyncing, setTgSyncing] = useState(false);
 
-  // Seedr Cloud Torrent-to-Stream Engine state
-  const [seedrStatus, setSeedrStatus] = useState<{
-    connected: boolean;
-    accountLabel?: string;
-    spaceMaxBytes?: number;
-    spaceUsedBytes?: number;
+  // Custom Unlimited Torrent Streaming Engine state (Replaces Seedr — Zero 2 GB Limit)
+  const [engineStatus, setEngineStatus] = useState<{
+    configured: boolean;
+    healthy: boolean;
+    url: string;
+    source: 'env' | 'kv' | 'none';
+    activeTorrents?: number;
+    diskUsedBytes?: number;
+    maxCacheBytes?: number;
     error?: string;
   } | null>(null);
-  const [seedrSetupOpen, setSeedrSetupOpen] = useState(false);
-  const [seedrAuthTab, setSeedrAuthTab] = useState<'device' | 'login'>('device');
-  const [seedrDeviceCode, setSeedrDeviceCode] = useState('');
-  const [seedrUserCode, setSeedrUserCode] = useState('');
-  const [seedrVerifyUrl, setSeedrVerifyUrl] = useState('https://www.seedr.cc/devices');
-  const [seedrEmail, setSeedrEmail] = useState('');
-  const [seedrPassword, setSeedrPassword] = useState('');
-  const [seedrBusy, setSeedrBusy] = useState(false);
+  const [engineSetupOpen, setEngineSetupOpen] = useState(false);
+  const [engineUrlInput, setEngineUrlInput] = useState('');
+  const [engineSecretInput, setEngineSecretInput] = useState('');
+  const [engineBusy, setEngineBusy] = useState(false);
   const [adminTorrentBusy, setAdminTorrentBusy] = useState(false);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -195,116 +194,75 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   useEffect(() => {
     if (authorized) {
       void refreshAdminStats();
-      void fetch('/api/seedr/status', { credentials: 'include' })
+      void fetch('/api/torrent-engine/status', { credentials: 'include' })
         .then((r) => r.json())
-        .then((d) => setSeedrStatus(d))
+        .then((d) => {
+          setEngineStatus(d);
+          if (d?.url) setEngineUrlInput(d.url);
+        })
         .catch(() => undefined);
     }
   }, [authorized, refreshAdminStats]);
 
-  const handleSeedrDeviceStart = async () => {
-    setSeedrBusy(true);
-    try {
-      const res = await fetch('/api/admin/seedr/device/start', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getAdminRequestHeaders(),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        deviceCode?: string;
-        userCode?: string;
-        verificationUrl?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.deviceCode || !data.userCode) {
-        throw new Error(data.error || 'Could not request Seedr code');
-      }
-      setSeedrDeviceCode(data.deviceCode);
-      setSeedrUserCode(data.userCode);
-      setSeedrVerifyUrl(data.verificationUrl || 'https://www.seedr.cc/devices');
-      toast.info(`Enter code ${data.userCode} on seedr.cc/devices, then click Verify & Connect`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Seedr code error');
-    } finally {
-      setSeedrBusy(false);
-    }
-  };
-
-  const handleSeedrDevicePoll = async () => {
-    if (!seedrDeviceCode) return;
-    setSeedrBusy(true);
-    try {
-      const res = await fetch('/api/admin/seedr/device/poll', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getAdminRequestHeaders(),
-        body: JSON.stringify({ deviceCode: seedrDeviceCode }),
-      });
-      const data = (await res.json()) as {
-        authorized?: boolean;
-        pending?: boolean;
-        status?: { connected: boolean; accountLabel?: string; spaceMaxBytes?: number; spaceUsedBytes?: number };
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || 'Seedr check failed');
-      if (data.authorized && data.status) {
-        setSeedrStatus(data.status);
-        setSeedrSetupOpen(false);
-        setSeedrDeviceCode('');
-        setSeedrUserCode('');
-        toast.success('Seedr Cloud Engine connected! Magnet & .torrent links now convert automatically.');
-      } else if (data.pending) {
-        toast.info('Waiting for approval on seedr.cc/devices...');
-      } else {
-        toast.error(data.error || 'Approval not completed');
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Seedr poll error');
-    } finally {
-      setSeedrBusy(false);
-    }
-  };
-
-  const handleSeedrLogin = async (e: React.FormEvent) => {
+  const handleSaveTorrentEngine = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSeedrBusy(true);
+    if (!engineUrlInput.trim()) return;
+    setEngineBusy(true);
     try {
-      const res = await fetch('/api/admin/seedr/login', {
+      const res = await fetch('/api/admin/torrent-engine/config', {
         method: 'POST',
         credentials: 'include',
         headers: getAdminRequestHeaders(),
-        body: JSON.stringify({ email: seedrEmail.trim(), password: seedrPassword }),
+        body: JSON.stringify({
+          url: engineUrlInput.trim(),
+          secret: engineSecretInput.trim(),
+        }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
-        status?: { connected: boolean; accountLabel?: string; spaceMaxBytes?: number; spaceUsedBytes?: number };
+        status?: {
+          configured: boolean;
+          healthy: boolean;
+          url: string;
+          source: 'env' | 'kv' | 'none';
+          activeTorrents?: number;
+          diskUsedBytes?: number;
+          maxCacheBytes?: number;
+          error?: string;
+        };
         error?: string;
       };
-      if (!res.ok || !data.status) throw new Error(data.error || 'Seedr login failed');
-      setSeedrStatus(data.status);
-      setSeedrSetupOpen(false);
-      setSeedrPassword('');
-      toast.success('Seedr Cloud Engine connected!');
+      if (!res.ok || !data.status) {
+        throw new Error(data.error || 'Could not save Torrent Engine URL');
+      }
+      setEngineStatus(data.status);
+      setEngineSetupOpen(false);
+      setEngineSecretInput('');
+      if (data.status.healthy) {
+        toast.success('Custom Unlimited Torrent Engine connected & verified!');
+      } else {
+        toast.info(`Saved Torrent Engine URL (${data.status.error || 'health check pending'}).`);
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Seedr login failed');
+      toast.error(err instanceof Error ? err.message : 'Unable to save Torrent Engine config');
     } finally {
-      setSeedrBusy(false);
+      setEngineBusy(false);
     }
   };
 
-  const handleSeedrDisconnect = async () => {
-    setSeedrBusy(true);
+  const handleDisconnectTorrentEngine = async () => {
+    setEngineBusy(true);
     try {
-      await fetch('/api/admin/seedr/disconnect', {
+      await fetch('/api/admin/torrent-engine/disconnect', {
         method: 'POST',
         credentials: 'include',
         headers: getAdminRequestHeaders(),
       });
-      setSeedrStatus({ connected: false });
-      toast.success('Seedr Cloud Engine disconnected');
+      setEngineStatus({ configured: false, healthy: false, url: '', source: 'none' });
+      setEngineUrlInput('');
+      toast.success('Custom Torrent Engine disconnected');
     } finally {
-      setSeedrBusy(false);
+      setEngineBusy(false);
     }
   };
 
@@ -341,12 +299,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
             !adminTouchedFields.has('industry') && p.language
               ? inferIndustryFromLanguage(p.language)
               : prev.industry,
-          streamUrl: data.seedr?.streamUrl || p.magnetUri,
+          streamUrl: data.engine?.streamUrl || p.magnetUri,
         }));
-        if (data.seedr?.status === 'ready' && data.seedr?.streamUrl) {
-          toast.success('Seedr converted torrent into direct playable stream URL!');
+        if (data.engine?.status === 'ready' && data.engine?.streamUrl) {
+          toast.success('Custom Torrent Engine converted torrent into direct playable stream URL!');
         } else {
-          toast.info(data.seedr?.message || 'Parsed torrent — saved magnet URI (auto-resolves on playback when Seedr completes).');
+          toast.info(data.engine?.message || 'Parsed torrent — saved magnet URI (auto-streams when Torrent Engine connects).');
         }
       }
     } catch (err) {
@@ -1747,135 +1705,100 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           </div>
         )}
 
-        {/* Seedr Cloud Torrent-to-Stream Engine Card */}
+        {/* Custom Unlimited Torrent-to-Stream Engine Card (Zero 2 GB Cap) */}
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 min-w-0">
-              <Magnet className={`w-4 h-4 mt-0.5 shrink-0 ${seedrStatus?.connected ? 'text-emerald-400' : 'text-amber-400'}`} />
+              <Magnet
+                className={`w-4 h-4 mt-0.5 shrink-0 ${
+                  engineStatus?.healthy
+                    ? 'text-emerald-400'
+                    : engineStatus?.configured
+                      ? 'text-amber-400'
+                      : 'text-zinc-400'
+                }`}
+              />
               <div className="min-w-0">
                 <p className="text-xs sm:text-sm font-semibold text-white">
-                  Seedr Cloud Torrent-to-Stream Engine{' '}
-                  <span className={seedrStatus?.connected ? 'text-emerald-400' : 'text-zinc-400'}>
-                    ({seedrStatus?.connected ? 'Connected' : 'Optional — Link for magnet/.torrent streaming'})
+                  Custom Unlimited Torrent Engine{' '}
+                  <span
+                    className={
+                      engineStatus?.healthy
+                        ? 'text-emerald-400'
+                        : engineStatus?.configured
+                          ? 'text-amber-400'
+                          : 'text-zinc-400'
+                    }
+                  >
+                    ({engineStatus?.healthy ? 'Online · Unlimited' : engineStatus?.configured ? 'Saved (Offline)' : 'Optional · No 2 GB Limit'})
                   </span>
                 </p>
                 <p className="text-xs text-zinc-400">
-                  {seedrStatus?.connected && seedrStatus.spaceMaxBytes
-                    ? `Used ${(seedrStatus.spaceUsedBytes! / 1e9).toFixed(2)} GB / ${(seedrStatus.spaceMaxBytes / 1e9).toFixed(2)} GB · Automatically converts magnet:? & .torrent links into Browser/VLC stream URLs.`
-                    : 'Link any free Seedr.cc account once so users & admins can paste magnet:? or .torrent links directly.'}
+                  {engineStatus?.configured
+                    ? `Endpoint: ${engineStatus.url}${
+                        typeof engineStatus.activeTorrents === 'number'
+                          ? ` · ${engineStatus.activeTorrents} active torrent(s)`
+                          : ''
+                      }`
+                    : 'Zero Seedr dependency. Run torrent-engine/ on a free Oracle Cloud VM or PC via Cloudflare Tunnel, OR stream free directly from Telegram Vault.'}
                 </p>
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {seedrStatus?.connected ? (
+              {engineStatus?.configured && engineStatus.source !== 'env' && (
                 <button
                   type="button"
-                  disabled={seedrBusy}
-                  onClick={() => void handleSeedrDisconnect()}
+                  disabled={engineBusy}
+                  onClick={() => void handleDisconnectTorrentEngine()}
                   className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-300 cursor-pointer"
                 >
-                  Disconnect Seedr
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setSeedrSetupOpen((v) => !v)}
-                  className="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-white cursor-pointer"
-                >
-                  {seedrSetupOpen ? 'Hide Seedr Setup' : 'Connect Seedr Cloud'}
+                  Disconnect
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setEngineSetupOpen((v) => !v)}
+                className="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-white cursor-pointer"
+              >
+                {engineSetupOpen ? 'Hide Setup' : engineStatus?.configured ? 'Update URL' : 'Connect Torrent Engine'}
+              </button>
             </div>
           </div>
 
-          {seedrSetupOpen && !seedrStatus?.connected && (
-            <div className="border-t border-zinc-800 pt-3 space-y-3">
-              <div className="flex items-center gap-2">
+          {engineSetupOpen && (
+            <form onSubmit={handleSaveTorrentEngine} className="border-t border-zinc-800 pt-3 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="url"
+                  required
+                  value={engineUrlInput}
+                  onChange={(e) => setEngineUrlInput(e.target.value)}
+                  placeholder="https://your-engine.trycloudflare.com or http://..."
+                  className="sm:col-span-2 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500"
+                />
+                <input
+                  type="password"
+                  value={engineSecretInput}
+                  onChange={(e) => setEngineSecretInput(e.target.value)}
+                  placeholder="Optional TORRENT_ENGINE_SECRET"
+                  className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] text-zinc-400">
+                  Start <code className="text-zinc-200">torrent-engine/server.mjs</code> (Node.js) on Oracle Always-Free VM or your PC +{' '}
+                  <code className="text-zinc-200">cloudflared tunnel --url http://localhost:8787</code>, then paste its HTTPS URL here.
+                </p>
                 <button
-                  type="button"
-                  onClick={() => setSeedrAuthTab('device')}
-                  className={`px-3 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                    seedrAuthTab === 'device' ? 'bg-[#E50914] text-white' : 'bg-zinc-900 text-zinc-400'
-                  }`}
+                  type="submit"
+                  disabled={engineBusy}
+                  className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  Device Code (Recommended)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSeedrAuthTab('login')}
-                  className={`px-3 py-1 rounded-md text-xs font-medium cursor-pointer ${
-                    seedrAuthTab === 'login' ? 'bg-[#E50914] text-white' : 'bg-zinc-900 text-zinc-400'
-                  }`}
-                >
-                  Seedr Email &amp; Password
+                  {engineBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Save &amp; Verify Engine
                 </button>
               </div>
-
-              {seedrAuthTab === 'device' ? (
-                <div className="space-y-2.5 text-xs">
-                  {!seedrUserCode ? (
-                    <button
-                      type="button"
-                      disabled={seedrBusy}
-                      onClick={() => void handleSeedrDeviceStart()}
-                      className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                    >
-                      {seedrBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      Generate Seedr Link Code
-                    </button>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950 p-3">
-                      <span>
-                        1. Open{' '}
-                        <a
-                          href={seedrVerifyUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-amber-300 underline inline-flex items-center gap-1"
-                        >
-                          seedr.cc/devices <ExternalLink className="w-3 h-3" />
-                        </a>{' '}
-                        &amp; enter code: <strong className="font-mono text-base text-white tracking-wider">{seedrUserCode}</strong>
-                      </span>
-                      <button
-                        type="button"
-                        disabled={seedrBusy}
-                        onClick={() => void handleSeedrDevicePoll()}
-                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer ml-auto"
-                      >
-                        {seedrBusy ? 'Checking...' : '2. Verify & Connect'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <form onSubmit={handleSeedrLogin} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <input
-                    type="email"
-                    required
-                    value={seedrEmail}
-                    onChange={(e) => setSeedrEmail(e.target.value)}
-                    placeholder="Seedr account email"
-                    className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
-                  />
-                  <input
-                    type="password"
-                    required
-                    value={seedrPassword}
-                    onChange={(e) => setSeedrPassword(e.target.value)}
-                    placeholder="Seedr password"
-                    className="px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
-                  />
-                  <button
-                    type="submit"
-                    disabled={seedrBusy}
-                    className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs font-semibold cursor-pointer"
-                  >
-                    {seedrBusy ? 'Signing In...' : 'Link Seedr Account'}
-                  </button>
-                </form>
-              )}
-            </div>
+            </form>
           )}
         </section>
 
@@ -2380,7 +2303,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     </label>
                   </div>
                   <p className="mt-1.5 text-[11px] text-zinc-400">
-                    Supports direct .m3u8/.mp4/Seedr links as well as magnet:? &amp; .torrent files when Seedr Cloud is linked.
+                    Supports direct .m3u8/.mp4/mkv links, Telegram Vault links (<code className="text-zinc-300">tg://msg/...</code>), as well as <code className="text-zinc-300">magnet:?</code> &amp; <code className="text-zinc-300">.torrent</code> files via your Custom Torrent Engine.
                   </p>
                 </div>
               ) : (

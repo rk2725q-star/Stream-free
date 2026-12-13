@@ -47,6 +47,10 @@ function readStoredPlaybackMode(): PlaybackMode {
 
 export function normalizeAbsoluteStreamUrl(targetUrl: string): string {
   const trimmed = targetUrl.split('#')[0].trim();
+  const tgMatch = trimmed.match(/^tg:\/\/msg\/(\d{1,20})(.*)$/i);
+  if (tgMatch && typeof window !== 'undefined') {
+    return `${window.location.origin}/api/tg/stream/${tgMatch[1]}${tgMatch[2] || ''}`;
+  }
   if (trimmed.startsWith('/') && typeof window !== 'undefined') {
     return `${window.location.origin}${trimmed}`;
   }
@@ -356,7 +360,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           const res = await fetch(`/api/stream-probe/${encodeURIComponent(content.id)}${epQuery}`);
           if (!res.ok) throw new Error('Probe failed');
           const data = (await res.json()) as StreamProbeResult;
-          if (data.kind !== 'seedr_downloading' && data.kind !== 'seedr_unconfigured') {
+          if (data.kind !== 'torrent_buffering' && data.kind !== 'torrent_engine_unconfigured') {
             probeCacheRef.current.set(key, data);
           }
           return data;
@@ -457,22 +461,22 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       }
 
       const data = await prefetchProbe(content, ep);
-      if (data.kind === 'seedr_unconfigured') {
+      if (data.kind === 'torrent_engine_unconfigured') {
         toast.error(
           data.message ||
-            'Connect Seedr Cloud (Admin Console or 1-Click in My Storage) to stream torrent/magnet links in VLC.',
+            'Torrent Engine is not linked yet. Upload/forward the video in Telegram Vault or connect your own Torrent Engine URL in Admin Console.',
         );
         return;
       }
-      if (data.kind === 'seedr_downloading') {
+      if (data.kind === 'torrent_buffering') {
         const toastId = toast.loading(
-          `Seedr Cloud converting torrent (${data.progress}%) — opening VLC when ready...`,
+          `Buffering torrent (${data.progress}%) — opening VLC when ready...`,
         );
         for (let attempt = 0; attempt < 20; attempt += 1) {
           await new Promise((r) => setTimeout(r, 2500));
           const qs = new URLSearchParams({ contentId: content.id });
-          if (data.folderId) qs.set('folderId', String(data.folderId));
-          if (data.torrentId) qs.set('torrentId', String(data.torrentId));
+          if (data.infoHash) qs.set('infoHash', data.infoHash);
+          if (typeof data.fileIdx === 'number') qs.set('fileIdx', String(data.fileIdx));
           if (data.targetName) qs.set('targetName', data.targetName);
           try {
             const stRes = await fetch(`/api/torrent/status?${qs.toString()}`, {
@@ -492,7 +496,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
             }
             if (typeof st.progress === 'number') {
               toast.loading(
-                `Seedr Cloud converting torrent (${st.progress}%) — opening VLC when ready...`,
+                `Buffering torrent (${st.progress}%) — opening VLC when ready...`,
                 { id: toastId },
               );
             }
@@ -501,7 +505,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           }
         }
         toast.dismiss(toastId);
-        toast.info('Seedr is still downloading this large torrent — retry Open in VLC in a few seconds.');
+        toast.info('Torrent is still connecting to peers — retry Open in VLC in a few seconds.');
         return;
       }
 

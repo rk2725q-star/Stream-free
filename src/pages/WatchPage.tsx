@@ -574,15 +574,15 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                   rel="noreferrer"
                   onClick={(e) => {
                     const isTorrentLike =
-                      effectiveProbe?.kind === 'seedr_downloading' ||
-                      effectiveProbe?.kind === 'seedr_unconfigured' ||
+                      effectiveProbe?.kind === 'torrent_buffering' ||
+                      effectiveProbe?.kind === 'torrent_engine_unconfigured' ||
                       /^magnet:/i.test(resolvedStreamUrl) ||
                       /\.torrent(\?|$)|attachment\.php/i.test(resolvedStreamUrl);
                     if (!isTorrentLike) return;
                     e.preventDefault();
-                    if (effectiveProbe?.kind === 'seedr_unconfigured') {
+                    if (effectiveProbe?.kind === 'torrent_engine_unconfigured') {
                       startBrowserLandscape();
-                      toast.info('Connect your free Seedr Cloud in the player to download or stream.');
+                      toast.info('Connect your Custom Torrent Engine in Admin Console, or upload/import via Telegram Vault.');
                       return;
                     }
                     if (downloadingTorrentBusy) return;
@@ -593,14 +593,16 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                     const downloadHref = `/api/download/${encodeURIComponent(content.id)}${q ? `?${q}` : ''}`;
                     void (async () => {
                       setDownloadingTorrentBusy(true);
-                      const toastId = toast.loading('Preparing Seedr Cloud download...');
+                      const toastId = toast.loading('Preparing Torrent Engine download...');
                       try {
                         for (let attempt = 0; attempt < 20; attempt++) {
                           const qs = new URLSearchParams({ contentId: content.id });
                           if (activeEpisode) qs.set('ep', activeEpisode.id);
-                          if (effectiveProbe?.kind === 'seedr_downloading') {
-                            if (effectiveProbe.folderId) qs.set('folderId', String(effectiveProbe.folderId));
-                            if (effectiveProbe.torrentId) qs.set('torrentId', String(effectiveProbe.torrentId));
+                          if (effectiveProbe?.kind === 'torrent_buffering') {
+                            if (effectiveProbe.infoHash) qs.set('infoHash', effectiveProbe.infoHash);
+                            if (typeof effectiveProbe.fileIdx === 'number') {
+                              qs.set('fileIdx', String(effectiveProbe.fileIdx));
+                            }
                             if (effectiveProbe.targetName) qs.set('targetName', effectiveProbe.targetName);
                           }
                           const res = await fetch(`/api/torrent/status?${qs.toString()}`, {
@@ -624,14 +626,14 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                             return;
                           }
                           if (statusData.status === 'unconfigured') {
-                            toast.error('Connect Seedr Cloud in player or Admin Console first.', {
+                            toast.error('Custom Torrent Engine is not linked yet.', {
                               id: toastId,
                             });
                             startBrowserLandscape();
                             return;
                           }
                           if (statusData.status === 'error') {
-                            toast.error(statusData.message || 'Seedr torrent conversion failed.', {
+                            toast.error(statusData.message || 'Torrent Engine buffering failed.', {
                               id: toastId,
                             });
                             return;
@@ -640,10 +642,10 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
                             typeof statusData.progress === 'number'
                               ? ` (${Math.round(statusData.progress)}%)`
                               : '';
-                          toast.loading(`Converting torrent in Seedr Cloud${pct}...`, { id: toastId });
+                          toast.loading(`Buffering torrent in Engine${pct}...`, { id: toastId });
                           await new Promise((r) => setTimeout(r, 2500));
                         }
-                        toast.info('Still converting in Seedr Cloud — try Download again shortly.', {
+                        toast.info('Still buffering in Torrent Engine — try Download again shortly.', {
                           id: toastId,
                         });
                       } finally {

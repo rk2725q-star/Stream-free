@@ -46,20 +46,45 @@ export type StreamProbeResult =
   | { kind: 'embed'; embedUrl: string; directUrl?: string }
   | { kind: 'webpage'; pageUrl: string; directUrl?: string }
   | {
-      kind: 'seedr_downloading';
+      kind: 'torrent_buffering';
       progress: number;
-      torrentId?: number;
-      folderId?: number;
+      infoHash?: string;
+      fileIdx?: number;
       targetName?: string;
+      numPeers?: number;
+      downloadSpeed?: number;
       message?: string;
       directUrl?: string;
     }
   | {
-      kind: 'seedr_unconfigured';
+      kind: 'torrent_engine_unconfigured';
       magnetUri: string;
+      infoHash?: string;
       message?: string;
       directUrl?: string;
     };
+
+export interface TelegramVaultVideoItem {
+  messageId: number;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  dateMs: number;
+  tgUrl: string;
+  streamUrl: string;
+  caption?: string;
+}
+
+export interface TorrentEngineStatus {
+  configured: boolean;
+  healthy: boolean;
+  url: string;
+  source: 'env' | 'kv' | 'none';
+  activeTorrents?: number;
+  diskUsedBytes?: number;
+  maxCacheBytes?: number;
+  error?: string;
+}
 
 export interface BackupStreamSource {
   id: string;

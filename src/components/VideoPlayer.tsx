@@ -204,11 +204,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [probing, setProbing] = useState(preloadedProbe ? false : true);
   const [useProxySource, setUseProxySource] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [seedrLinkBusy, setSeedrLinkBusy] = useState(false);
-  const [seedrDeviceCode, setSeedrDeviceCode] = useState<string | null>(null);
-  const [seedrUserCode, setSeedrUserCode] = useState<string | null>(null);
-  const [seedrVerifyUrl, setSeedrVerifyUrl] = useState('https://www.seedr.cc/devices');
-  const [seedrPairMsg, setSeedrPairMsg] = useState<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(false);
@@ -504,30 +499,33 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     };
   }, [content.id, effectiveStreamUrl, epQuery, preloadedProbe, probingExternal, retryNonce]);
 
-  const seedrDownloadingProbe = probe?.kind === 'seedr_downloading' ? probe : null;
+  const torrentBufferingProbe = probe?.kind === 'torrent_buffering' ? probe : null;
 
   useEffect(() => {
-    if (!seedrDownloadingProbe) return;
+    if (!torrentBufferingProbe) return;
     let cancelled = false;
     const pollTorrent = async () => {
       try {
         const qs = new URLSearchParams({ contentId: content.id });
         if (episode?.id) qs.set('ep', episode.id);
-        if (seedrDownloadingProbe.folderId) qs.set('folderId', String(seedrDownloadingProbe.folderId));
-        if (seedrDownloadingProbe.torrentId) qs.set('torrentId', String(seedrDownloadingProbe.torrentId));
-        if (seedrDownloadingProbe.targetName) qs.set('targetName', seedrDownloadingProbe.targetName);
+        if (torrentBufferingProbe.infoHash) qs.set('infoHash', torrentBufferingProbe.infoHash);
+        if (typeof torrentBufferingProbe.fileIdx === 'number') {
+          qs.set('fileIdx', String(torrentBufferingProbe.fileIdx));
+        }
+        if (torrentBufferingProbe.targetName) qs.set('targetName', torrentBufferingProbe.targetName);
         const res = await fetch(`/api/torrent/status?${qs.toString()}`, {
           credentials: 'include',
         });
         const data = (await res.json()) as {
           status?: string;
           progress?: number;
+          numPeers?: number;
           streamUrl?: string;
           message?: string;
         };
         if (cancelled) return;
         if (data.status === 'ready' && data.streamUrl) {
-          toast.success('Seedr Cloud stream ready — playing now!');
+          toast.success('Torrent stream ready — playing now!');
           setProbe({
             kind: /\.m3u8(\?|$)/i.test(data.streamUrl) ? 'hls' : 'video',
             directUrl: data.streamUrl,
@@ -538,24 +536,25 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         }
         if (data.status === 'unconfigured') {
           setProbe({
-            kind: 'seedr_unconfigured',
+            kind: 'torrent_engine_unconfigured',
             magnetUri: effectiveStreamUrl,
             message: data.message,
           });
           return;
         }
         if (data.status === 'error') {
-          setStreamError(data.message || 'Seedr Cloud conversion failed. Try VLC or repair link.');
+          setStreamError(data.message || 'Torrent Engine buffering failed. Try repair link.');
           return;
         }
         setProbe((prev) =>
-          prev?.kind === 'seedr_downloading'
+          prev?.kind === 'torrent_buffering'
             ? {
                 ...prev,
                 progress:
                   typeof data.progress === 'number'
                     ? Math.max(prev.progress, data.progress)
                     : prev.progress,
+                numPeers: typeof data.numPeers === 'number' ? data.numPeers : prev.numPeers,
                 message: data.message || prev.message,
               }
             : prev,
@@ -576,10 +575,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     effectiveStreamUrl,
     epQuery,
     episode?.id,
-    seedrDownloadingProbe?.folderId,
-    seedrDownloadingProbe?.targetName,
-    seedrDownloadingProbe?.torrentId,
-    Boolean(seedrDownloadingProbe),
+    torrentBufferingProbe?.fileIdx,
+    torrentBufferingProbe?.infoHash,
+    torrentBufferingProbe?.targetName,
+    Boolean(torrentBufferingProbe),
   ]);
 
   useEffect(() => {
@@ -594,8 +593,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     if (
       probe.kind === 'embed' ||
       probe.kind === 'webpage' ||
-      probe.kind === 'seedr_downloading' ||
-      probe.kind === 'seedr_unconfigured'
+      probe.kind === 'torrent_buffering' ||
+      probe.kind === 'torrent_engine_unconfigured'
     ) {
       return;
     }
@@ -879,8 +878,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       if (
         probe?.kind === 'embed' ||
         probe?.kind === 'webpage' ||
-        probe?.kind === 'seedr_downloading' ||
-        probe?.kind === 'seedr_unconfigured'
+        probe?.kind === 'torrent_buffering' ||
+        probe?.kind === 'torrent_engine_unconfigured'
       ) {
         if (e.key === 'Escape' && isExpanded) void exitLandscapeFullscreen(false);
         return;
@@ -1307,79 +1306,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     );
   }
 
-  const startUserSeedrPairing = async () => {
-    setSeedrLinkBusy(true);
-    setSeedrPairMsg(null);
-    try {
-      const res = await fetch('/api/user/seedr/device/start', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'StreamVault' },
-      });
-      const data = (await res.json()) as {
-        deviceCode?: string;
-        userCode?: string;
-        verificationUrl?: string;
-        error?: string;
-      };
-      if (res.status === 401) {
-        setSeedrPairMsg('Sign in first (top menu) to link your free Seedr Cloud account.');
-        toast.info('Please sign in first to link your free Seedr Cloud account.');
-        return;
-      }
-      if (!res.ok || !data.deviceCode || !data.userCode) {
-        throw new Error(data.error || 'Could not start Seedr pairing');
-      }
-      setSeedrDeviceCode(data.deviceCode);
-      setSeedrUserCode(data.userCode);
-      setSeedrVerifyUrl(data.verificationUrl || 'https://www.seedr.cc/devices');
-      setSeedrPairMsg(
-        `Enter code ${data.userCode} at seedr.cc/devices, then tap "Verify & Play".`,
-      );
-    } catch (err) {
-      setSeedrPairMsg(err instanceof Error ? err.message : 'Seedr pairing failed');
-    } finally {
-      setSeedrLinkBusy(false);
-    }
-  };
-
-  const pollUserSeedrPairing = async () => {
-    if (!seedrDeviceCode) return;
-    setSeedrLinkBusy(true);
-    setSeedrPairMsg(null);
-    try {
-      const res = await fetch('/api/user/seedr/device/poll', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'StreamVault',
-        },
-        body: JSON.stringify({ deviceCode: seedrDeviceCode }),
-      });
-      const data = (await res.json()) as {
-        connected?: boolean;
-        pending?: boolean;
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || 'Could not verify Seedr code');
-      if (data.connected) {
-        setSeedrDeviceCode(null);
-        setSeedrUserCode(null);
-        setSeedrPairMsg(null);
-        toast.success('Seedr Cloud linked! Converting torrent now...');
-        setRetryNonce((n) => n + 1);
-      } else {
-        setSeedrPairMsg('Still waiting — submit the code on seedr.cc/devices first, then tap Verify.');
-      }
-    } catch (err) {
-      setSeedrPairMsg(err instanceof Error ? err.message : 'Verification failed');
-    } finally {
-      setSeedrLinkBusy(false);
-    }
-  };
-
-  if (probe?.kind === 'seedr_downloading') {
+  if (probe?.kind === 'torrent_buffering') {
     const pct = Math.max(4, Math.min(99, Math.round(probe.progress || 0)));
     return (
       <div className="relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-800 shadow-2xl flex flex-col items-center justify-center p-6 text-center gap-4">
@@ -1398,13 +1325,14 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             Exit
           </button>
         )}
-        <div className="relative z-10 w-full max-w-md space-y-3 bg-black/60 backdrop-blur-md border border-zinc-800 rounded-xl p-5">
+        <div className="relative z-10 w-full max-w-md space-y-3 bg-black/65 backdrop-blur-md border border-zinc-800 rounded-xl p-5">
           <div className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-400">
             <Loader2 className="w-4 h-4 animate-spin" />
-            Seedr Cloud Torrent Conversion · {pct}%
+            Buffering Torrent Stream · {pct}%
+            {typeof probe.numPeers === 'number' ? ` (${probe.numPeers} peers)` : ''}
           </div>
           <p className="text-xs sm:text-sm text-zinc-200">
-            {probe.message || 'Converting torrent in Seedr Cloud — playback starts automatically once ready.'}
+            {probe.message || 'Connecting to peers — playback starts automatically once metadata is ready.'}
           </p>
           <div className="w-full h-2 rounded-full bg-zinc-800 overflow-hidden">
             <div
@@ -1436,7 +1364,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     );
   }
 
-  if (probe?.kind === 'seedr_unconfigured') {
+  if (probe?.kind === 'torrent_engine_unconfigured') {
     return (
       <div className="relative w-full aspect-video max-h-[78dvh] rounded-2xl overflow-hidden bg-zinc-950 border border-zinc-800 shadow-2xl flex flex-col items-center justify-center p-6 text-center gap-4">
         <img
@@ -1454,65 +1382,31 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             Exit
           </button>
         )}
-        <div className="relative z-10 w-full max-w-md space-y-3 bg-black/70 backdrop-blur-md border border-zinc-800 rounded-xl p-5">
+        <div className="relative z-10 w-full max-w-md space-y-3 bg-black/75 backdrop-blur-md border border-zinc-800 rounded-xl p-5">
           <p className="text-sm sm:text-base font-semibold text-white">
-            Connect Free Seedr Cloud to Stream Torrents
+            Custom Torrent Engine Not Connected Yet
           </p>
           <p className="text-xs text-zinc-300 leading-relaxed">
             {probe.message ||
-              'This title uses a torrent/magnet source. Connect your free Seedr Cloud in 1 click (or link global Seedr in Admin) to stream in Browser, VLC, and Download.'}
+              'Connect your own unlimited Torrent Engine URL in Admin Console, OR forward this video into your Telegram Vault channel (100% free) and repair/import it without any 2 GB cap.'}
           </p>
-          {seedrUserCode ? (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-3 space-y-2.5 text-left">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-zinc-300">Pairing Code:</span>
-                <span className="font-mono text-base font-bold tracking-widest text-emerald-300">
-                  {seedrUserCode}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <a
-                  href={seedrVerifyUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="flex-1 min-h-10 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  Open seedr.cc/devices
-                </a>
-                <button
-                  type="button"
-                  disabled={seedrLinkBusy}
-                  onClick={() => void pollUserSeedrPairing()}
-                  className="flex-1 min-h-10 px-3 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  {seedrLinkBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  Verify & Play
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={seedrLinkBusy}
-                onClick={() => void startUserSeedrPairing()}
-                className="min-h-11 px-4 py-2.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                {seedrLinkBusy && <Loader2 className="w-4 h-4 animate-spin" />}
-                1-Click Connect Free Seedr
-              </button>
-              <button
-                type="button"
-                onClick={() => void copyDirectUrl()}
-                className="min-h-11 px-4 py-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                Copy Magnet
-              </button>
-            </div>
-          )}
-          {seedrPairMsg && <p className="text-xs text-amber-300">{seedrPairMsg}</p>}
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => void copyDirectUrl()}
+              className="min-h-11 px-4 py-2.5 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Copy Magnet Link
+            </button>
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="min-h-11 px-4 py-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs sm:text-sm font-medium cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
         </div>
       </div>
     );
