@@ -150,6 +150,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
     { label: 'Series', path: '/search?type=series' },
     { label: 'My List', path: '/my-list' },
     { label: 'My Storage', path: '/my-storage' },
+    { label: 'File Links', path: '/file-links' },
     { label: 'TV Code', path: '/tv' },
   ];
 

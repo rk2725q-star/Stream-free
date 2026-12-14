@@ -9,10 +9,12 @@ import { CatalogProvider } from './context/CatalogContext';
 import { PlaybackProvider } from './context/PlaybackContext';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { AdminSecretPage } from './pages/AdminSecretPage';
+import { FileSharePage } from './pages/FileSharePage';
 import { HomePage } from './pages/HomePage';
 import { MyListPage } from './pages/MyListPage';
 import { MyStoragePage } from './pages/MyStoragePage';
 import { NotFoundPage } from './pages/NotFoundPage';
+import { PublicFileViewerPage } from './pages/PublicFileViewerPage';
 import { SearchPage } from './pages/SearchPage';
 import { TvConnectPage } from './pages/TvConnectPage';
 import { WatchPage } from './pages/WatchPage';
@@ -56,6 +58,11 @@ function StreamVaultRouter() {
     pageView = <MyListPage onNavigate={navigate} />;
   } else if (pathname === '/my-storage') {
     pageView = <MyStoragePage onNavigate={navigate} />;
+  } else if (pathname === '/file-links') {
+    pageView = <FileSharePage onNavigate={navigate} />;
+  } else if (pathname.startsWith('/f/')) {
+    const fileCode = decodeURIComponent(pathname.slice('/f/'.length).split('/')[0] || '');
+    pageView = <PublicFileViewerPage code={fileCode} onNavigate={navigate} />;
   } else if (pathname === '/tv') {
     pageView = <TvConnectPage queryString={search} onNavigate={navigate} />;
   } else if (pathname.startsWith('/watch/')) {

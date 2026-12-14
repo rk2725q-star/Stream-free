@@ -1387,6 +1387,15 @@ class DirectTelegramStorage {
     else if (lower.endsWith('.png')) mimeType = 'image/png';
     else if (lower.endsWith('.webp')) mimeType = 'image/webp';
     else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mimeType = 'image/jpeg';
+    else if (lower.endsWith('.pdf')) mimeType = 'application/pdf';
+    else if (lower.endsWith('.zip')) mimeType = 'application/zip';
+    else if (lower.endsWith('.apk')) mimeType = 'application/vnd.android.package-archive';
+    else if (lower.endsWith('.mp3')) mimeType = 'audio/mpeg';
+    else if (lower.endsWith('.m4a') || lower.endsWith('.aac')) mimeType = 'audio/mp4';
+    else if (lower.endsWith('.wav')) mimeType = 'audio/wav';
+    else if (lower.endsWith('.ogg')) mimeType = 'audio/ogg';
+    else if (lower.endsWith('.flac')) mimeType = 'audio/flac';
+    else if (lower.endsWith('.txt')) mimeType = 'text/plain; charset=utf-8';
 
     const isVideo =
       isVideoAttr ||
@@ -1535,6 +1544,242 @@ class DirectTelegramStorage {
       }
       return results;
     });
+  }
+
+  public async uploadFileToVault(
+    localFilePath: string,
+    fileName: string,
+    mimeType: string,
+  ): Promise<{ messageId: number; chatId: string; fileId?: string; sizeBytes: number }> {
+    const stat = fs.statSync(localFilePath);
+    if (this.sessionString && this.hasApiCredentials()) {
+      return this.withReconnectRetry(async (client) => {
+        const target = await this.resolveTarget(client);
+        const sent = await client.sendFile(target, {
+          file: localFilePath,
+          caption: `SV_PERM_FILE:${fileName}`,
+          forceDocument: true,
+          attributes: [new Api.DocumentAttributeFilename({ fileName })],
+          workers: 2,
+        });
+        const chatId = this.targetChat.trim() || 'me';
+        return { messageId: sent.id, chatId, sizeBytes: stat.size };
+      });
+    }
+
+    if (this.isBotModeActive()) {
+      if (stat.size > 49 * 1024 * 1024) {
+        throw new Error(
+          'Bot-only upload limit is 49 MB. Link an MTProto Telegram session in Admin Console for files up to 2 GB.',
+        );
+      }
+      const raw = fs.readFileSync(localFilePath);
+      const formData = new FormData();
+      formData.append('chat_id', this.targetChat.trim());
+      formData.append('caption', `SV_PERM_FILE:${fileName}`);
+      formData.append('disable_notification', 'true');
+      formData.append('document', new Blob([new Uint8Array(raw)], { type: mimeType }), fileName);
+      const sent = await this.botMultipartRequest<{
+        message_id: number;
+        document?: { file_id?: string };
+      }>('sendDocument', formData);
+      return {
+        messageId: sent.message_id,
+        chatId: this.targetChat.trim(),
+        fileId: sent.document?.file_id,
+        sizeBytes: stat.size,
+      };
+    }
+
+    throw new Error('Telegram Vault is not connected.');
+  }
+
+  public async archivePublicPostToVault(
+    tmeUrl: string,
+    fallbackName?: string,
+  ): Promise<{ messageId: number; chatId: string; fileName: string; mimeType: string; sizeBytes: number }> {
+    const m = tmeUrl
+      .trim()
+      .match(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_]{4,})\/(\d+)(?:\?.*)?$/i);
+    if (!m || m[1].toLowerCase() === 'c') {
+      throw new Error('Provide a valid public https://t.me/<channel>/<messageId> link.');
+    }
+    if (!(this.sessionString && this.hasApiCredentials())) {
+      throw new Error(
+        'MTProto Telegram session is required in Admin Console to import t.me/ posts directly.',
+      );
+    }
+
+    const sourcePeer = m[1];
+    const sourceMsgId = Number(m[2]);
+
+    return this.withReconnectRetry(async (client) => {
+      const msgs = await client.getMessages(sourcePeer, { ids: [sourceMsgId] });
+      const src = msgs[0];
+      if (!src || !(src instanceof Api.Message) || (!src.document && !src.photo)) {
+        throw new Error('No downloadable file, video, or document found on that Telegram post.');
+      }
+
+      const target = await this.resolveTarget(client);
+      const forwarded = await client.forwardMessages(target, {
+        messages: [sourceMsgId],
+        fromPeer: sourcePeer,
+        dropAuthor: true,
+      });
+      const archived = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+      const msgId = archived?.id || sourceMsgId;
+      const targetChatId = archived?.id ? this.targetChat.trim() || 'me' : sourcePeer;
+
+      const info = this.extractDocInfo(src);
+      if (info) {
+        return {
+          messageId: msgId,
+          chatId: targetChatId,
+          fileName: (fallbackName || '').trim() || info.fileName,
+          mimeType: info.mimeType,
+          sizeBytes: info.totalBytes,
+        };
+      }
+
+      return {
+        messageId: msgId,
+        chatId: targetChatId,
+        fileName: (fallbackName || '').trim() || `telegram_photo_${msgId}.jpg`,
+        mimeType: 'image/jpeg',
+        sizeBytes: 0,
+      };
+    });
+  }
+
+  public startPermanentLinkBotPoller(
+    onArchivedFile: (entry: {
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      tgChatId: string;
+      tgMessageId: number;
+      tgFileId?: string;
+      chatId: number;
+    }) => { code: string; baseUrl: string },
+  ): () => void {
+    if (process.env.VERCEL || process.env.NODE_ENV === 'test' || process.env.SV_BOT_POLLING === 'false') {
+      return () => {};
+    }
+    let stopped = false;
+    let offset = 0;
+
+    const runLoop = async () => {
+      while (!stopped) {
+        if (!this.isBotModeActive()) {
+          await new Promise((r) => setTimeout(r, 5000));
+          continue;
+        }
+        try {
+          const res = await fetch(
+            `https://api.telegram.org/bot${encodeURIComponent(this.botToken)}/getUpdates?offset=${offset}&timeout=20`,
+            { signal: AbortSignal.timeout(25000) },
+          );
+          if (!res.ok) {
+            await new Promise((r) => setTimeout(r, 4000));
+            continue;
+          }
+          const payload = (await res.json()) as {
+            ok?: boolean;
+            result?: Array<{
+              update_id: number;
+              message?: {
+                message_id: number;
+                chat: { id: number };
+                caption?: string;
+                document?: { file_id?: string; file_name?: string; mime_type?: string; file_size?: number };
+                video?: { file_id?: string; file_name?: string; mime_type?: string; file_size?: number };
+                audio?: { file_id?: string; file_name?: string; mime_type?: string; file_size?: number };
+                voice?: { file_id?: string; mime_type?: string; file_size?: number };
+                photo?: Array<{ file_id?: string; file_size?: number }>;
+              };
+            }>;
+          };
+          for (const upd of payload.result || []) {
+            offset = upd.update_id + 1;
+            const msg = upd.message;
+            if (!msg) continue;
+            if ((msg.caption || '').startsWith('SV_')) continue;
+
+            const media = msg.document || msg.video || msg.audio;
+            const topPhoto =
+              !media && Array.isArray(msg.photo) && msg.photo.length > 0
+                ? msg.photo[msg.photo.length - 1]
+                : undefined;
+            const voice = !media && !topPhoto ? msg.voice : undefined;
+            if (!media && !topPhoto && !voice) continue;
+
+            const fileName =
+              media?.file_name ||
+              (topPhoto ? `photo_${msg.message_id}.jpg` : voice ? `voice_${msg.message_id}.ogg` : `file_${msg.message_id}.bin`);
+            const mimeType =
+              media?.mime_type || voice?.mime_type || (topPhoto ? 'image/jpeg' : 'application/octet-stream');
+            const sizeBytes = media?.file_size || voice?.file_size || topPhoto?.file_size || 0;
+            const tgFileId = media?.file_id || voice?.file_id || topPhoto?.file_id;
+
+            const copyRes = await fetch(
+              `https://api.telegram.org/bot${encodeURIComponent(this.botToken)}/copyMessage`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  chat_id: this.targetChat.trim(),
+                  from_chat_id: msg.chat.id,
+                  message_id: msg.message_id,
+                }),
+                signal: AbortSignal.timeout(10000),
+              },
+            );
+            const copyData = (await copyRes.json()) as { ok?: boolean; result?: { message_id?: number } };
+            const archivedId = copyData.result?.message_id;
+            if (!copyData.ok || !archivedId) continue;
+
+            const { code, baseUrl } = onArchivedFile({
+              fileName,
+              mimeType,
+              sizeBytes,
+              tgChatId: this.targetChat.trim(),
+              tgMessageId: archivedId,
+              tgFileId,
+              chatId: msg.chat.id,
+            });
+            const origin = baseUrl.replace(/\/+$/, '');
+            const encName = encodeURIComponent(fileName);
+            const text = [
+              `StreamVault Permanent Link Created (Never Expires):`,
+              `Browser Player: ${origin}/f/${code}`,
+              `VLC / Direct Stream: ${origin}/api/files/stream/${code}/${encName}`,
+              `Download: ${origin}/api/files/stream/${code}/${encName}?download=1`,
+            ].join('\n');
+
+            await fetch(
+              `https://api.telegram.org/bot${encodeURIComponent(this.botToken)}/sendMessage`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  chat_id: msg.chat.id,
+                  reply_to_message_id: msg.message_id,
+                  text,
+                }),
+                signal: AbortSignal.timeout(10000),
+              },
+            ).catch(() => undefined);
+          }
+        } catch {
+          await new Promise((r) => setTimeout(r, 4000));
+        }
+      }
+    };
+
+    void runLoop();
+    return () => {
+      stopped = true;
+    };
   }
 }
 

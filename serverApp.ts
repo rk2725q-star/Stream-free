@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
@@ -2059,6 +2060,14 @@ class UserStore {
 export async function createStreamVaultApp(): Promise<Express> {
   const app = express();
   app.set('trust proxy', 1);
+  app.use('/api/files/chunk', (req: Request, res: Response, next: NextFunction) => {
+    const ct = (req.headers['content-type'] || '').toLowerCase();
+    if (req.method === 'POST' && !ct.includes('application/json')) {
+      express.raw({ type: '*/*', limit: '25mb' })(req, res, next);
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '4mb' }));
 
   const dataDir = process.env.VERCEL
@@ -2098,7 +2107,131 @@ export async function createStreamVaultApp(): Promise<Express> {
     await loadClaimedAdminIfNeeded();
     await catalogStore.syncFromTelegram();
     await userStore.syncFromTelegram();
+    await syncPermLinksFromTelegram();
   };
+
+  interface PermanentFileRecord {
+    id: string;
+    code: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    sourceKind: 'upload' | 'url_mirror' | 'tg_post' | 'tg_bot' | 'tg_vault';
+    tgChatId?: string;
+    tgMessageId?: number;
+    tgFileId?: string;
+    localFileName?: string;
+    originalSource?: string;
+    downloadsCount: number;
+    createdByUid?: string;
+    createdAtMs: number;
+  }
+
+  const permLinksFile = path.join(dataDir, 'permanent-files.json');
+  const permChunksRoot = path.join(uploadsDir, 'perm-chunks');
+  try {
+    if (!fs.existsSync(permChunksRoot)) fs.mkdirSync(permChunksRoot, { recursive: true });
+  } catch {
+    // Non-fatal
+  }
+
+  let permanentLinks: PermanentFileRecord[] = [];
+  let permSyncLoaded = false;
+
+  try {
+    if (fs.existsSync(permLinksFile)) {
+      const parsed = JSON.parse(fs.readFileSync(permLinksFile, 'utf8')) as PermanentFileRecord[];
+      if (Array.isArray(parsed)) permanentLinks = parsed;
+    }
+  } catch {
+    // Start fresh
+  }
+
+  const persistPermanentLinksLocal = () => {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = `${permLinksFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(permanentLinks, null, 2), 'utf8');
+      fs.renameSync(tmp, permLinksFile);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const syncPermLinksFromTelegram = async () => {
+    if (!telegramStorage.isReady()) return;
+    try {
+      const kv = await telegramStorage.kvGet<PermanentFileRecord[]>('streamvault_permanent_links');
+      if (kv.found && Array.isArray(kv.data)) {
+        const merged = new Map<string, PermanentFileRecord>();
+        for (const item of kv.data) merged.set(item.code, item);
+        for (const item of permanentLinks) {
+          if (!merged.has(item.code)) merged.set(item.code, item);
+        }
+        permanentLinks = Array.from(merged.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+        persistPermanentLinksLocal();
+      }
+      permSyncLoaded = true;
+    } catch {
+      // Ignore sync error
+    }
+  };
+
+  const pushPermLinksToTelegram = async () => {
+    persistPermanentLinksLocal();
+    if (!telegramStorage.isReady()) return;
+    try {
+      await telegramStorage.kvPut('streamvault_permanent_links', permanentLinks);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const addPermanentLinkRecord = (
+    input: Omit<PermanentFileRecord, 'id' | 'code' | 'downloadsCount' | 'createdAtMs'> & { code?: string },
+  ): PermanentFileRecord => {
+    let code = (input.code || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
+    if (!code) {
+      do {
+        code = crypto.randomBytes(6).toString('base64url').replace(/[-_]/g, '').slice(0, 8);
+      } while (permanentLinks.some((l) => l.code === code));
+    }
+    const rec: PermanentFileRecord = {
+      id: `pf_${crypto.randomBytes(4).toString('hex')}`,
+      code,
+      fileName: input.fileName || 'file.bin',
+      mimeType: input.mimeType || 'application/octet-stream',
+      sizeBytes: Math.max(0, Number(input.sizeBytes) || 0),
+      sourceKind: input.sourceKind,
+      ...(input.tgChatId ? { tgChatId: input.tgChatId } : {}),
+      ...(input.tgMessageId ? { tgMessageId: input.tgMessageId } : {}),
+      ...(input.tgFileId ? { tgFileId: input.tgFileId } : {}),
+      ...(input.localFileName ? { localFileName: input.localFileName } : {}),
+      ...(input.originalSource ? { originalSource: input.originalSource } : {}),
+      downloadsCount: 0,
+      ...(input.createdByUid ? { createdByUid: input.createdByUid } : {}),
+      createdAtMs: Date.now(),
+    };
+    permanentLinks.unshift(rec);
+    void pushPermLinksToTelegram();
+    return rec;
+  };
+
+  telegramStorage.startPermanentLinkBotPoller((entry) => {
+    const rec = addPermanentLinkRecord({
+      fileName: entry.fileName,
+      mimeType: entry.mimeType,
+      sizeBytes: entry.sizeBytes,
+      sourceKind: 'tg_bot',
+      tgChatId: entry.tgChatId,
+      tgMessageId: entry.tgMessageId,
+      ...(entry.tgFileId ? { tgFileId: entry.tgFileId } : {}),
+    });
+    const baseUrl =
+      (process.env.STREAMVAULT_PUBLIC_URL || '').trim() ||
+      `http://localhost:${Number(process.env.PORT) || 3000}`;
+    return { code: rec.code, baseUrl };
+  });
 
   // Warm-start sync when running as a persistent server; serverless handlers also call ensureFresh()
   if (!process.env.VERCEL) {
@@ -5795,6 +5928,538 @@ export async function createStreamVaultApp(): Promise<Express> {
         });
       }
     }
+  });
+
+  // ── Universal Permanent Non-Expiring File-to-Link & HTTP 206 Streaming ────
+
+  function inferMimeFromFileName(name: string, fallback = 'application/octet-stream'): string {
+    const low = name.toLowerCase();
+    if (low.endsWith('.mp4') || low.endsWith('.m4v')) return 'video/mp4';
+    if (low.endsWith('.mkv')) return 'video/x-matroska';
+    if (low.endsWith('.webm')) return 'video/webm';
+    if (low.endsWith('.mov')) return 'video/quicktime';
+    if (low.endsWith('.avi')) return 'video/x-msvideo';
+    if (low.endsWith('.ts') || low.endsWith('.m2ts')) return 'video/mp2t';
+    if (low.endsWith('.mp3')) return 'audio/mpeg';
+    if (low.endsWith('.m4a') || low.endsWith('.aac')) return 'audio/mp4';
+    if (low.endsWith('.wav')) return 'audio/wav';
+    if (low.endsWith('.ogg')) return 'audio/ogg';
+    if (low.endsWith('.flac')) return 'audio/flac';
+    if (low.endsWith('.png')) return 'image/png';
+    if (low.endsWith('.jpg') || low.endsWith('.jpeg')) return 'image/jpeg';
+    if (low.endsWith('.webp')) return 'image/webp';
+    if (low.endsWith('.pdf')) return 'application/pdf';
+    if (low.endsWith('.zip')) return 'application/zip';
+    if (low.endsWith('.apk')) return 'application/vnd.android.package-archive';
+    return fallback && fallback !== 'application/octet-stream' ? fallback : 'application/octet-stream';
+  }
+
+  app.post('/api/files/chunk/:uploadId/:chunkIndex', verifyCsrfOrigin, (req: Request, res: Response) => {
+    const uploadId = String(req.params.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const chunkIndex = Number(req.params.chunkIndex);
+    if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0) {
+      res.status(400).json({ error: 'Valid uploadId and chunkIndex required.' });
+      return;
+    }
+    const chunkBuf = Buffer.isBuffer(req.body) ? req.body : null;
+    if (!chunkBuf || chunkBuf.length === 0) {
+      res.status(400).json({ error: 'Raw binary chunk bytes required.' });
+      return;
+    }
+    const dir = path.join(permChunksRoot, uploadId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${String(chunkIndex).padStart(6, '0')}.part`), chunkBuf);
+    res.json({ ok: true, uploadId, chunkIndex, bytesReceived: chunkBuf.length });
+  });
+
+  app.get('/api/files/list', async (_req: Request, res: Response) => {
+    if (!permSyncLoaded && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+    }
+    res.json({ ok: true, links: permanentLinks });
+  });
+
+  app.get('/api/files/meta/:code', async (req: Request, res: Response) => {
+    const cleanCode = String(req.params.code || '').trim();
+    if (!permSyncLoaded && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+    }
+    const link = permanentLinks.find((l) => l.code === cleanCode);
+    if (!link) {
+      res.status(404).json({ error: 'Permanent file link not found.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      neverExpires: true,
+      link: {
+        id: link.id,
+        code: link.code,
+        fileName: link.fileName,
+        mimeType: link.mimeType,
+        sizeBytes: link.sizeBytes,
+        sourceKind: link.sourceKind,
+        downloadsCount: link.downloadsCount,
+        createdAtMs: link.createdAtMs,
+      },
+    });
+  });
+
+  app.post('/api/files/create', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const user = await getRequestUser(req);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      uploadId?: string;
+      fileName?: string;
+      mimeType?: string;
+      sourceUrl?: string;
+      tgMessageId?: number;
+    };
+
+    try {
+      // Mode 1: Direct archive of existing Telegram Vault message ID
+      if (body.tgMessageId && Number.isInteger(Number(body.tgMessageId))) {
+        const msgId = Number(body.tgMessageId);
+        const meta = await telegramStorage.inspectMediaById(msgId);
+        if (!meta) {
+          res.status(404).json({ error: 'Message ID not found in Telegram Vault.' });
+          return;
+        }
+        const rec = addPermanentLinkRecord({
+          fileName: (body.fileName || '').trim() || meta.fileName,
+          mimeType: meta.mimeType,
+          sizeBytes: meta.totalBytes,
+          sourceKind: 'tg_vault',
+          tgMessageId: msgId,
+          ...(user ? { createdByUid: user.uid } : {}),
+        });
+        await pushPermLinksToTelegram();
+        res.status(201).json({ ok: true, neverExpires: true, link: rec });
+        return;
+      }
+
+      // Mode 2: Chunked browser file upload -> assemble temp file -> Telegram Vault or local permanent file
+      if (body.uploadId) {
+        const uploadId = String(body.uploadId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        const dir = path.join(permChunksRoot, uploadId);
+        if (!fs.existsSync(dir)) {
+          res.status(404).json({ error: 'Chunk upload session not found.' });
+          return;
+        }
+        const rawName = (body.fileName || 'shared-file.bin')
+          .replace(/^\/+/, '')
+          .replace(/[\\/:*?"<>|]+/g, '_')
+          .slice(0, 140);
+        const mimeType = inferMimeFromFileName(rawName, body.mimeType);
+        const parts = fs.readdirSync(dir).sort();
+        const assembledTmp = path.join(os.tmpdir(), `sv_up_${uploadId}_${rawName}`);
+        const writeFd = fs.openSync(assembledTmp, 'w');
+        let totalBytes = 0;
+        try {
+          for (const p of parts) {
+            const buf = fs.readFileSync(path.join(dir, p));
+            fs.writeSync(writeFd, buf);
+            totalBytes += buf.length;
+          }
+        } finally {
+          fs.closeSync(writeFd);
+        }
+        fs.rmSync(dir, { recursive: true, force: true });
+
+        if (telegramStorage.isReady()) {
+          try {
+            const uploaded = await telegramStorage.uploadFileToVault(assembledTmp, rawName, mimeType);
+            fs.rmSync(assembledTmp, { force: true });
+            const rec = addPermanentLinkRecord({
+              fileName: rawName,
+              mimeType,
+              sizeBytes: uploaded.sizeBytes,
+              sourceKind: 'upload',
+              tgChatId: uploaded.chatId,
+              tgMessageId: uploaded.messageId,
+              ...(uploaded.fileId ? { tgFileId: uploaded.fileId } : {}),
+              ...(user ? { createdByUid: user.uid } : {}),
+            });
+            await pushPermLinksToTelegram();
+            res.status(201).json({ ok: true, neverExpires: true, link: rec });
+            return;
+          } catch (tgErr) {
+            fs.rmSync(assembledTmp, { force: true });
+            res.status(400).json({
+              error: tgErr instanceof Error ? tgErr.message : 'Unable to upload file to Telegram Vault.',
+            });
+            return;
+          }
+        }
+
+        // Local disk permanent storage when Telegram Vault is not configured
+        const code = crypto.randomBytes(6).toString('base64url').replace(/[-_]/g, '').slice(0, 8);
+        const localFileName = `perm_${code}_${rawName}`;
+        fs.mkdirSync(uploadsDir, { recursive: true });
+        fs.copyFileSync(assembledTmp, path.join(uploadsDir, localFileName));
+        fs.rmSync(assembledTmp, { force: true });
+
+        const rec = addPermanentLinkRecord({
+          code,
+          fileName: rawName,
+          mimeType,
+          sizeBytes: totalBytes,
+          sourceKind: 'upload',
+          localFileName,
+          ...(user ? { createdByUid: user.uid } : {}),
+        });
+        res.status(201).json({ ok: true, neverExpires: true, link: rec });
+        return;
+      }
+
+      // Mode 3: Public https://t.me/<channel>/<msgId> OR active temporary 24h URL
+      if (body.sourceUrl && typeof body.sourceUrl === 'string') {
+        const cleanUrl = body.sourceUrl.trim();
+        if (/^https?:\/\/(?:t\.me|telegram\.me)\//i.test(cleanUrl)) {
+          const archived = await telegramStorage.archivePublicPostToVault(cleanUrl, body.fileName);
+          const rec = addPermanentLinkRecord({
+            fileName: archived.fileName,
+            mimeType: archived.mimeType,
+            sizeBytes: archived.sizeBytes,
+            sourceKind: 'tg_post',
+            tgChatId: archived.chatId,
+            tgMessageId: archived.messageId,
+            originalSource: cleanUrl,
+            ...(user ? { createdByUid: user.uid } : {}),
+          });
+          await pushPermLinksToTelegram();
+          res.status(201).json({ ok: true, neverExpires: true, link: rec });
+          return;
+        }
+
+        const verified = await resolveAndVerifyPublicUrl(cleanUrl);
+        if (!verified.ok || !verified.url) {
+          res.status(400).json({ error: verified.reason || 'Invalid or blocked source URL.' });
+          return;
+        }
+
+        const upstream = await fetch(verified.url.toString(), {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (!upstream.ok || !upstream.body) {
+          res.status(400).json({
+            error: `Source URL returned HTTP ${upstream.status}. If it is a 24h link, it may already be expired.`,
+          });
+          return;
+        }
+
+        const disp = upstream.headers.get('content-disposition') || '';
+        const dispMatch = disp.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+        const pathTail = decodeURIComponent(verified.url.pathname.split('/').filter(Boolean).pop() || '');
+        const fileName = ((body.fileName || '').trim() || dispMatch?.[1] || pathTail || `streamvault_${Date.now()}.bin`)
+          .replace(/[\\/:*?"<>|]+/g, '_')
+          .slice(0, 140);
+        const mimeType = inferMimeFromFileName(
+          fileName,
+          (upstream.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim(),
+        );
+
+        const mirrorTmp = path.join(os.tmpdir(), `sv_mirror_${crypto.randomBytes(5).toString('hex')}_${fileName}`);
+        const fd = fs.openSync(mirrorTmp, 'w');
+        const reader = upstream.body.getReader();
+        let totalBytes = 0;
+        const MAX_URL_ARCHIVE = 512 * 1024 * 1024;
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_URL_ARCHIVE) {
+              throw new Error('Remote URL file exceeds 512 MB direct mirror limit. Upload or forward directly via Telegram Bot.');
+            }
+            fs.writeSync(fd, Buffer.from(value));
+          }
+        } catch (err) {
+          fs.closeSync(fd);
+          fs.rmSync(mirrorTmp, { force: true });
+          throw err;
+        }
+        fs.closeSync(fd);
+
+        if (telegramStorage.isReady()) {
+          const uploaded = await telegramStorage.uploadFileToVault(mirrorTmp, fileName, mimeType);
+          fs.rmSync(mirrorTmp, { force: true });
+          const rec = addPermanentLinkRecord({
+            fileName,
+            mimeType,
+            sizeBytes: uploaded.sizeBytes,
+            sourceKind: 'url_mirror',
+            tgChatId: uploaded.chatId,
+            tgMessageId: uploaded.messageId,
+            ...(uploaded.fileId ? { tgFileId: uploaded.fileId } : {}),
+            originalSource: cleanUrl,
+            ...(user ? { createdByUid: user.uid } : {}),
+          });
+          await pushPermLinksToTelegram();
+          res.status(201).json({ ok: true, neverExpires: true, link: rec });
+          return;
+        }
+
+        const code = crypto.randomBytes(6).toString('base64url').replace(/[-_]/g, '').slice(0, 8);
+        const localFileName = `perm_${code}_${fileName}`;
+        fs.mkdirSync(uploadsDir, { recursive: true });
+        fs.copyFileSync(mirrorTmp, path.join(uploadsDir, localFileName));
+        fs.rmSync(mirrorTmp, { force: true });
+
+        const rec = addPermanentLinkRecord({
+          code,
+          fileName,
+          mimeType,
+          sizeBytes: totalBytes,
+          sourceKind: 'url_mirror',
+          localFileName,
+          originalSource: cleanUrl,
+          ...(user ? { createdByUid: user.uid } : {}),
+        });
+        res.status(201).json({ ok: true, neverExpires: true, link: rec });
+        return;
+      }
+
+      res.status(400).json({ error: 'Provide uploadId, sourceUrl, or tgMessageId.' });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to create permanent non-expiring link.',
+      });
+    }
+  });
+
+  app.delete('/api/files/:id', verifyCsrfOrigin, async (req: Request, res: Response) => {
+    const id = req.params.id;
+    const idx = permanentLinks.findIndex((l) => l.id === id || l.code === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Permanent link not found.' });
+      return;
+    }
+    const [removed] = permanentLinks.splice(idx, 1);
+    if (removed?.localFileName) {
+      fs.rmSync(path.join(uploadsDir, removed.localFileName), { force: true });
+    }
+    await pushPermLinksToTelegram();
+    res.json({ ok: true, links: permanentLinks });
+  });
+
+  const handlePermanentFileStream = async (req: Request, res: Response) => {
+    const cleanCode = String(req.params.code || '').trim();
+    if (!permSyncLoaded && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+    }
+    const link = permanentLinks.find((l) => l.code === cleanCode);
+    if (!link) {
+      res.status(404).json({ error: 'Permanent stream not found.' });
+      return;
+    }
+
+    const wantsDownload = req.query.download === '1' || req.query.dl === '1';
+    const safeName = path.basename(link.fileName || `streamvault_${link.code}.bin`).replace(/["\r\n]/g, '_');
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', link.mimeType || 'application/octet-stream');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader(
+      'Content-Disposition',
+      `${wantsDownload ? 'attachment' : 'inline'}; filename="${safeName}"`,
+    );
+
+    if (req.method === 'GET' && !req.headers.range) {
+      link.downloadsCount = (link.downloadsCount || 0) + 1;
+      persistPermanentLinksLocal();
+    }
+
+    // Path A: Permanent local file storage (or fallback) -> O(1) disk byte-range streaming
+    if (link.localFileName) {
+      const fullPath = path.join(uploadsDir, link.localFileName);
+      if (!fs.existsSync(fullPath)) {
+        res.status(404).json({ error: 'Archived file payload missing from disk.' });
+        return;
+      }
+      const total = fs.statSync(fullPath).size;
+      res.setHeader('ETag', `"sv-file-${link.code}-${total}"`);
+
+      if (req.method === 'HEAD' && !req.headers.range) {
+        res.status(200).setHeader('Content-Length', String(total)).end();
+        return;
+      }
+
+      if (total === 0) {
+        res.status(200).setHeader('Content-Length', '0').end();
+        return;
+      }
+
+      let start = 0;
+      let end = total - 1;
+      let statusCode = 200;
+      const rangeHeader = req.headers.range;
+      if (rangeHeader) {
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+        if (!m || (!m[1] && !m[2])) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        if (!m[1] && m[2]) {
+          const suffix = Number(m[2]);
+          start = Math.max(0, total - suffix);
+        } else {
+          start = Number(m[1]);
+          end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        statusCode = 206;
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      }
+
+      res.status(statusCode).setHeader('Content-Length', String(end - start + 1));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const rs = fs.createReadStream(fullPath, { start, end });
+      rs.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else if (!res.writableEnded) res.end();
+      });
+      req.on('close', () => rs.destroy());
+      rs.pipe(res);
+      return;
+    }
+
+    // Path B: Archived inside Private Telegram Storage Channel -> dynamic non-expiring MTProto / Bot streaming
+    if (link.tgMessageId) {
+      try {
+        const tgMeta = await telegramStorage
+          .inspectMediaById(link.tgMessageId, link.tgChatId)
+          .catch(() => null);
+        const total = tgMeta?.totalBytes || link.sizeBytes;
+
+        if (!total && link.tgFileId) {
+          const botMedia = await telegramStorage.downloadBotFileById(link.tgFileId);
+          if (!botMedia) {
+            res.status(404).json({ error: 'Archived media not found.' });
+            return;
+          }
+          res.status(200).setHeader('Content-Length', String(botMedia.buffer.length));
+          if (req.method === 'HEAD') res.end();
+          else res.send(botMedia.buffer);
+          return;
+        }
+
+        if (!total) {
+          res.status(404).json({ error: 'Unable to determine archived file size.' });
+          return;
+        }
+
+        const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 2 * 1024 * 1024 : 8 * 1024 * 1024;
+        const rangeHeader = req.headers.range;
+        let start = 0;
+        let end = wantsDownload && !rangeHeader ? total - 1 : Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
+        let statusCode = rangeHeader ? 206 : !wantsDownload && total > MAX_SERVERLESS_SLICE ? 206 : 200;
+
+        res.setHeader('ETag', `"sv-tg-${link.code}-${total}"`);
+        if (req.method === 'HEAD' && !rangeHeader) {
+          res.status(200).setHeader('Content-Length', String(total)).end();
+          return;
+        }
+
+        if (rangeHeader) {
+          const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+          if (!m || (!m[1] && !m[2])) {
+            res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+            return;
+          }
+          let reqEnd: number;
+          if (!m[1] && m[2]) {
+            const suffix = Number(m[2]);
+            start = Math.max(0, total - suffix);
+            reqEnd = total - 1;
+          } else {
+            start = Number(m[1]);
+            reqEnd = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(reqEnd) || start < 0 || start > reqEnd || start >= total) {
+            res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+            return;
+          }
+          end = Math.min(reqEnd, start + MAX_SERVERLESS_SLICE - 1);
+          statusCode = 206;
+        }
+
+        res.status(statusCode);
+        if (statusCode === 206) {
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        }
+        res.setHeader('Content-Length', String(end - start + 1));
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+
+        let clientClosed = false;
+        req.on('close', () => {
+          if (!res.writableEnded) clientClosed = true;
+        });
+
+        await telegramStorage.streamMediaRange(
+          link.tgMessageId,
+          start,
+          end,
+          async (chunk) => {
+            if (clientClosed || res.writableEnded) throw new Error('Client aborted');
+            if (!res.write(chunk)) {
+              await new Promise<void>((resolve) => res.once('drain', resolve));
+            }
+          },
+          link.tgChatId,
+        ).catch((err) => {
+          if (!clientClosed) throw err;
+        });
+        if (!res.writableEnded) res.end();
+        return;
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Unable to stream from Telegram Vault.',
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
+    }
+
+    res.status(404).json({ error: 'Stream payload not found.' });
+  };
+  app.get('/api/files/stream/:code', handlePermanentFileStream);
+  app.head('/api/files/stream/:code', handlePermanentFileStream);
+  app.get('/api/files/stream/:code/:fileName', handlePermanentFileStream);
+  app.head('/api/files/stream/:code/:fileName', handlePermanentFileStream);
+
+  app.get('/api/files/playlist/:code.m3u', async (req: Request, res: Response) => {
+    const cleanCode = String(req.params.code || '').trim();
+    if (!permSyncLoaded && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+    }
+    const link = permanentLinks.find((l) => l.code === cleanCode);
+    if (!link) {
+      res.status(404).json({ error: 'Permanent file link not found.' });
+      return;
+    }
+    const proto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
+    const streamUrl = `${proto}://${host}/api/files/stream/${encodeURIComponent(link.code)}/${encodeURIComponent(link.fileName)}`;
+    res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${link.code}.m3u"`);
+    res.send(`#EXTM3U\n#EXTINF:-1,${link.fileName}\n${streamUrl}\n`);
   });
 
   return app;
