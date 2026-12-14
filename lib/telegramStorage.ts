@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import QRCode from 'qrcode';
-import { Api, TelegramClient, client as tgClient, helpers, password as tgPassword, sessions as tgSessions } from 'telegram';
+import { Api, TelegramClient, client as tgClient, errors as tgErrors, helpers, password as tgPassword, sessions as tgSessions } from 'telegram';
 import type { StringSession } from 'telegram/sessions/index.js';
 
 function normalizePhoneNumber(raw: string): string {
@@ -468,7 +468,7 @@ class DirectTelegramStorage {
         this.client = null;
         void c.disconnect().catch(() => undefined);
       }
-    }, 5000);
+    }, 25_000);
   }
 
   private async getConnectedClient(): Promise<TelegramClient> {
@@ -1351,8 +1351,39 @@ class DirectTelegramStorage {
       fileName: string;
       isVideo: boolean;
       dateMs: number;
+      dcId?: number;
+      docIdStr?: string;
+      location?: Api.InputDocumentFileLocation;
     }
   >();
+
+  // Aligned 512 KB block LRU cache & in-flight deduplicator for smooth Browser/VLC seeking & fast startup
+  private static readonly STREAM_BLOCK_SIZE = 512 * 1024;
+  private static readonly STREAM_CACHE_MAX_BLOCKS = process.env.VERCEL ? 40 : 96;
+  private streamBlockCache = new Map<string, Buffer>();
+  private inFlightStreamBlocks = new Map<string, Promise<Buffer>>();
+
+  private getCachedStreamBlock(key: string): Buffer | undefined {
+    const hit = this.streamBlockCache.get(key);
+    if (!hit) return undefined;
+    // Refresh LRU order
+    this.streamBlockCache.delete(key);
+    this.streamBlockCache.set(key, hit);
+    return hit;
+  }
+
+  private putCachedStreamBlock(key: string, buf: Buffer): void {
+    if (buf.length === 0) return;
+    if (this.streamBlockCache.has(key)) {
+      this.streamBlockCache.delete(key);
+    }
+    this.streamBlockCache.set(key, buf);
+    while (this.streamBlockCache.size > DirectTelegramStorage.STREAM_CACHE_MAX_BLOCKS) {
+      const oldest = this.streamBlockCache.keys().next().value;
+      if (!oldest) break;
+      this.streamBlockCache.delete(oldest);
+    }
+  }
 
   private extractDocInfo(msg: Api.Message): {
     totalBytes: number;
@@ -1408,16 +1439,20 @@ class DirectTelegramStorage {
   public async inspectMediaById(
     messageId: number,
     chatOverride?: string,
+    forceRefresh = false,
   ): Promise<{
     totalBytes: number;
     mimeType: string;
     fileName: string;
     isVideo: boolean;
     dateMs: number;
+    dcId?: number;
+    docIdStr?: string;
+    location?: Api.InputDocumentFileLocation;
   } | null> {
     const cacheKey = `${chatOverride || 'default'}:${messageId}`;
-    const cached = this.mediaMetaCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    const cached = !forceRefresh ? this.mediaMetaCache.get(cacheKey) : undefined;
+    if (cached && cached.expiresAt > Date.now() && cached.location) {
       return cached;
     }
 
@@ -1429,15 +1464,124 @@ class DirectTelegramStorage {
       const docInfo = this.extractDocInfo(msg);
       if (!docInfo) return null;
       const dateMs = (msg.date || Math.floor(Date.now() / 1000)) * 1000;
+
+      let dcId: number | undefined;
+      let docIdStr: string | undefined;
+      let location: Api.InputDocumentFileLocation | undefined;
+      if (msg.document instanceof Api.Document) {
+        dcId = msg.document.dcId;
+        docIdStr = String(msg.document.id?.toString?.() ?? msg.document.id);
+        location = new Api.InputDocumentFileLocation({
+          id: msg.document.id,
+          accessHash: msg.document.accessHash,
+          fileReference: msg.document.fileReference,
+          thumbSize: '',
+        });
+      }
+
       const entry = {
         ...docInfo,
         dateMs,
-        expiresAt: Date.now() + 60_000,
+        ...(dcId !== undefined ? { dcId } : {}),
+        ...(docIdStr ? { docIdStr } : {}),
+        ...(location ? { location } : {}),
+        expiresAt: Date.now() + 10 * 60_000,
       };
       if (this.mediaMetaCache.size > 200) this.mediaMetaCache.clear();
       this.mediaMetaCache.set(cacheKey, entry);
       return entry;
     });
+  }
+
+  private async fetchAlignedTelegramBlock(
+    client: TelegramClient,
+    messageId: number,
+    chatOverride: string | undefined,
+    meta: {
+      dcId: number;
+      docIdStr: string;
+      location: Api.InputDocumentFileLocation;
+    },
+    blockIdx: number,
+  ): Promise<Buffer> {
+    const blockSize = DirectTelegramStorage.STREAM_BLOCK_SIZE;
+    const cacheKey = `${meta.docIdStr}:${blockIdx}`;
+    const cached = this.getCachedStreamBlock(cacheKey);
+    if (cached) return cached;
+
+    const existingFlight = this.inFlightStreamBlocks.get(cacheKey);
+    if (existingFlight) return existingFlight;
+
+    const run = (async (): Promise<Buffer> => {
+      const offsetBig = helpers.readBigIntFromBuffer(
+        helpers.toSignedLittleBuffer(blockIdx * blockSize, 8),
+        true,
+        false,
+      );
+
+      let activeDc = meta.dcId;
+      let activeLoc = meta.location;
+      let refreshedRef = false;
+
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          const sender = await client.getSender(activeDc);
+          const result = await client.invokeWithSender(
+            new Api.upload.GetFile({
+              location: activeLoc,
+              offset: offsetBig,
+              limit: blockSize,
+            }),
+            sender,
+          );
+          if (result instanceof Api.upload.FileCdnRedirect) {
+            throw new Error('Telegram CDN redirect is not supported for direct block fetch.');
+          }
+          const rawBytes = (result as Api.upload.File).bytes;
+          const buf = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(rawBytes);
+          this.putCachedStreamBlock(cacheKey, buf);
+          return buf;
+        } catch (err) {
+          if (err instanceof tgErrors.FileMigrateError) {
+            activeDc = err.newDc;
+            meta.dcId = err.newDc;
+            continue;
+          }
+          if (err instanceof tgErrors.FloodWaitError) {
+            const waitMs = Math.min(4000, Math.max(250, err.seconds * 1000));
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/FILE_REFERENCE_EXPIRED|FILEREF_UPGRADE_NEEDED/i.test(msg) && !refreshedRef) {
+            refreshedRef = true;
+            const fresh = await this.inspectMediaById(messageId, chatOverride, true);
+            if (fresh?.location && fresh.dcId !== undefined) {
+              activeLoc = fresh.location;
+              activeDc = fresh.dcId;
+              meta.location = fresh.location;
+              meta.dcId = fresh.dcId;
+              continue;
+            }
+          }
+          if (/TIMEOUT|ECONNRESET|ETIMEDOUT|socket|network/i.test(msg) && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw new Error('Failed to fetch Telegram media block after retries.');
+    })();
+
+    this.inFlightStreamBlocks.set(cacheKey, run);
+    try {
+      return await run;
+    } finally {
+      if (this.inFlightStreamBlocks.get(cacheKey) === run) {
+        this.inFlightStreamBlocks.delete(cacheKey);
+      }
+    }
   }
 
   public async streamMediaRange(
@@ -1446,18 +1590,82 @@ class DirectTelegramStorage {
     end: number,
     onChunk: (chunk: Buffer) => Promise<void> | void,
     chatOverride?: string,
+    abortSignal?: { aborted: boolean },
   ): Promise<{ totalBytes: number; mimeType: string; fileName: string } | null> {
+    const meta = await this.inspectMediaById(messageId, chatOverride);
+    if (!meta) return null;
+
+    const safeStart = Math.max(0, Math.min(start, meta.totalBytes - 1));
+    const safeEnd = Math.max(safeStart, Math.min(end, meta.totalBytes - 1));
+
+    // Fast path: aligned 512 KB parallel sliding-window pipelining + RAM LRU cache
+    if (meta.location && meta.dcId !== undefined && meta.docIdStr) {
+      const blockSize = DirectTelegramStorage.STREAM_BLOCK_SIZE;
+      const totalBlocks = Math.max(1, Math.ceil(meta.totalBytes / blockSize));
+      const firstBlock = Math.floor(safeStart / blockSize);
+      const lastBlock = Math.floor(safeEnd / blockSize);
+      const PREFETCH_WINDOW = 4; // 4 parallel 512 KB requests (2 MB ahead in flight)
+      const PREFETCH_TAIL_BONUS = 2; // Keep +1 MB ready beyond slice end for instant next HTTP Range
+
+      return this.withReconnectRetry(async (client) => {
+        const activeMeta = {
+          dcId: meta.dcId as number,
+          docIdStr: meta.docIdStr as string,
+          location: meta.location as Api.InputDocumentFileLocation,
+        };
+
+        const inflight = new Map<number, Promise<Buffer>>();
+        const scheduleBlock = (idx: number) => {
+          if (idx < 0 || idx >= totalBlocks || inflight.has(idx) || abortSignal?.aborted) return;
+          const p = this.fetchAlignedTelegramBlock(client, messageId, chatOverride, activeMeta, idx);
+          p.catch(() => undefined);
+          inflight.set(idx, p);
+        };
+
+        const maxPrefetchBlock = Math.min(totalBlocks - 1, lastBlock + PREFETCH_TAIL_BONUS);
+        for (let i = firstBlock; i <= Math.min(maxPrefetchBlock, firstBlock + PREFETCH_WINDOW - 1); i += 1) {
+          scheduleBlock(i);
+        }
+
+        for (let b = firstBlock; b <= lastBlock; b += 1) {
+          if (abortSignal?.aborted) break;
+
+          const aheadEnd = Math.min(maxPrefetchBlock, b + PREFETCH_WINDOW - 1);
+          for (let p = b + 1; p <= aheadEnd; p += 1) {
+            scheduleBlock(p);
+          }
+
+          if (!inflight.has(b)) {
+            scheduleBlock(b);
+          }
+          const blockBuf = await inflight.get(b)!;
+          inflight.delete(b);
+
+          if (abortSignal?.aborted) break;
+          if (blockBuf.length === 0) break;
+
+          const sliceStart = b === firstBlock ? safeStart - b * blockSize : 0;
+          const sliceEnd = b === lastBlock ? Math.min(blockBuf.length, safeEnd - b * blockSize + 1) : blockBuf.length;
+          if (sliceEnd > sliceStart) {
+            await onChunk(blockBuf.subarray(sliceStart, sliceEnd));
+          }
+        }
+
+        return {
+          totalBytes: meta.totalBytes,
+          mimeType: meta.mimeType,
+          fileName: meta.fileName,
+        };
+      });
+    }
+
+    // Fallback path if message document lacks Api.Document metadata
     return this.withReconnectRetry(async (client) => {
       const target = await this.resolveTarget(client, chatOverride || this.targetChat);
       const msgs = await client.getMessages(target, { ids: [messageId] });
       const msg = msgs[0];
       if (!msg || !(msg instanceof Api.Message) || !msg.document) return null;
 
-      const docInfo = this.extractDocInfo(msg);
-      if (!docInfo) return null;
-
-      const safeStart = Math.max(0, Math.min(start, docInfo.totalBytes - 1));
-      const safeEnd = Math.max(safeStart, Math.min(end, docInfo.totalBytes - 1));
       let remaining = safeEnd - safeStart + 1;
       const requestSize = 512 * 1024;
       const chunkLimit = Math.ceil(remaining / requestSize) + 2;
@@ -1477,7 +1685,7 @@ class DirectTelegramStorage {
 
       try {
         for await (const raw of iter) {
-          if (remaining <= 0) break;
+          if (remaining <= 0 || abortSignal?.aborted) break;
           const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
           if (buf.length === 0) break;
           const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
@@ -1490,9 +1698,9 @@ class DirectTelegramStorage {
       }
 
       return {
-        totalBytes: docInfo.totalBytes,
-        mimeType: docInfo.mimeType,
-        fileName: docInfo.fileName,
+        totalBytes: meta.totalBytes,
+        mimeType: meta.mimeType,
+        fileName: meta.fileName,
       };
     });
   }

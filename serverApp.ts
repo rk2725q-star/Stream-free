@@ -3891,11 +3891,12 @@ export async function createStreamVaultApp(): Promise<Express> {
           res.setHeader('Last-Modified', new Date(meta.dateMs).toUTCString());
         }
         res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+        res.setHeader('X-Accel-Buffering', 'no');
         if (wantsDownload) {
           res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
         }
 
-        const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 2 * 1024 * 1024 : 8 * 1024 * 1024;
+        const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 4 * 1024 * 1024 : total;
         const rangeHeader = req.headers.range;
         let start = 0;
         let end = wantsDownload && !rangeHeader ? total - 1 : Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
@@ -3948,29 +3949,38 @@ export async function createStreamVaultApp(): Promise<Express> {
           return;
         }
 
-        let clientClosed = false;
+        const abortSignal = { aborted: false };
         req.on('close', () => {
-          if (!res.writableEnded) clientClosed = true;
+          if (!res.writableEnded) abortSignal.aborted = true;
         });
 
-        await telegramStorage.streamMediaRange(msgId, start, end, async (chunk) => {
-          if (clientClosed || res.writableEnded) {
-            throw new Error('Client closed stream');
-          }
-          if (!res.write(chunk)) {
-            await new Promise<void>((resolve) => {
-              const onDone = () => {
-                res.off('drain', onDone);
-                res.off('close', onDone);
-                resolve();
-              };
-              res.once('drain', onDone);
-              res.once('close', onDone);
-            });
-          }
-        }).catch((err) => {
-          if (!clientClosed) throw err;
-        });
+        await telegramStorage
+          .streamMediaRange(
+            msgId,
+            start,
+            end,
+            async (chunk) => {
+              if (abortSignal.aborted || res.writableEnded) {
+                throw new Error('Client closed stream');
+              }
+              if (!res.write(chunk)) {
+                await new Promise<void>((resolve) => {
+                  const onDone = () => {
+                    res.off('drain', onDone);
+                    res.off('close', onDone);
+                    resolve();
+                  };
+                  res.once('drain', onDone);
+                  res.once('close', onDone);
+                });
+              }
+            },
+            undefined,
+            abortSignal,
+          )
+          .catch((err) => {
+            if (!abortSignal.aborted) throw err;
+          });
         if (!res.writableEnded) {
           res.end();
         }
@@ -6397,7 +6407,8 @@ export async function createStreamVaultApp(): Promise<Express> {
           return;
         }
 
-        const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 2 * 1024 * 1024 : 8 * 1024 * 1024;
+        res.setHeader('X-Accel-Buffering', 'no');
+        const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 4 * 1024 * 1024 : total;
         const rangeHeader = req.headers.range;
         let start = 0;
         let end = wantsDownload && !rangeHeader ? total - 1 : Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
@@ -6442,25 +6453,36 @@ export async function createStreamVaultApp(): Promise<Express> {
           return;
         }
 
-        let clientClosed = false;
+        const abortSignal = { aborted: false };
         req.on('close', () => {
-          if (!res.writableEnded) clientClosed = true;
+          if (!res.writableEnded) abortSignal.aborted = true;
         });
 
-        await telegramStorage.streamMediaRange(
-          link.tgMessageId,
-          start,
-          end,
-          async (chunk) => {
-            if (clientClosed || res.writableEnded) throw new Error('Client aborted');
-            if (!res.write(chunk)) {
-              await new Promise<void>((resolve) => res.once('drain', resolve));
-            }
-          },
-          link.tgChatId,
-        ).catch((err) => {
-          if (!clientClosed) throw err;
-        });
+        await telegramStorage
+          .streamMediaRange(
+            link.tgMessageId,
+            start,
+            end,
+            async (chunk) => {
+              if (abortSignal.aborted || res.writableEnded) throw new Error('Client aborted');
+              if (!res.write(chunk)) {
+                await new Promise<void>((resolve) => {
+                  const onDone = () => {
+                    res.off('drain', onDone);
+                    res.off('close', onDone);
+                    resolve();
+                  };
+                  res.once('drain', onDone);
+                  res.once('close', onDone);
+                });
+              }
+            },
+            link.tgChatId,
+            abortSignal,
+          )
+          .catch((err) => {
+            if (!abortSignal.aborted) throw err;
+          });
         if (!res.writableEnded) res.end();
         return;
       } catch (err) {
@@ -6487,7 +6509,11 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (!permSyncLoaded && telegramStorage.isReady()) {
       await syncPermLinksFromTelegram();
     }
-    const link = permanentLinks.find((l) => l.code === cleanCode);
+    let link = permanentLinks.find((l) => l.code === cleanCode);
+    if (!link && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+      link = permanentLinks.find((l) => l.code === cleanCode);
+    }
     if (!link) {
       res.status(404).json({ error: 'Permanent file link not found.' });
       return;
@@ -6497,7 +6523,16 @@ export async function createStreamVaultApp(): Promise<Express> {
     const streamUrl = `${proto}://${host}/api/files/stream/${encodeURIComponent(link.code)}/${encodeURIComponent(link.fileName)}`;
     res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${link.code}.m3u"`);
-    res.send(`#EXTM3U\n#EXTINF:-1,${link.fileName}\n${streamUrl}\n`);
+    res.send(
+      [
+        '#EXTM3U',
+        `#EXTINF:-1,${link.fileName}`,
+        '#EXTVLCOPT:network-caching=5000',
+        '#EXTVLCOPT:http-reconnect=true',
+        streamUrl,
+        '',
+      ].join('\n'),
+    );
   });
 
   return app;
