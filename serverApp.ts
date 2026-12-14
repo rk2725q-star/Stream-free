@@ -6111,9 +6111,12 @@ export async function createStreamVaultApp(): Promise<Express> {
         return;
       }
 
-      // Mode 3: Public https://t.me/<channel>/<msgId> OR active temporary 24h URL
+      // Mode 3: Public/Private Telegram Copy Link (t.me/c/... or t.me/...) OR active temporary 24h URL
       if (body.sourceUrl && typeof body.sourceUrl === 'string') {
-        const cleanUrl = body.sourceUrl.trim();
+        let cleanUrl = body.sourceUrl.trim();
+        if (/^(?:t\.me|telegram\.me)\//i.test(cleanUrl)) {
+          cleanUrl = `https://${cleanUrl}`;
+        }
         if (/^https?:\/\/(?:t\.me|telegram\.me)\//i.test(cleanUrl)) {
           const archived = await telegramStorage.archivePublicPostToVault(cleanUrl, body.fileName);
           const rec = addPermanentLinkRecord({
@@ -6123,6 +6126,7 @@ export async function createStreamVaultApp(): Promise<Express> {
             sourceKind: 'tg_post',
             tgChatId: archived.chatId,
             tgMessageId: archived.messageId,
+            ...(archived.fileId ? { tgFileId: archived.fileId } : {}),
             originalSource: cleanUrl,
             ...(user ? { createdByUid: user.uid } : {}),
           });
@@ -6342,13 +6346,39 @@ export async function createStreamVaultApp(): Promise<Express> {
           .catch(() => null);
         const total = tgMeta?.totalBytes || link.sizeBytes;
 
-        if (!total && link.tgFileId) {
+        if (!tgMeta && link.tgFileId && telegramStorage.isBotModeActive()) {
           const botMedia = await telegramStorage.downloadBotFileById(link.tgFileId);
           if (!botMedia) {
             res.status(404).json({ error: 'Archived media not found.' });
             return;
           }
-          res.status(200).setHeader('Content-Length', String(botMedia.buffer.length));
+          const bufTotal = botMedia.buffer.length;
+          if (req.method === 'HEAD' && !req.headers.range) {
+            res.status(200).setHeader('Content-Length', String(bufTotal)).end();
+            return;
+          }
+          const rangeHeader = req.headers.range;
+          if (rangeHeader) {
+            const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+            if (!m || (!m[1] && !m[2])) {
+              res.status(416).setHeader('Content-Range', `bytes */${bufTotal}`).end();
+              return;
+            }
+            const start = !m[1] && m[2] ? Math.max(0, bufTotal - Number(m[2])) : Number(m[1]);
+            const end = !m[1] && m[2] ? bufTotal - 1 : m[2] ? Math.min(bufTotal - 1, Number(m[2])) : bufTotal - 1;
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= bufTotal) {
+              res.status(416).setHeader('Content-Range', `bytes */${bufTotal}`).end();
+              return;
+            }
+            const slice = botMedia.buffer.subarray(start, end + 1);
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${bufTotal}`);
+            res.setHeader('Content-Length', String(slice.length));
+            if (req.method === 'HEAD') res.end();
+            else res.send(slice);
+            return;
+          }
+          res.status(200).setHeader('Content-Length', String(bufTotal));
           if (req.method === 'HEAD') res.end();
           else res.send(botMedia.buffer);
           return;

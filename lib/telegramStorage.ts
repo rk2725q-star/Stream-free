@@ -1597,58 +1597,148 @@ class DirectTelegramStorage {
   public async archivePublicPostToVault(
     tmeUrl: string,
     fallbackName?: string,
-  ): Promise<{ messageId: number; chatId: string; fileName: string; mimeType: string; sizeBytes: number }> {
-    const m = tmeUrl
-      .trim()
-      .match(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_]{4,})\/(\d+)(?:\?.*)?$/i);
-    if (!m || m[1].toLowerCase() === 'c') {
-      throw new Error('Provide a valid public https://t.me/<channel>/<messageId> link.');
-    }
-    if (!(this.sessionString && this.hasApiCredentials())) {
+  ): Promise<{ messageId: number; chatId: string; fileName: string; mimeType: string; sizeBytes: number; fileId?: string }> {
+    const parsed = parseTelegramPostUrl(tmeUrl);
+    if (!parsed) {
       throw new Error(
-        'MTProto Telegram session is required in Admin Console to import t.me/ posts directly.',
+        'Provide a valid Telegram link such as https://t.me/c/2480226145/123 or https://t.me/<channel>/<messageId>.',
       );
     }
 
-    const sourcePeer = m[1];
-    const sourceMsgId = Number(m[2]);
+    if (this.sessionString && this.hasApiCredentials()) {
+      return this.withReconnectRetry(async (client) => {
+        let sourceEntity: string | Api.TypeInputPeer;
+        try {
+          sourceEntity = await this.resolveTarget(client, parsed.mtprotoPeer);
+        } catch {
+          throw new Error(
+            parsed.isPrivate
+              ? `Cannot access private channel ${parsed.mtprotoPeer}. Make sure your connected Telegram account is a member of this channel.`
+              : `Cannot find Telegram channel @${parsed.username}.`,
+          );
+        }
 
-    return this.withReconnectRetry(async (client) => {
-      const msgs = await client.getMessages(sourcePeer, { ids: [sourceMsgId] });
-      const src = msgs[0];
-      if (!src || !(src instanceof Api.Message) || (!src.document && !src.photo)) {
-        throw new Error('No downloadable file, video, or document found on that Telegram post.');
-      }
+        const msgs = await client.getMessages(sourceEntity, { ids: [parsed.messageId] });
+        const src = msgs[0];
+        if (!src || !(src instanceof Api.Message) || (!src.document && !src.photo)) {
+          throw new Error('No downloadable file, video, or document found on that Telegram message.');
+        }
 
-      const target = await this.resolveTarget(client);
-      const forwarded = await client.forwardMessages(target, {
-        messages: [sourceMsgId],
-        fromPeer: sourcePeer,
-        dropAuthor: true,
-      });
-      const archived = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-      const msgId = archived?.id || sourceMsgId;
-      const targetChatId = archived?.id ? this.targetChat.trim() || 'me' : sourcePeer;
+        const target = await this.resolveTarget(client);
+        const sameChannel =
+          sourceEntity instanceof Api.InputPeerChannel &&
+          target instanceof Api.InputPeerChannel &&
+          String(sourceEntity.channelId) === String(target.channelId);
 
-      const info = this.extractDocInfo(src);
-      if (info) {
+        let msgId = parsed.messageId;
+        let targetChatId = parsed.isPrivate ? parsed.mtprotoPeer : this.targetChat.trim() || parsed.mtprotoPeer;
+
+        if (!sameChannel) {
+          try {
+            const forwarded = await client.forwardMessages(target, {
+              messages: [parsed.messageId],
+              fromPeer: sourceEntity,
+              dropAuthor: true,
+            });
+            const archived = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+            if (archived?.id) {
+              msgId = archived.id;
+              targetChatId = this.targetChat.trim() || parsed.mtprotoPeer;
+            }
+          } catch (fwdErr) {
+            const errMsg = fwdErr instanceof Error ? fwdErr.message : String(fwdErr);
+            // If channel restricts forwarding (noforwards), keep direct reference to source channel message
+            if (!/CHAT_FORWARDS_RESTRICTED/i.test(errMsg)) {
+              throw fwdErr;
+            }
+            msgId = parsed.messageId;
+            targetChatId = parsed.mtprotoPeer;
+          }
+        } else {
+          targetChatId = this.targetChat.trim() || parsed.mtprotoPeer;
+        }
+
+        const info = this.extractDocInfo(src);
+        if (info) {
+          return {
+            messageId: msgId,
+            chatId: targetChatId,
+            fileName: (fallbackName || '').trim() || info.fileName,
+            mimeType: info.mimeType,
+            sizeBytes: info.totalBytes,
+          };
+        }
+
         return {
           messageId: msgId,
           chatId: targetChatId,
-          fileName: (fallbackName || '').trim() || info.fileName,
-          mimeType: info.mimeType,
-          sizeBytes: info.totalBytes,
+          fileName: (fallbackName || '').trim() || `telegram_photo_${msgId}.jpg`,
+          mimeType: 'image/jpeg',
+          sizeBytes: 0,
         };
+      });
+    }
+
+    if (this.isBotModeActive()) {
+      const forwarded = await this.botApiRequest<{
+        message_id: number;
+        document?: { file_id?: string; file_name?: string; mime_type?: string; file_size?: number };
+        video?: { file_id?: string; file_name?: string; mime_type?: string; file_size?: number };
+        audio?: { file_id?: string; file_name?: string; mime_type?: string; file_size?: number };
+        voice?: { file_id?: string; mime_type?: string; file_size?: number };
+        photo?: Array<{ file_id?: string; file_size?: number }>;
+      }>('forwardMessage', {
+        chat_id: this.targetChat.trim(),
+        from_chat_id: parsed.botChatId,
+        message_id: parsed.messageId,
+      });
+
+      const media = forwarded.document || forwarded.video || forwarded.audio;
+      const topPhoto =
+        !media && Array.isArray(forwarded.photo) && forwarded.photo.length > 0
+          ? forwarded.photo[forwarded.photo.length - 1]
+          : undefined;
+      const voice = !media && !topPhoto ? forwarded.voice : undefined;
+      if (!media && !topPhoto && !voice) {
+        throw new Error('No downloadable file, video, audio, or photo found on that Telegram message.');
       }
 
+      const sizeBytes = media?.file_size || voice?.file_size || topPhoto?.file_size || 0;
+      if (sizeBytes > 20 * 1024 * 1024) {
+        await this.botApiRequest<boolean>('deleteMessage', {
+          chat_id: this.targetChat.trim(),
+          message_id: forwarded.message_id,
+        }).catch(() => undefined);
+        throw new Error(
+          `This Telegram file is ${(sizeBytes / (1024 * 1024)).toFixed(1)} MB. Telegram Bot API limits downloads to 20 MB — connect your Telegram MTProto Session in Admin Console to stream/archive files up to 2 GB+.`,
+        );
+      }
+
+      const fileName =
+        (fallbackName || '').trim() ||
+        media?.file_name ||
+        (topPhoto
+          ? `telegram_photo_${forwarded.message_id}.jpg`
+          : voice
+            ? `telegram_voice_${forwarded.message_id}.ogg`
+            : `telegram_file_${forwarded.message_id}.bin`);
+      const mimeType =
+        media?.mime_type || voice?.mime_type || (topPhoto ? 'image/jpeg' : 'application/octet-stream');
+      const fileId = media?.file_id || voice?.file_id || topPhoto?.file_id;
+
       return {
-        messageId: msgId,
-        chatId: targetChatId,
-        fileName: (fallbackName || '').trim() || `telegram_photo_${msgId}.jpg`,
-        mimeType: 'image/jpeg',
-        sizeBytes: 0,
+        messageId: forwarded.message_id,
+        chatId: this.targetChat.trim(),
+        fileName,
+        mimeType,
+        sizeBytes,
+        ...(fileId ? { fileId } : {}),
       };
-    });
+    }
+
+    throw new Error(
+      'Connect your Telegram MTProto Session (for private t.me/c/ channels & files > 20 MB) or Telegram Bot in Admin Console.',
+    );
   }
 
   public startPermanentLinkBotPoller(
@@ -1781,6 +1871,59 @@ class DirectTelegramStorage {
       stopped = true;
     };
   }
+}
+
+export interface ParsedTelegramPostUrl {
+  isPrivate: boolean;
+  channelDigits?: string;
+  username?: string;
+  mtprotoPeer: string;
+  botChatId: string;
+  messageId: number;
+}
+
+/**
+ * Parses public (https://t.me/<user>/<msgId>) and private (https://t.me/c/<channelId>/<msgId>)
+ * Telegram post links, with or without thread/topic IDs or query strings.
+ */
+export function parseTelegramPostUrl(rawUrl: string): ParsedTelegramPostUrl | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  const normalized = /^(?:t\.me|telegram\.me)\//i.test(trimmed) ? `https://${trimmed}` : trimmed;
+
+  const privMatch = normalized.match(
+    /^https?:\/\/(?:t\.me|telegram\.me)\/c\/(\d{4,})(?:\/\d+)?\/(\d+)(?:[?#].*)?$/i,
+  );
+  if (privMatch) {
+    const channelDigits = privMatch[1];
+    const messageId = Number(privMatch[2]);
+    if (!Number.isInteger(messageId) || messageId <= 0) return null;
+    const peer = `-100${channelDigits}`;
+    return {
+      isPrivate: true,
+      channelDigits,
+      mtprotoPeer: peer,
+      botChatId: peer,
+      messageId,
+    };
+  }
+
+  const pubMatch = normalized.match(
+    /^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_]{4,})(?:\/\d+)?\/(\d+)(?:[?#].*)?$/i,
+  );
+  if (!pubMatch || pubMatch[1].toLowerCase() === 'c') return null;
+
+  const username = pubMatch[1];
+  const messageId = Number(pubMatch[2]);
+  if (!Number.isInteger(messageId) || messageId <= 0) return null;
+
+  return {
+    isPrivate: false,
+    username,
+    mtprotoPeer: username,
+    botChatId: `@${username}`,
+    messageId,
+  };
 }
 
 export const telegramStorage = new DirectTelegramStorage();

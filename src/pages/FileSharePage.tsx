@@ -219,7 +219,10 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
 
   const handleImportUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = sourceUrl.trim();
+    let cleaned = sourceUrl.trim();
+    if (/^(?:t\.me|telegram\.me)\//i.test(cleaned)) {
+      cleaned = `https://${cleaned}`;
+    }
     if (!cleaned || importingUrl) return;
 
     setImportingUrl(true);
@@ -339,7 +342,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
               }`}
             >
               <Link2 className="w-4 h-4" />
-              Archive Expiring URL / t.me Post
+              Paste Telegram Copy Link / Expiring URL
             </button>
           </div>
 
@@ -429,14 +432,15 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
             <form onSubmit={handleImportUrl} className="mt-6 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                  Expiring 24-hour File-to-Link Bot URL or Public Telegram Post URL
+                  Telegram &ldquo;Copy Link&rdquo; (Private <code className="text-zinc-200">t.me/c/...</code> or Public{' '}
+                  <code className="text-zinc-200">t.me/...</code>) or 24-Hour Temp Bot Link
                 </label>
                 <input
-                  type="url"
+                  type="text"
                   required
                   value={sourceUrl}
                   onChange={(e) => setSourceUrl(e.target.value)}
-                  placeholder="https://t.me/channel_name/1234 or https://your-temp-bot.example/dl/..."
+                  placeholder="https://t.me/c/2480226145/123 or https://t.me/channel_name/1234 or temp URL"
                   className="w-full rounded-lg border border-white/10 bg-zinc-900 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-red-500 focus:outline-none"
                 />
               </div>
@@ -467,9 +471,11 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
               </div>
 
               <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-3.5 text-xs text-zinc-400 leading-relaxed">
-                Tip: Forward any file directly to the connected Telegram bot, or paste an active 24-hour temporary link
-                before it expires — StreamVault copies the file into permanent storage so your generated{' '}
-                <code className="text-zinc-200">/f/&lt;code&gt;</code> URL never expires.
+                Tip: Long-press any file in Telegram → <span className="text-zinc-200 font-medium">Copy Link</span> (e.g.{' '}
+                <code className="text-zinc-200">https://t.me/c/2480226145/123</code>) and paste it here to get a
+                lifetime public <code className="text-zinc-200">/f/&lt;code&gt;</code> player &amp; VLC link. For
+                private <code className="text-zinc-200">t.me/c/</code> channels or files &gt;20 MB, ensure your
+                connected Telegram account (MTProto in Admin Console) is a member of that channel.
               </div>
             </form>
           )}
