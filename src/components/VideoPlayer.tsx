@@ -438,13 +438,69 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     };
   }, [isExpanded]);
 
+  const upgradeProbeIfNeeded = useCallback(
+    async (baseProbe: StreamProbeResult): Promise<StreamProbeResult> => {
+      if (baseProbe.kind !== 'video') return baseProbe;
+      const targetUrl = (baseProbe.directUrl || effectiveStreamUrl || '').trim();
+      const shouldTryHls =
+        /\.(mkv|avi|flv|wmv|ts|m2ts|mov|vob)(\?|$)/i.test(targetUrl) ||
+        /^tg:\/\//i.test(effectiveStreamUrl) ||
+        /\/api\/tg\/stream\//i.test(targetUrl) ||
+        Boolean('audioTracks' in baseProbe && baseProbe.audioTracks && baseProbe.audioTracks.length > 1) ||
+        describeContentAudio(content, episode).isMultiAudio;
+      if (!shouldTryHls) return baseProbe;
+
+      try {
+        const hevcSupported =
+          typeof MediaSource !== 'undefined' &&
+          typeof MediaSource.isTypeSupported === 'function' &&
+          (MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"') ||
+            MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"'))
+            ? '1'
+            : '0';
+        const qs = new URLSearchParams({ contentId: content.id, hevc: hevcSupported });
+        if (episode?.id) qs.set('ep', episode.id);
+        const hlsRes = await fetch(`/api/hls/start?${qs.toString()}`, { cache: 'no-store' });
+        const hlsData = (await hlsRes.json().catch(() => null)) as {
+          ok?: boolean;
+          available?: boolean;
+          masterUrl?: string;
+        } | null;
+        if (hlsRes.ok && hlsData?.ok && hlsData.available && hlsData.masterUrl) {
+          return {
+            ...baseProbe,
+            kind: 'hls',
+            directUrl: hlsData.masterUrl,
+            proxyUrl: hlsData.masterUrl,
+          };
+        }
+      } catch {
+        // Ignore and keep original direct/proxy probe
+      }
+      return baseProbe;
+    },
+    [content, effectiveStreamUrl, episode],
+  );
+
   useEffect(() => {
     if (preloadedProbe && retryNonce === 0) {
+      let cancelled = false;
       setProbe(preloadedProbe);
       setProbing(false);
       setUseProxySource(preloadedProbe.kind === 'hls');
+      if (preloadedProbe.kind === 'video') {
+        void upgradeProbeIfNeeded(preloadedProbe).then((upgraded) => {
+          if (!cancelled && upgraded !== preloadedProbe) {
+            setProbe(upgraded);
+            setUseProxySource(false);
+          }
+        });
+      }
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [preloadedProbe, retryNonce]);
+  }, [preloadedProbe, retryNonce, upgradeProbeIfNeeded]);
 
   useEffect(() => {
     setNextEpDismissed(false);
@@ -474,19 +530,24 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       try {
         const res = await fetch(`/api/stream-probe/${encodeURIComponent(content.id)}${epQuery}`);
         if (!res.ok) throw new Error('Probe unavailable');
-        const data = (await res.json()) as StreamProbeResult;
+        const rawProbe = (await res.json()) as StreamProbeResult;
+        const data = await upgradeProbeIfNeeded(rawProbe);
         if (!cancelled) {
           setProbe(data);
-          setUseProxySource(data.kind === 'hls');
+          setUseProxySource(data.kind === 'hls' && data.directUrl === rawProbe.directUrl);
         }
       } catch {
         if (!cancelled) {
           const isHls = /\.m3u8(\?.*)?$/i.test(effectiveStreamUrl);
-          setProbe({
+          const fallbackProbe = await upgradeProbeIfNeeded({
             kind: isHls ? 'hls' : 'video',
             directUrl: effectiveStreamUrl,
             proxyUrl: `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`,
           });
+          if (!cancelled) {
+            setProbe(fallbackProbe);
+            if (fallbackProbe.kind === 'hls') setUseProxySource(false);
+          }
         }
       } finally {
         if (!cancelled) setProbing(false);
@@ -497,7 +558,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     return () => {
       cancelled = true;
     };
-  }, [content.id, effectiveStreamUrl, epQuery, preloadedProbe, probingExternal, retryNonce]);
+  }, [content.id, effectiveStreamUrl, epQuery, preloadedProbe, probingExternal, retryNonce, upgradeProbeIfNeeded]);
 
   const torrentBufferingProbe = probe?.kind === 'torrent_buffering' ? probe : null;
 

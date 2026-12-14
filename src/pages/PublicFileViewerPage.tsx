@@ -13,6 +13,7 @@ import {
   Tv,
 } from 'lucide-react';
 import type { PermanentFileRecord } from './FileSharePage';
+import { UniversalMediaPlayer } from '../components/UniversalMediaPlayer';
 
 interface PublicFileViewerPageProps {
   code: string;
@@ -176,24 +177,12 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
           {/* Media / File Preview Surface */}
           <div className="bg-black">
             {previewKind === 'video' && (
-              <div className="space-y-2">
-                <video
-                  src={streamPath}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  className="w-full max-h-[65vh] bg-black"
-                />
-                {!browserVideoOk && (
-                  <div className="mx-4 mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-                    Tip: <code className="font-semibold">.mkv</code> / <code className="font-semibold">.avi</code>{' '}
-                    files or multi-audio tracks may have no audio in browser playback — click{' '}
-                    <span className="font-semibold text-white">Open in VLC</span> or{' '}
-                    <span className="font-semibold text-white">Download .m3u Playlist</span> below for full codec &amp;
-                    audio-track support.
-                  </div>
-                )}
-              </div>
+              <UniversalMediaPlayer
+                fileCode={record.code}
+                fileName={record.fileName}
+                fallbackStreamPath={streamPath}
+                isBrowserFriendlyDirect={browserVideoOk}
+              />
             )}
 
             {previewKind === 'audio' && (

@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
+import { getMediaBinaries, hlsTranscoder } from './lib/hlsTranscoder.js';
 import {
   QUALITY_RANK,
   fetchAutoMetadata,
@@ -6533,6 +6534,168 @@ export async function createStreamVaultApp(): Promise<Express> {
         '',
       ].join('\n'),
     );
+  });
+
+  // ── Universal FFmpeg Multi-Audio & Subtitle HLS Player Endpoints ──────────
+  app.get('/api/transcode/capabilities', (_req: Request, res: Response) => {
+    const bins = getMediaBinaries();
+    const available = Boolean(bins.ffmpegPath && bins.ffprobePath);
+    res.json({
+      ok: true,
+      available,
+      mode: available ? 'ffmpeg-hls' : 'direct-only',
+    });
+  });
+
+  app.get('/api/hls/start', async (req: Request, res: Response) => {
+    const bins = getMediaBinaries();
+    if (!bins.ffmpegPath || !bins.ffprobePath) {
+      res.json({
+        ok: false,
+        available: false,
+        reason: 'FFmpeg is not available in this serverless runtime; falling back to direct stream.',
+      });
+      return;
+    }
+
+    const fileCode = typeof req.query.fileCode === 'string' ? req.query.fileCode.trim() : '';
+    const contentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
+    const epId = typeof req.query.ep === 'string' ? req.query.ep.trim() : '';
+    const mirrorId = typeof req.query.mirrorId === 'string' ? req.query.mirrorId.trim() : '';
+    const allowHevc = req.query.hevc === '1' || req.query.hevc === 'true';
+    const seekSec = Math.max(0, Math.floor(Number(req.query.seek || 0) || 0));
+
+    const localPort = req.socket.localPort || 3000;
+    let sourceKey = '';
+    let inputUrl = '';
+
+    try {
+      if (fileCode) {
+        if (!permSyncLoaded && telegramStorage.isReady()) {
+          await syncPermLinksFromTelegram();
+        }
+        let link = permanentLinks.find((l) => l.code === fileCode);
+        if (!link && telegramStorage.isReady()) {
+          await syncPermLinksFromTelegram();
+          link = permanentLinks.find((l) => l.code === fileCode);
+        }
+        if (!link) {
+          res.status(404).json({ ok: false, error: 'Permanent file link not found.' });
+          return;
+        }
+        sourceKey = `file:${link.code}`;
+        if (link.localFileName) {
+          const fullPath = path.join(uploadsDir, link.localFileName);
+          if (!fs.existsSync(fullPath)) {
+            res.status(404).json({ ok: false, error: 'Archived file payload missing from disk.' });
+            return;
+          }
+          inputUrl = fullPath;
+        } else {
+          inputUrl = `http://127.0.0.1:${localPort}/api/files/stream/${encodeURIComponent(link.code)}/${encodeURIComponent(link.fileName)}`;
+        }
+      } else if (contentId && /^[a-zA-Z0-9_-]{1,128}$/.test(contentId)) {
+        const qs = new URLSearchParams();
+        if (epId && /^[a-zA-Z0-9_-]{1,128}$/.test(epId)) qs.set('ep', epId);
+        if (mirrorId && /^[a-zA-Z0-9_-]{1,64}$/.test(mirrorId)) qs.set('mirrorId', mirrorId);
+        const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+        sourceKey = `content:${contentId}:${epId}:${mirrorId}`;
+        inputUrl = `http://127.0.0.1:${localPort}/api/stream-proxy/${encodeURIComponent(contentId)}${querySuffix}`;
+      } else {
+        res.status(400).json({ ok: false, error: 'Provide fileCode or contentId.' });
+        return;
+      }
+
+      const sess = await hlsTranscoder.startOrGetSession({
+        sourceKey,
+        inputUrl,
+        allowHevc,
+        seekSec,
+      });
+
+      res.json({
+        ok: true,
+        available: true,
+        sessionId: sess.id,
+        masterUrl: `/api/hls/${sess.id}/master.m3u8`,
+        copyVideo: sess.copyVideo,
+        useFmp4: sess.useFmp4,
+        seekSec: sess.seekSec,
+        probe: sess.probe,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        available: true,
+        error: err instanceof Error ? err.message : 'Unable to start HLS transmux session.',
+      });
+    }
+  });
+
+  app.get('/api/hls/:sessionId/:asset', (req: Request, res: Response) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const asset = String(req.params.asset || '').trim();
+    if (!/^[a-f0-9]{16}$/i.test(sessionId) || !/^[a-zA-Z0-9_.-]{1,64}$/.test(asset)) {
+      res.status(400).json({ error: 'Invalid HLS session or asset.' });
+      return;
+    }
+
+    const sess = hlsTranscoder.getSession(sessionId);
+    if (!sess) {
+      res.status(404).json({ error: 'HLS session expired or not found.' });
+      return;
+    }
+
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+    if (asset === 'master.m3u8') {
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(hlsTranscoder.buildMasterPlaylist(sess, `/api/hls/${sess.id}`));
+      return;
+    }
+
+    const subPlMatch = /^sub_(\d+)\.m3u8$/i.exec(asset);
+    if (subPlMatch) {
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(hlsTranscoder.buildSubtitlePlaylist(sess, Number(subPlMatch[1]), `/api/hls/${sess.id}`));
+      return;
+    }
+
+    if (/^sub_(\d+)\.vtt$/i.test(asset)) {
+      const subPath = path.join(sess.dir, asset);
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      if (!fs.existsSync(subPath)) {
+        res.send('WEBVTT\n\n');
+        return;
+      }
+      res.send(fs.readFileSync(subPath, 'utf8'));
+      return;
+    }
+
+    const filePath = path.join(sess.dir, asset);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'HLS asset not ready.' });
+      return;
+    }
+
+    if (asset.endsWith('.m3u8')) {
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(fs.readFileSync(filePath, 'utf8'));
+      return;
+    }
+
+    if (asset.endsWith('.ts')) {
+      res.setHeader('Content-Type', 'video/mp2t');
+    } else if (asset.endsWith('.m4s') || asset.endsWith('.mp4')) {
+      res.setHeader('Content-Type', 'video/mp4');
+    }
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.sendFile(filePath);
   });
 
   return app;
