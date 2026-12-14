@@ -390,19 +390,26 @@ export function UniversalMediaPlayer({
     }
   }, []);
 
-  // Samsung Smart TV Remote / Keyboard D-Pad shortcuts
+  // JioSphere / Android TV / Samsung TV Remote & Keyboard D-Pad shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea') return;
       const globalNow = seekOffset + localTime;
-      if (e.key === ' ' || e.key === 'MediaPlayPause') {
+      if (
+        e.key === ' ' ||
+        e.key === 'MediaPlayPause' ||
+        e.key === 'MediaPlay' ||
+        e.key === 'MediaPause' ||
+        (e.key === 'Enter' && tag !== 'button' && tag !== 'a')
+      ) {
         e.preventDefault();
         togglePlay();
-      } else if (e.key === 'ArrowRight') {
+      } else if (e.key === 'ArrowRight' || e.key === 'MediaFastForward') {
         e.preventDefault();
         handleGlobalSeek(globalNow + 10);
-      } else if (e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' || e.key === 'MediaRewind') {
         e.preventDefault();
         handleGlobalSeek(globalNow - 10);
       } else if (e.key.toLowerCase() === 'f') {

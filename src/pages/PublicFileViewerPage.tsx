@@ -134,7 +134,10 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
   const downloadUrl = `${streamUrl}?download=1`;
   const playlistUrl = `${origin}/api/files/playlist/${encodeURIComponent(record.code)}.m3u`;
   const shareUrl = `${origin}/f/${encodeURIComponent(record.code)}`;
-  const vlcUri = `vlc://${streamUrl.replace(/^https?:\/\//i, '')}`;
+  const streamNoScheme = streamUrl.replace(/^https?:\/\//i, '');
+  const streamScheme = streamUrl.startsWith('https://') ? 'https' : 'http';
+  const vlcUri = `vlc://${streamNoScheme}`;
+  const androidIntentUri = `intent://${streamNoScheme}#Intent;scheme=${streamScheme};action=android.intent.action.VIEW;type=video/*;S.title=${encodeURIComponent(record.fileName)};end`;
 
   const previewKind = detectPreviewKind(record.mimeType, record.fileName);
   const browserVideoOk = isBrowserFriendlyVideo(record.mimeType, record.fileName);
@@ -239,6 +242,14 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
               >
                 <Tv className="w-4 h-4 text-amber-400" />
                 Open in VLC
+              </a>
+
+              <a
+                href={androidIntentUri}
+                className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-zinc-900 hover:bg-zinc-800 px-4 py-2.5 text-sm font-medium text-white transition"
+              >
+                <Tv className="w-4 h-4 text-sky-400" />
+                TV / System Player (JioBox)
               </a>
 
               <a
