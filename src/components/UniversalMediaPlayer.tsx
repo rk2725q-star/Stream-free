@@ -60,6 +60,8 @@ interface UniversalMediaPlayerProps {
   fileName: string;
   fallbackStreamPath: string;
   isBrowserFriendlyDirect: boolean;
+  vlcUri?: string;
+  playlistUrl?: string;
   onHlsAvailabilityChange?: (available: boolean) => void;
 }
 
@@ -90,6 +92,8 @@ export function UniversalMediaPlayer({
   fileName,
   fallbackStreamPath,
   isBrowserFriendlyDirect,
+  vlcUri,
+  playlistUrl,
   onHlsAvailabilityChange,
 }: UniversalMediaPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -137,7 +141,15 @@ export function UniversalMediaPlayer({
       if (forceDirect) {
         setMode('direct');
         setSeekOffset(0);
+        setCodecBadge(isBrowserFriendlyDirect ? 'Direct HTML5 Stream' : 'Direct Stream (External Player recommended for MKV/AC3)');
         setBuffering(false);
+        window.requestAnimationFrame(() => {
+          const v = videoRef.current;
+          if (!v) return;
+          v.src = fallbackStreamPath;
+          v.muted = false;
+          v.load();
+        });
         return;
       }
 
@@ -160,7 +172,15 @@ export function UniversalMediaPlayer({
           }
           setMode('direct');
           setSeekOffset(0);
+          setCodecBadge(isBrowserFriendlyDirect ? 'Direct HTML5 Stream' : 'Direct Stream');
           setBuffering(false);
+          window.requestAnimationFrame(() => {
+            const v = videoRef.current;
+            if (!v) return;
+            v.src = fallbackStreamPath;
+            v.muted = false;
+            v.load();
+          });
           return;
         }
 
@@ -309,7 +329,7 @@ export function UniversalMediaPlayer({
         setBuffering(false);
       }
     },
-    [cleanupHls, fileCode, onHlsAvailabilityChange],
+    [cleanupHls, fallbackStreamPath, fileCode, isBrowserFriendlyDirect, onHlsAvailabilityChange],
   );
 
   useEffect(() => {
@@ -414,10 +434,14 @@ export function UniversalMediaPlayer({
       {/* Top Mode & Codec Status Bar */}
       <div className="px-4 pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          {mode === 'hls' && (
+          {mode === 'hls' ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-300">
               <Sparkles className="w-3.5 h-3.5" />
-              Universal Web / Samsung TV HLS
+              Universal Web / Mobile / TV HLS
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-2.5 py-0.5 font-medium text-zinc-200">
+              StreamVault Player
             </span>
           )}
           {codecBadge && <span className="text-zinc-400 truncate">{codecBadge}</span>}
@@ -450,65 +474,86 @@ export function UniversalMediaPlayer({
         )}
       </div>
 
-      {/* Player Surface */}
+      {/* Unified Custom StreamVault Player Surface (HLS + Direct) */}
       <div
         ref={containerRef}
         className="relative bg-black group select-none"
       >
-        {mode === 'direct' ? (
-          <video
-            ref={videoRef}
-            src={fallbackStreamPath}
-            controls
-            playsInline
-            preload="metadata"
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onTimeUpdate={(e) => setLocalTime(e.currentTarget.currentTime)}
-            onLoadedMetadata={(e) => {
-              if (Number.isFinite(e.currentTarget.duration)) setTotalDuration(e.currentTarget.duration);
-            }}
-            className="w-full max-h-[68vh] bg-black"
-          />
-        ) : (
-          <>
-            <video
-              ref={videoRef}
-              playsInline
-              onClick={togglePlay}
-              onPlay={() => setPlaying(true)}
-              onPause={() => setPlaying(false)}
-              onWaiting={() => setBuffering(true)}
-              onPlaying={() => setBuffering(false)}
-              onCanPlay={() => setBuffering(false)}
-              onTimeUpdate={(e) => {
-                const v = e.currentTarget;
-                setLocalTime(v.currentTime);
-                if (v.buffered.length > 0) {
-                  setBufferedEndLocal(v.buffered.end(v.buffered.length - 1));
+        <video
+          ref={videoRef}
+          playsInline
+          preload="metadata"
+          onClick={togglePlay}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onWaiting={() => setBuffering(true)}
+          onPlaying={() => setBuffering(false)}
+          onCanPlay={() => setBuffering(false)}
+          onLoadedMetadata={(e) => {
+            const v = e.currentTarget;
+            if (Number.isFinite(v.duration) && v.duration > 0) setTotalDuration(v.duration);
+            if (mode === 'direct') {
+              const nativeAud = (
+                v as unknown as {
+                  audioTracks?: { length: number; [k: number]: { enabled: boolean; language?: string; label?: string } };
                 }
-              }}
-              className="w-full max-h-[68vh] bg-black cursor-pointer"
-            />
+              ).audioTracks;
+              if (nativeAud && nativeAud.length > 0) {
+                const list: Array<{ id: number; label: string; lang: string }> = [];
+                let activeIdx = 0;
+                for (let i = 0; i < nativeAud.length; i += 1) {
+                  const t = nativeAud[i];
+                  if (t.enabled) activeIdx = i;
+                  list.push({
+                    id: i,
+                    label: t.label || `Audio ${i + 1}`,
+                    lang: t.language || 'und',
+                  });
+                }
+                setAudioTracks(list);
+                setActiveAudioId(activeIdx);
+              }
+            }
+          }}
+          onError={() => {
+            if (mode === 'direct') {
+              setBuffering(false);
+              setPlaying(false);
+              setStatusError(
+                hlsAvailable
+                  ? 'Browser cannot play this raw format directly. Tap Universal HLS above.'
+                  : 'This file codec/container requires FFmpeg Transcoder or VLC Player for mobile/desktop audio.',
+              );
+            }
+          }}
+          onTimeUpdate={(e) => {
+            const v = e.currentTarget;
+            setLocalTime(v.currentTime);
+            if (v.buffered.length > 0) {
+              setBufferedEndLocal(v.buffered.end(v.buffered.length - 1));
+            }
+          }}
+          className="w-full max-h-[68vh] bg-black cursor-pointer"
+        />
 
-            {/* Loading / Buffering Overlay */}
-            {(mode === 'loading' || buffering) && (
-              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/50 gap-2">
-                <Loader2 className="w-9 h-9 text-[#E50914] animate-spin" />
-                <span className="text-xs text-zinc-200 font-medium text-center px-4">
-                  {mode === 'loading' ? `Probing tracks & starting stream for ${fileName}...` : 'Buffering...'}
-                </span>
-              </div>
-            )}
+        {/* Loading / Buffering Overlay */}
+        {(mode === 'loading' || buffering) && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/50 gap-2">
+            <Loader2 className="w-9 h-9 text-[#E50914] animate-spin" />
+            <span className="text-xs text-zinc-200 font-medium text-center px-4">
+              {mode === 'loading' ? `Probing tracks & starting stream for ${fileName}...` : 'Buffering...'}
+            </span>
+          </div>
+        )}
 
-            {/* Mobile / Desktop Tap-to-Play Unmuted Overlay */}
-            {mode === 'hls' && !playing && !buffering && (
-              <button
-                type="button"
-                onClick={togglePlay}
-                aria-label="Play video with audio"
-                className="absolute inset-x-0 top-0 bottom-24 flex flex-col items-center justify-center gap-2 bg-black/30 hover:bg-black/40 transition cursor-pointer"
-              >
+        {/* Mobile / Desktop Tap-to-Play Unmuted Overlay */}
+        {mode !== 'loading' && !playing && !buffering && (
+          <button
+            type="button"
+            onClick={togglePlay}
+            aria-label="Play video with audio"
+            className="absolute inset-x-0 top-0 bottom-24 flex flex-col items-center justify-center gap-2 bg-black/30 hover:bg-black/40 transition cursor-pointer"
+          >
                 <span className="w-14 h-14 rounded-full bg-[#E50914] hover:bg-red-700 text-white shadow-xl flex items-center justify-center">
                   <Play className="w-6 h-6 ml-0.5 fill-current" />
                 </span>
@@ -758,39 +803,67 @@ export function UniversalMediaPlayer({
                 </div>
               </div>
             </div>
-          </>
-        )}
       </div>
 
       {/* Warning / Fallback Banner when FFmpeg unavailable or direct .mkv playback fails */}
       {statusError && (
         <div className="mx-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200 flex flex-wrap items-center justify-between gap-2">
           <span>{statusError}</span>
-          <button
-            type="button"
-            onClick={() => void startSession(requestedSeek)}
-            className="inline-flex items-center gap-1 rounded bg-red-600 hover:bg-red-700 px-2.5 py-1 text-xs font-semibold text-white"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Retry
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {vlcUri && (
+              <a
+                href={vlcUri}
+                className="inline-flex items-center gap-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-white/15 px-2.5 py-1 text-xs font-semibold text-white"
+              >
+                Open in VLC
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => void startSession(requestedSeek)}
+              className="inline-flex items-center gap-1 rounded bg-red-600 hover:bg-red-700 px-2.5 py-1 text-xs font-semibold text-white"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
       {mode === 'direct' && !isBrowserFriendlyDirect && (
-        <div className="mx-4 mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-          {hlsAvailable ? (
-            <>
-              Playing raw file directly. Switch to <span className="font-semibold text-white">Universal HLS</span>{' '}
-              above for multi-audio switching and AC3/DTS/HEVC browser &amp; Samsung TV support.
-            </>
-          ) : (
-            <>
-              FFmpeg live transmux is not running on this serverless host (available when self-hosted). For{' '}
-              <code className="font-semibold">.mkv</code> / Dolby / DTS audio, click{' '}
-              <span className="font-semibold text-white">Open in VLC</span> or{' '}
-              <span className="font-semibold text-white">Download .m3u Playlist</span> below.
-            </>
+        <div className="mx-4 mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            {hlsAvailable ? (
+              <>
+                Playing raw file directly. Switch to <span className="font-semibold text-white">Universal HLS</span>{' '}
+                above for multi-audio switching and AC3/DTS/HEVC browser &amp; mobile sound.
+              </>
+            ) : (
+              <>
+                Connect an FFmpeg Transcoder URL in Admin Console (or deploy via included Docker image) for in-browser
+                Dolby/DTS/MKV audio on mobile 5G — or open directly in VLC.
+              </>
+            )}
+          </span>
+          {(vlcUri || playlistUrl) && (
+            <div className="flex items-center gap-2 shrink-0">
+              {vlcUri && (
+                <a
+                  href={vlcUri}
+                  className="rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 px-2.5 py-1 text-[11px] font-semibold text-white"
+                >
+                  Open in VLC
+                </a>
+              )}
+              {playlistUrl && (
+                <a
+                  href={playlistUrl}
+                  className="rounded bg-zinc-800 hover:bg-zinc-700 border border-white/15 px-2.5 py-1 text-[11px] font-medium text-zinc-100"
+                >
+                  .m3u
+                </a>
+              )}
+            </div>
           )}
         </div>
       )}

@@ -6537,7 +6537,118 @@ export async function createStreamVaultApp(): Promise<Express> {
   });
 
   // ── Universal FFmpeg Multi-Audio & Subtitle HLS Player Endpoints ──────────
-  const remoteTranscoderUrl = (process.env.TRANSCODER_URL || '').trim().replace(/\/+$/, '');
+  const transcoderConfigPath = path.join(dataDir, 'transcoder-config.json');
+  const TRANSCODER_KV_KEY = 'streamvault_transcoder_config';
+  let savedTranscoderUrl = '';
+  try {
+    if (fs.existsSync(transcoderConfigPath)) {
+      const parsed = JSON.parse(fs.readFileSync(transcoderConfigPath, 'utf8')) as { url?: string };
+      if (parsed.url) savedTranscoderUrl = parsed.url.trim().replace(/\/+$/, '');
+    }
+  } catch {
+    // Ignore local read error
+  }
+  let transcoderSyncLoaded = false;
+
+  const getEffectiveTranscoderUrl = async (): Promise<{ url: string; source: 'env' | 'kv' | 'none' }> => {
+    const fromEnv = (process.env.TRANSCODER_URL || '').trim().replace(/\/+$/, '');
+    if (fromEnv) return { url: fromEnv, source: 'env' };
+    if (!transcoderSyncLoaded && telegramStorage.isReady()) {
+      transcoderSyncLoaded = true;
+      try {
+        const kv = await telegramStorage.kvGet<{ url?: string }>(TRANSCODER_KV_KEY);
+        if (kv?.found && kv.data?.url) {
+          savedTranscoderUrl = kv.data.url.trim().replace(/\/+$/, '');
+        }
+      } catch {
+        // Ignore KV error
+      }
+    }
+    return savedTranscoderUrl ? { url: savedTranscoderUrl, source: 'kv' } : { url: '', source: 'none' };
+  };
+
+  const persistTranscoderUrl = async (nextUrl: string) => {
+    savedTranscoderUrl = nextUrl.trim().replace(/\/+$/, '');
+    transcoderSyncLoaded = true;
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(transcoderConfigPath, JSON.stringify({ url: savedTranscoderUrl }, null, 2), 'utf8');
+    } catch {
+      // Read-only FS on Vercel
+    }
+    if (telegramStorage.isReady()) {
+      await telegramStorage.kvPut(TRANSCODER_KV_KEY, { url: savedTranscoderUrl }).catch(() => undefined);
+    }
+  };
+
+  app.get('/api/admin/transcoder/config', requireAdminSession, async (_req: Request, res: Response) => {
+    const bins = getMediaBinaries();
+    const localAvailable = Boolean(bins.ffmpegPath && bins.ffprobePath);
+    const remote = await getEffectiveTranscoderUrl();
+    let remoteHealthy = false;
+    let remoteError = '';
+    if (remote.url) {
+      try {
+        const up = await fetch(`${remote.url}/api/transcode/capabilities`, {
+          signal: AbortSignal.timeout(4500),
+        });
+        const data = (await up.json().catch(() => null)) as { available?: boolean } | null;
+        remoteHealthy = Boolean(up.ok && data?.available);
+        if (!remoteHealthy) remoteError = `Remote endpoint returned HTTP ${up.status}`;
+      } catch (err) {
+        remoteError = err instanceof Error ? err.message : 'Unreachable';
+      }
+    }
+    res.json({
+      ok: true,
+      localAvailable,
+      remoteConfigured: Boolean(remote.url),
+      remoteHealthy,
+      remoteUrl: remote.url,
+      source: remote.source,
+      error: remoteError || undefined,
+    });
+  });
+
+  app.post('/api/admin/transcoder/config', verifyCsrfOrigin, requireAdminSession, async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim().replace(/\/+$/, '') : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Provide a valid https:// or http:// FFmpeg Transcoder URL.' });
+      return;
+    }
+    const verified = await resolveAndVerifyPublicUrl(rawUrl);
+    if (!verified.ok || !verified.url) {
+      res.status(400).json({ error: verified.reason || 'Invalid or blocked Transcoder URL.' });
+      return;
+    }
+    const cleanUrl = verified.url.toString().replace(/\/+$/, '');
+    let healthy = false;
+    let checkError = '';
+    try {
+      const up = await fetch(`${cleanUrl}/api/transcode/capabilities`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      const data = (await up.json().catch(() => null)) as { available?: boolean } | null;
+      healthy = Boolean(up.ok && data?.available);
+      if (!healthy) checkError = up.ok ? 'FFmpeg is not installed on target server' : `HTTP ${up.status}`;
+    } catch (err) {
+      checkError = err instanceof Error ? err.message : 'Unreachable';
+    }
+    await persistTranscoderUrl(cleanUrl);
+    res.json({
+      ok: true,
+      remoteConfigured: true,
+      remoteHealthy: healthy,
+      remoteUrl: cleanUrl,
+      source: 'kv',
+      error: checkError || undefined,
+    });
+  });
+
+  app.post('/api/admin/transcoder/disconnect', verifyCsrfOrigin, requireAdminSession, async (_req: Request, res: Response) => {
+    await persistTranscoderUrl('');
+    res.json({ ok: true });
+  });
 
   app.get('/api/transcode/capabilities', async (_req: Request, res: Response) => {
     const bins = getMediaBinaries();
@@ -6546,9 +6657,10 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.json({ ok: true, available: true, mode: 'ffmpeg-hls' });
       return;
     }
-    if (remoteTranscoderUrl) {
+    const remote = await getEffectiveTranscoderUrl();
+    if (remote.url) {
       try {
-        const up = await fetch(`${remoteTranscoderUrl}/api/transcode/capabilities`, {
+        const up = await fetch(`${remote.url}/api/transcode/capabilities`, {
           signal: AbortSignal.timeout(4000),
         });
         if (up.ok) {
@@ -6569,22 +6681,45 @@ export async function createStreamVaultApp(): Promise<Express> {
     const contentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
     const epId = typeof req.query.ep === 'string' ? req.query.ep.trim() : '';
     const mirrorId = typeof req.query.mirrorId === 'string' ? req.query.mirrorId.trim() : '';
+    const externalMediaUrl = typeof req.query.mediaUrl === 'string' ? req.query.mediaUrl.trim() : '';
     const allowHevc = req.query.hevc === '1' || req.query.hevc === 'true';
     const smartMode = req.query.smart === '1' || req.query.smart === 'true';
     const seekSec = Math.max(0, Math.floor(Number(req.query.seek || 0) || 0));
 
     if (!hasLocalFfmpeg) {
-      if (remoteTranscoderUrl && (fileCode || contentId)) {
+      const remote = await getEffectiveTranscoderUrl();
+      if (remote.url && (fileCode || contentId)) {
         try {
+          const proto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+          const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+          let forwardMediaUrl = '';
+          if (host) {
+            if (fileCode) {
+              if (!permSyncLoaded && telegramStorage.isReady()) {
+                await syncPermLinksFromTelegram();
+              }
+              const link = permanentLinks.find((l) => l.code === fileCode);
+              const tail = link ? `/${encodeURIComponent(link.fileName)}` : '';
+              forwardMediaUrl = `${proto}://${host}/api/files/stream/${encodeURIComponent(fileCode)}${tail}`;
+            } else if (contentId) {
+              const pqs = new URLSearchParams();
+              if (epId) pqs.set('ep', epId);
+              if (mirrorId) pqs.set('mirrorId', mirrorId);
+              const sfx = pqs.toString() ? `?${pqs.toString()}` : '';
+              forwardMediaUrl = `${proto}://${host}/api/stream-proxy/${encodeURIComponent(contentId)}${sfx}`;
+            }
+          }
+
           const qs = new URLSearchParams();
           if (fileCode) qs.set('fileCode', fileCode);
           if (contentId) qs.set('contentId', contentId);
           if (epId) qs.set('ep', epId);
           if (mirrorId) qs.set('mirrorId', mirrorId);
+          if (forwardMediaUrl) qs.set('mediaUrl', forwardMediaUrl);
           qs.set('hevc', allowHevc ? '1' : '0');
           qs.set('seek', String(seekSec));
           if (smartMode) qs.set('smart', '1');
-          const up = await fetch(`${remoteTranscoderUrl}/api/hls/start?${qs.toString()}`, {
+          const up = await fetch(`${remote.url}/api/hls/start?${qs.toString()}`, {
             signal: AbortSignal.timeout(20_000),
           });
           const data = (await up.json()) as {
@@ -6595,7 +6730,7 @@ export async function createStreamVaultApp(): Promise<Express> {
             [k: string]: unknown;
           };
           if (data.ok && data.masterUrl && data.masterUrl.startsWith('/')) {
-            data.masterUrl = `${remoteTranscoderUrl}${data.masterUrl}`;
+            data.masterUrl = `${remote.url}${data.masterUrl}`;
           }
           res.status(up.status).json(data);
           return;
@@ -6617,7 +6752,15 @@ export async function createStreamVaultApp(): Promise<Express> {
     let inputUrl = '';
 
     try {
-      if (fileCode) {
+      if (externalMediaUrl) {
+        const verifiedMedia = await resolveAndVerifyPublicUrl(externalMediaUrl);
+        if (!verifiedMedia.ok || !verifiedMedia.url) {
+          res.status(400).json({ ok: false, error: verifiedMedia.reason || 'Invalid remote mediaUrl.' });
+          return;
+        }
+        inputUrl = verifiedMedia.url.toString();
+        sourceKey = `ext:${crypto.createHash('sha1').update(inputUrl).digest('hex').slice(0, 12)}`;
+      } else if (fileCode) {
         if (!permSyncLoaded && telegramStorage.isReady()) {
           await syncPermLinksFromTelegram();
         }
@@ -6649,7 +6792,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         sourceKey = `content:${contentId}:${epId}:${mirrorId}`;
         inputUrl = `http://127.0.0.1:${localPort}/api/stream-proxy/${encodeURIComponent(contentId)}${querySuffix}`;
       } else {
-        res.status(400).json({ ok: false, error: 'Provide fileCode or contentId.' });
+        res.status(400).json({ ok: false, error: 'Provide fileCode, contentId, or mediaUrl.' });
         return;
       }
 

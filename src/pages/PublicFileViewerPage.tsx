@@ -182,6 +182,8 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
                 fileName={record.fileName}
                 fallbackStreamPath={streamPath}
                 isBrowserFriendlyDirect={browserVideoOk}
+                vlcUri={vlcUri}
+                playlistUrl={playlistUrl}
               />
             )}
 

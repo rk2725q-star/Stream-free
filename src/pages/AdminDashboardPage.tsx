@@ -146,6 +146,18 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [engineUrlInput, setEngineUrlInput] = useState('');
   const [engineSecretInput, setEngineSecretInput] = useState('');
   const [engineBusy, setEngineBusy] = useState(false);
+
+  const [transcoderStatus, setTranscoderStatus] = useState<{
+    localAvailable: boolean;
+    remoteConfigured: boolean;
+    remoteHealthy: boolean;
+    remoteUrl: string;
+    source: 'env' | 'kv' | 'none';
+    error?: string;
+  } | null>(null);
+  const [transcoderSetupOpen, setTranscoderSetupOpen] = useState(false);
+  const [transcoderUrlInput, setTranscoderUrlInput] = useState('');
+  const [transcoderBusy, setTranscoderBusy] = useState(false);
   const [adminTorrentBusy, setAdminTorrentBusy] = useState(false);
   const [adminVaultOpen, setAdminVaultOpen] = useState(false);
   const [adminVaultTarget, setAdminVaultTarget] = useState<'movie' | { seasonIdx: number; epIdx: number }>('movie');
@@ -217,6 +229,18 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         .then((d) => {
           setEngineStatus(d);
           if (d?.url) setEngineUrlInput(d.url);
+        })
+        .catch(() => undefined);
+      void fetch('/api/admin/transcoder/config', {
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+      })
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.ok) {
+            setTranscoderStatus(d);
+            if (d?.remoteUrl) setTranscoderUrlInput(d.remoteUrl);
+          }
         })
         .catch(() => undefined);
     }
@@ -308,6 +332,71 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       toast.success('Custom Torrent Engine disconnected');
     } finally {
       setEngineBusy(false);
+    }
+  };
+
+  const handleSaveTranscoder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transcoderUrlInput.trim()) return;
+    setTranscoderBusy(true);
+    try {
+      const res = await fetch('/api/admin/transcoder/config', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+        body: JSON.stringify({ url: transcoderUrlInput.trim() }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        remoteConfigured?: boolean;
+        remoteHealthy?: boolean;
+        remoteUrl?: string;
+        source?: 'env' | 'kv' | 'none';
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not save FFmpeg Transcoder URL');
+      }
+      setTranscoderStatus((prev) => ({
+        localAvailable: prev?.localAvailable ?? false,
+        remoteConfigured: Boolean(data.remoteConfigured),
+        remoteHealthy: Boolean(data.remoteHealthy),
+        remoteUrl: data.remoteUrl || transcoderUrlInput.trim(),
+        source: data.source || 'kv',
+        error: data.error,
+      }));
+      setTranscoderSetupOpen(false);
+      if (data.remoteHealthy) {
+        toast.success('Universal FFmpeg Transcoder connected & verified for Mobile 5G + TV!');
+      } else {
+        toast.info(`Saved Transcoder URL (${data.error || 'FFmpeg check pending'}).`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to save Transcoder URL');
+    } finally {
+      setTranscoderBusy(false);
+    }
+  };
+
+  const handleDisconnectTranscoder = async () => {
+    setTranscoderBusy(true);
+    try {
+      await fetch('/api/admin/transcoder/disconnect', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAdminRequestHeaders(),
+      });
+      setTranscoderStatus((prev) => ({
+        localAvailable: prev?.localAvailable ?? false,
+        remoteConfigured: false,
+        remoteHealthy: false,
+        remoteUrl: '',
+        source: 'none',
+      }));
+      setTranscoderUrlInput('');
+      toast.success('Remote FFmpeg Transcoder disconnected');
+    } finally {
+      setTranscoderBusy(false);
     }
   };
 
@@ -2004,6 +2093,89 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 >
                   {engineBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   Save &amp; Verify Engine
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+
+        {/* Universal FFmpeg Transcoder Server (Enables MKV/AC3/DTS/Multi-Audio HLS on Mobile 5G Vercel) */}
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 sm:p-5 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <p className="text-xs sm:text-sm font-semibold text-white">
+                Universal FFmpeg Transcoder{' '}
+                <span
+                  className={
+                    transcoderStatus?.localAvailable || transcoderStatus?.remoteHealthy
+                      ? 'text-emerald-400'
+                      : transcoderStatus?.remoteConfigured
+                        ? 'text-amber-400'
+                        : 'text-zinc-400'
+                  }
+                >
+                  (
+                  {transcoderStatus?.localAvailable
+                    ? 'Active Locally · FFmpeg Ready'
+                    : transcoderStatus?.remoteHealthy
+                      ? 'Remote Connected · Mobile 5G & TV Ready'
+                      : transcoderStatus?.remoteConfigured
+                        ? 'Saved (Offline)'
+                        : 'Required only for Vercel Mobile 5G MKV/Dolby'}
+                  )
+                </span>
+              </p>
+              <p className="text-xs text-zinc-400">
+                {transcoderStatus?.localAvailable
+                  ? 'FFmpeg binary is active directly on this server host for all Browser, Mobile, and Samsung TV streams.'
+                  : transcoderStatus?.remoteConfigured
+                    ? `Endpoint: ${transcoderStatus.remoteUrl}`
+                    : 'Vercel serverless has no FFmpeg binary. Deploy the included Dockerfile on Render/Railway/VPS (or run cloudflared tunnel --url http://localhost:3000) and paste URL here.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {transcoderStatus?.remoteConfigured && transcoderStatus.source !== 'env' && (
+                <button
+                  type="button"
+                  disabled={transcoderBusy}
+                  onClick={() => void handleDisconnectTranscoder()}
+                  className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-300 cursor-pointer"
+                >
+                  Disconnect
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setTranscoderSetupOpen((v) => !v)}
+                className="px-3.5 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-white cursor-pointer"
+              >
+                {transcoderSetupOpen
+                  ? 'Hide Setup'
+                  : transcoderStatus?.remoteConfigured
+                    ? 'Update Transcoder URL'
+                    : 'Connect Transcoder URL'}
+              </button>
+            </div>
+          </div>
+
+          {transcoderSetupOpen && (
+            <form onSubmit={handleSaveTranscoder} className="border-t border-zinc-800 pt-3 space-y-3">
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  required
+                  value={transcoderUrlInput}
+                  onChange={(e) => setTranscoderUrlInput(e.target.value)}
+                  placeholder="https://your-ffmpeg-docker.onrender.com or https://xxx.trycloudflare.com"
+                  className="flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white placeholder-zinc-500"
+                />
+                <button
+                  type="submit"
+                  disabled={transcoderBusy}
+                  className="px-4 py-2 rounded-lg bg-[#E50914] hover:bg-[#c80812] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {transcoderBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Save &amp; Verify FFmpeg
                 </button>
               </div>
             </form>
