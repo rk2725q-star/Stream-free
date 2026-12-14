@@ -242,8 +242,14 @@ export function UniversalMediaPlayer({
             hls.attachMedia(video);
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               setBuffering(false);
+              video.muted = false;
+              if (hls.audioTracks && hls.audioTracks.length > 0 && hls.audioTrack < 0) {
+                hls.audioTrack = 0;
+              }
               syncTracks();
-              void video.play().catch(() => undefined);
+              void video.play().catch(() => {
+                setPlaying(false);
+              });
             });
             hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncTracks);
             hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, syncTracks);
@@ -259,12 +265,36 @@ export function UniversalMediaPlayer({
               }
             });
           } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+            // Native HLS (iOS Safari Mobile / macOS Safari)
             video.src = data.masterUrl;
             video.addEventListener(
               'loadedmetadata',
               () => {
                 setBuffering(false);
-                void video.play().catch(() => undefined);
+                video.muted = false;
+                const nativeAud = (
+                  video as unknown as {
+                    audioTracks?: { length: number; [k: number]: { enabled: boolean; language?: string; label?: string } };
+                  }
+                ).audioTracks;
+                if (nativeAud && nativeAud.length > 0) {
+                  const list: Array<{ id: number; label: string; lang: string }> = [];
+                  let activeIdx = 0;
+                  for (let i = 0; i < nativeAud.length; i += 1) {
+                    const t = nativeAud[i];
+                    if (t.enabled) activeIdx = i;
+                    list.push({
+                      id: i,
+                      label: data.probe?.audioTracks?.[i]?.label || t.label || `Audio ${i + 1}`,
+                      lang: t.language || data.probe?.audioTracks?.[i]?.language || 'und',
+                    });
+                  }
+                  setAudioTracks(list);
+                  setActiveAudioId(activeIdx);
+                }
+                void video.play().catch(() => {
+                  setPlaying(false);
+                });
               },
               { once: true },
             );
@@ -465,10 +495,27 @@ export function UniversalMediaPlayer({
             {(mode === 'loading' || buffering) && (
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/50 gap-2">
                 <Loader2 className="w-9 h-9 text-[#E50914] animate-spin" />
-                <span className="text-xs text-zinc-200 font-medium">
+                <span className="text-xs text-zinc-200 font-medium text-center px-4">
                   {mode === 'loading' ? `Probing tracks & starting stream for ${fileName}...` : 'Buffering...'}
                 </span>
               </div>
+            )}
+
+            {/* Mobile / Desktop Tap-to-Play Unmuted Overlay */}
+            {mode === 'hls' && !playing && !buffering && (
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label="Play video with audio"
+                className="absolute inset-x-0 top-0 bottom-24 flex flex-col items-center justify-center gap-2 bg-black/30 hover:bg-black/40 transition cursor-pointer"
+              >
+                <span className="w-14 h-14 rounded-full bg-[#E50914] hover:bg-red-700 text-white shadow-xl flex items-center justify-center">
+                  <Play className="w-6 h-6 ml-0.5 fill-current" />
+                </span>
+                <span className="rounded-full bg-black/75 border border-white/15 px-3 py-1 text-[11px] font-medium text-zinc-100">
+                  Tap to Play with Sound
+                </span>
+              </button>
             )}
 
             {/* TV & Browser Custom Controls */}
@@ -566,7 +613,7 @@ export function UniversalMediaPlayer({
                         <span>Audio ({audioTracks[activeAudioId]?.lang.toUpperCase() || audioTracks.length})</span>
                       </button>
                       {activeMenu === 'audio' && (
-                        <div className="absolute right-0 bottom-11 z-30 w-60 rounded-xl border border-zinc-700 bg-zinc-950/95 p-1.5 shadow-2xl space-y-0.5">
+                        <div className="absolute right-0 bottom-11 z-30 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-zinc-700 bg-zinc-950/95 p-1.5 shadow-2xl space-y-0.5">
                           <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                             Audio Track
                           </div>
@@ -577,6 +624,17 @@ export function UniversalMediaPlayer({
                               onClick={() => {
                                 if (hlsRef.current) {
                                   hlsRef.current.audioTrack = tr.id;
+                                } else if (videoRef.current) {
+                                  const nativeAud = (
+                                    videoRef.current as unknown as {
+                                      audioTracks?: { length: number; [k: number]: { enabled: boolean } };
+                                    }
+                                  ).audioTracks;
+                                  if (nativeAud) {
+                                    for (let i = 0; i < nativeAud.length; i += 1) {
+                                      nativeAud[i].enabled = i === tr.id;
+                                    }
+                                  }
                                 }
                                 setActiveAudioId(tr.id);
                                 setActiveMenu('none');
@@ -606,14 +664,20 @@ export function UniversalMediaPlayer({
                         <span>Subs</span>
                       </button>
                       {activeMenu === 'subs' && (
-                        <div className="absolute right-0 bottom-11 z-30 w-52 rounded-xl border border-zinc-700 bg-zinc-950/95 p-1.5 shadow-2xl space-y-0.5">
+                        <div className="absolute right-0 bottom-11 z-30 w-52 max-w-[calc(100vw-2rem)] rounded-xl border border-zinc-700 bg-zinc-950/95 p-1.5 shadow-2xl space-y-0.5">
                           <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                             Subtitles
                           </div>
                           <button
                             type="button"
                             onClick={() => {
-                              if (hlsRef.current) hlsRef.current.subtitleTrack = -1;
+                              if (hlsRef.current) {
+                                hlsRef.current.subtitleTrack = -1;
+                              } else if (videoRef.current?.textTracks) {
+                                for (let i = 0; i < videoRef.current.textTracks.length; i += 1) {
+                                  videoRef.current.textTracks[i].mode = 'disabled';
+                                }
+                              }
                               setActiveSubId(-1);
                               setActiveMenu('none');
                             }}
@@ -631,6 +695,10 @@ export function UniversalMediaPlayer({
                                 if (hlsRef.current) {
                                   hlsRef.current.subtitleTrack = sub.id;
                                   hlsRef.current.subtitleDisplay = true;
+                                } else if (videoRef.current?.textTracks) {
+                                  for (let i = 0; i < videoRef.current.textTracks.length; i += 1) {
+                                    videoRef.current.textTracks[i].mode = i === sub.id ? 'showing' : 'disabled';
+                                  }
                                 }
                                 setActiveSubId(sub.id);
                                 setActiveMenu('none');

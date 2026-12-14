@@ -441,14 +441,6 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const upgradeProbeIfNeeded = useCallback(
     async (baseProbe: StreamProbeResult): Promise<StreamProbeResult> => {
       if (baseProbe.kind !== 'video') return baseProbe;
-      const targetUrl = (baseProbe.directUrl || effectiveStreamUrl || '').trim();
-      const shouldTryHls =
-        /\.(mkv|avi|flv|wmv|ts|m2ts|mov|vob)(\?|$)/i.test(targetUrl) ||
-        /^tg:\/\//i.test(effectiveStreamUrl) ||
-        /\/api\/tg\/stream\//i.test(targetUrl) ||
-        Boolean('audioTracks' in baseProbe && baseProbe.audioTracks && baseProbe.audioTracks.length > 1) ||
-        describeContentAudio(content, episode).isMultiAudio;
-      if (!shouldTryHls) return baseProbe;
 
       try {
         const hevcSupported =
@@ -458,15 +450,26 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L93.B0"'))
             ? '1'
             : '0';
-        const qs = new URLSearchParams({ contentId: content.id, hevc: hevcSupported });
+        const qs = new URLSearchParams({
+          contentId: content.id,
+          smart: '1',
+          hevc: hevcSupported,
+        });
         if (episode?.id) qs.set('ep', episode.id);
         const hlsRes = await fetch(`/api/hls/start?${qs.toString()}`, { cache: 'no-store' });
         const hlsData = (await hlsRes.json().catch(() => null)) as {
           ok?: boolean;
           available?: boolean;
+          needsTransmux?: boolean;
           masterUrl?: string;
         } | null;
-        if (hlsRes.ok && hlsData?.ok && hlsData.available && hlsData.masterUrl) {
+        if (
+          hlsRes.ok &&
+          hlsData?.ok &&
+          hlsData.available &&
+          hlsData.needsTransmux !== false &&
+          hlsData.masterUrl
+        ) {
           return {
             ...baseProbe,
             kind: 'hls',
@@ -479,7 +482,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       }
       return baseProbe;
     },
-    [content, effectiveStreamUrl, episode],
+    [content.id, episode?.id],
   );
 
   useEffect(() => {
@@ -797,6 +800,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           .sort((a, b) => b.height - a.height);
         setQualityOptions(levels);
         setSelectedQuality(-1);
+        if (hls.audioTracks && hls.audioTracks.length > 0 && hls.audioTrack < 0) {
+          hls.audioTrack = 0;
+        }
         syncHlsTracks();
         restoreSavedPosition();
       });

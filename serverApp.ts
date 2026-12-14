@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
-import { getMediaBinaries, hlsTranscoder } from './lib/hlsTranscoder.js';
+import { getMediaBinaries, hlsTranscoder, probeMediaUrl } from './lib/hlsTranscoder.js';
 import {
   QUALITY_RANK,
   fetchAutoMetadata,
@@ -6537,19 +6537,73 @@ export async function createStreamVaultApp(): Promise<Express> {
   });
 
   // ── Universal FFmpeg Multi-Audio & Subtitle HLS Player Endpoints ──────────
-  app.get('/api/transcode/capabilities', (_req: Request, res: Response) => {
+  const remoteTranscoderUrl = (process.env.TRANSCODER_URL || '').trim().replace(/\/+$/, '');
+
+  app.get('/api/transcode/capabilities', async (_req: Request, res: Response) => {
     const bins = getMediaBinaries();
-    const available = Boolean(bins.ffmpegPath && bins.ffprobePath);
-    res.json({
-      ok: true,
-      available,
-      mode: available ? 'ffmpeg-hls' : 'direct-only',
-    });
+    const localAvailable = Boolean(bins.ffmpegPath && bins.ffprobePath);
+    if (localAvailable) {
+      res.json({ ok: true, available: true, mode: 'ffmpeg-hls' });
+      return;
+    }
+    if (remoteTranscoderUrl) {
+      try {
+        const up = await fetch(`${remoteTranscoderUrl}/api/transcode/capabilities`, {
+          signal: AbortSignal.timeout(4000),
+        });
+        if (up.ok) {
+          res.json({ ok: true, available: true, mode: 'remote-ffmpeg-hls' });
+          return;
+        }
+      } catch {
+        // Remote transcoder unreachable
+      }
+    }
+    res.json({ ok: true, available: false, mode: 'direct-only' });
   });
 
   app.get('/api/hls/start', async (req: Request, res: Response) => {
     const bins = getMediaBinaries();
-    if (!bins.ffmpegPath || !bins.ffprobePath) {
+    const hasLocalFfmpeg = Boolean(bins.ffmpegPath && bins.ffprobePath);
+    const fileCode = typeof req.query.fileCode === 'string' ? req.query.fileCode.trim() : '';
+    const contentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
+    const epId = typeof req.query.ep === 'string' ? req.query.ep.trim() : '';
+    const mirrorId = typeof req.query.mirrorId === 'string' ? req.query.mirrorId.trim() : '';
+    const allowHevc = req.query.hevc === '1' || req.query.hevc === 'true';
+    const smartMode = req.query.smart === '1' || req.query.smart === 'true';
+    const seekSec = Math.max(0, Math.floor(Number(req.query.seek || 0) || 0));
+
+    if (!hasLocalFfmpeg) {
+      if (remoteTranscoderUrl && (fileCode || contentId)) {
+        try {
+          const qs = new URLSearchParams();
+          if (fileCode) qs.set('fileCode', fileCode);
+          if (contentId) qs.set('contentId', contentId);
+          if (epId) qs.set('ep', epId);
+          if (mirrorId) qs.set('mirrorId', mirrorId);
+          qs.set('hevc', allowHevc ? '1' : '0');
+          qs.set('seek', String(seekSec));
+          if (smartMode) qs.set('smart', '1');
+          const up = await fetch(`${remoteTranscoderUrl}/api/hls/start?${qs.toString()}`, {
+            signal: AbortSignal.timeout(20_000),
+          });
+          const data = (await up.json()) as {
+            ok?: boolean;
+            available?: boolean;
+            needsTransmux?: boolean;
+            masterUrl?: string;
+            [k: string]: unknown;
+          };
+          if (data.ok && data.masterUrl && data.masterUrl.startsWith('/')) {
+            data.masterUrl = `${remoteTranscoderUrl}${data.masterUrl}`;
+          }
+          res.status(up.status).json(data);
+          return;
+        } catch {
+          // Fall through cleanly
+        }
+      }
+
       res.json({
         ok: false,
         available: false,
@@ -6557,13 +6611,6 @@ export async function createStreamVaultApp(): Promise<Express> {
       });
       return;
     }
-
-    const fileCode = typeof req.query.fileCode === 'string' ? req.query.fileCode.trim() : '';
-    const contentId = typeof req.query.contentId === 'string' ? req.query.contentId.trim() : '';
-    const epId = typeof req.query.ep === 'string' ? req.query.ep.trim() : '';
-    const mirrorId = typeof req.query.mirrorId === 'string' ? req.query.mirrorId.trim() : '';
-    const allowHevc = req.query.hevc === '1' || req.query.hevc === 'true';
-    const seekSec = Math.max(0, Math.floor(Number(req.query.seek || 0) || 0));
 
     const localPort = req.socket.localPort || 3000;
     let sourceKey = '';
@@ -6606,6 +6653,24 @@ export async function createStreamVaultApp(): Promise<Express> {
         return;
       }
 
+      if (smartMode) {
+        const probe = await probeMediaUrl(inputUrl, sourceKey);
+        const isBrowserMp4 = /\b(mp4|mov|m4a|3gp)\b/i.test(probe.formatName);
+        const isSafeVideo = probe.videoCodec === 'h264' && !/10/i.test(probe.pixFmt || '');
+        const singleSafeAudio =
+          probe.audioTracks.length <= 1 &&
+          (probe.audioTracks.length === 0 || ['aac', 'mp3'].includes(probe.audioTracks[0].codec));
+        if (isBrowserMp4 && isSafeVideo && singleSafeAudio && probe.subtitleTracks.length === 0) {
+          res.json({
+            ok: true,
+            available: true,
+            needsTransmux: false,
+            probe,
+          });
+          return;
+        }
+      }
+
       const sess = await hlsTranscoder.startOrGetSession({
         sourceKey,
         inputUrl,
@@ -6616,6 +6681,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.json({
         ok: true,
         available: true,
+        needsTransmux: true,
         sessionId: sess.id,
         masterUrl: `/api/hls/${sess.id}/master.m3u8`,
         copyVideo: sess.copyVideo,

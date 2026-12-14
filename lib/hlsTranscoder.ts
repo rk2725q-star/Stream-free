@@ -480,7 +480,9 @@ export class HlsTranscodeManager {
 
     args.push('-i', opts.inputUrl);
 
-    // Map video + all audio tracks into one synchronized HLS var_stream_map
+    // Single-audio files mux video + AAC directly into one stream (100% compatible across all mobile browsers);
+    // multi-audio files split audio tracks into separate #EXT-X-MEDIA renditions for live language switching.
+    const muxSingleAudio = audioList.length === 1;
     const varMapParts: string[] = [];
     let outAudioIdx = 0;
 
@@ -490,12 +492,18 @@ export class HlsTranscodeManager {
         `0:${aud.streamIndex}`,
         `-c:a:${outAudioIdx}`,
         'aac',
+        `-profile:a:${outAudioIdx}`,
+        'aac_low',
+        `-ar:a:${outAudioIdx}`,
+        '48000',
         `-ac:a:${outAudioIdx}`,
         '2',
         `-b:a:${outAudioIdx}`,
         '192k',
       );
-      varMapParts.push(`a:${outAudioIdx},agroup:aud`);
+      if (!muxSingleAudio) {
+        varMapParts.push(`a:${outAudioIdx},agroup:aud`);
+      }
       outAudioIdx += 1;
     }
 
@@ -521,7 +529,9 @@ export class HlsTranscodeManager {
       );
     }
 
-    if (audioList.length > 0) {
+    if (muxSingleAudio) {
+      varMapParts.push('v:0,a:0');
+    } else if (audioList.length > 1) {
       varMapParts.push('v:0,agroup:aud');
     } else {
       varMapParts.push('v:0');
@@ -610,7 +620,8 @@ export class HlsTranscodeManager {
   }
 
   private async waitForFirstSegment(sess: HlsSession, timeoutMs = 15_000): Promise<void> {
-    const videoVarIndex = sess.probe.audioTracks.slice(0, 6).length;
+    const audioCount = sess.probe.audioTracks.slice(0, 6).length;
+    const videoVarIndex = audioCount === 1 ? 0 : audioCount;
     const videoPlaylist = path.join(sess.dir, `stream_${videoVarIndex}.m3u8`);
     const ext = sess.useFmp4 ? 'm4s' : 'ts';
     const firstSeg = path.join(sess.dir, `seg_${videoVarIndex}_00000.${ext}`);
@@ -640,16 +651,19 @@ export class HlsTranscodeManager {
     const base = baseApiPath.replace(/\/+$/, '');
     const audioList = sess.probe.audioTracks.slice(0, 6);
     const subList = sess.probe.subtitleTracks.slice(0, 4);
-    const videoVarIndex = audioList.length;
+    const muxSingleAudio = audioList.length === 1;
+    const videoVarIndex = muxSingleAudio ? 0 : audioList.length;
 
-    const lines: string[] = ['#EXTM3U', '#EXT-X-VERSION:7'];
+    const lines: string[] = ['#EXTM3U', sess.useFmp4 ? '#EXT-X-VERSION:7' : '#EXT-X-VERSION:4'];
 
-    audioList.forEach((aud, idx) => {
-      const def = idx === 0 ? 'YES' : 'NO';
-      lines.push(
-        `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${escapePlaylistAttr(aud.label)}",LANGUAGE="${escapePlaylistAttr(aud.language)}",DEFAULT=${def},AUTOSELECT=YES,URI="${base}/stream_${idx}.m3u8"`,
-      );
-    });
+    if (!muxSingleAudio) {
+      audioList.forEach((aud, idx) => {
+        const def = idx === 0 ? 'YES' : 'NO';
+        lines.push(
+          `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${escapePlaylistAttr(aud.label)}",LANGUAGE="${escapePlaylistAttr(aud.language)}",DEFAULT=${def},AUTOSELECT=YES,URI="${base}/stream_${idx}.m3u8"`,
+        );
+      });
+    }
 
     subList.forEach((sub, idx) => {
       lines.push(
@@ -662,7 +676,7 @@ export class HlsTranscodeManager {
     const bw = Math.max(1_500_000, sess.probe.videoBitrate || 4_000_000);
     const resPart =
       sess.probe.width > 0 && sess.probe.height > 0 ? `,RESOLUTION=${sess.probe.width}x${sess.probe.height}` : '';
-    const audPart = audioList.length > 0 ? ',AUDIO="aud"' : '';
+    const audPart = !muxSingleAudio && audioList.length > 1 ? ',AUDIO="aud"' : '';
     const subPart = subList.length > 0 ? ',SUBTITLES="subs"' : '';
 
     lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=${bw},CODECS="${codecs}"${resPart}${audPart}${subPart}`);
