@@ -139,8 +139,8 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
   const browserVideoOk = isBrowserFriendlyVideo(record.mimeType, record.fileName);
 
   return (
-    <div className="min-h-screen bg-[#09090b] text-white pt-24 pb-20 px-4 sm:px-6 lg:px-8">
-      <div className="max-w-4xl mx-auto space-y-6">
+    <div className="min-h-screen bg-[#09090b] text-white pt-24 pb-20 px-4 sm:px-6 lg:px-8 overflow-x-hidden">
+      <div className="w-full max-w-4xl mx-auto space-y-6 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
@@ -157,10 +157,10 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
         </div>
 
         {/* File Info & Preview Card */}
-        <div className="rounded-2xl border border-white/10 bg-zinc-950 overflow-hidden shadow-2xl">
-          <div className="p-5 sm:p-6 border-b border-white/10 flex flex-wrap items-start justify-between gap-4">
-            <div className="space-y-1.5 min-w-0">
-              <h1 className="text-xl sm:text-2xl font-bold text-white wrap-break-word">{record.fileName}</h1>
+        <div className="rounded-2xl border border-white/10 bg-zinc-950 overflow-hidden shadow-2xl w-full min-w-0">
+          <div className="p-4 sm:p-6 border-b border-white/10 flex flex-wrap items-start justify-between gap-4 min-w-0">
+            <div className="space-y-1.5 min-w-0 flex-1">
+              <h1 className="text-xl sm:text-2xl font-bold text-white wrap-anywhere">{record.fileName}</h1>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
                 <span>{formatBytes(record.sizeBytes)}</span>
                 <span>{record.mimeType || 'application/octet-stream'}</span>
@@ -260,13 +260,13 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
             </div>
 
             {/* Copyable Permanent Links */}
-            <div className="grid sm:grid-cols-2 gap-3 pt-2">
-              <div className="rounded-xl border border-white/10 bg-zinc-900/70 p-3 space-y-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 w-full min-w-0">
+              <div className="rounded-xl border border-white/10 bg-zinc-900/70 p-3 space-y-1.5 w-full min-w-0 overflow-hidden">
                 <div className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">
                   Public Share Page URL
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="text-xs text-zinc-200 truncate">{shareUrl}</code>
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <code className="min-w-0 flex-1 text-xs text-zinc-200 truncate">{shareUrl}</code>
                   <button
                     type="button"
                     onClick={() => copyText(shareUrl, 'share', 'Public Share URL')}
@@ -278,12 +278,12 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
                 </div>
               </div>
 
-              <div className="rounded-xl border border-white/10 bg-zinc-900/70 p-3 space-y-1.5">
+              <div className="rounded-xl border border-white/10 bg-zinc-900/70 p-3 space-y-1.5 w-full min-w-0 overflow-hidden">
                 <div className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">
                   Direct VLC / HTTP 206 Stream URL
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="text-xs text-zinc-200 truncate">{streamUrl}</code>
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <code className="min-w-0 flex-1 text-xs text-zinc-200 truncate">{streamUrl}</code>
                   <button
                     type="button"
                     onClick={() => copyText(streamUrl, 'stream', 'Direct VLC Stream URL')}

@@ -203,6 +203,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
       setUploadProgress(100);
       setUploadStage('Saved permanently!');
       setLatestLink(createData.link);
+      setLinks((prev) => [createData.link, ...prev.filter((item) => item.id !== createData.link.id)]);
       setSelectedFile(null);
       setCustomFileName('');
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -240,6 +241,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
         throw new Error(data?.error || `Failed to archive URL (${res.status})`);
       }
       setLatestLink(data.link);
+      setLinks((prev) => [data.link, ...prev.filter((item) => item.id !== data.link.id)]);
       setSourceUrl('');
       setUrlFileName('');
       toast.success('Archived permanently to StreamVault!');
@@ -293,12 +295,12 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
   };
 
   return (
-    <div className="min-h-screen bg-[#09090b] text-white pt-24 pb-20 px-4 sm:px-6 lg:px-8">
-      <div className="max-w-5xl mx-auto space-y-8">
+    <div className="min-h-screen bg-[#09090b] text-white pt-24 pb-20 px-4 sm:px-6 lg:px-8 overflow-x-hidden">
+      <div className="w-full max-w-5xl mx-auto space-y-8 min-w-0">
         {/* Hero Header */}
-        <div className="rounded-2xl border border-white/10 bg-zinc-950/90 p-6 sm:p-8 shadow-2xl">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-2 max-w-2xl">
+        <div className="rounded-2xl border border-white/10 bg-zinc-950/90 p-4 sm:p-8 shadow-2xl w-full min-w-0 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-4 min-w-0">
+            <div className="space-y-2 max-w-2xl min-w-0">
               <div className="inline-flex items-center gap-2 rounded-full border border-red-500/30 bg-red-500/10 px-3 py-1 text-xs font-medium text-red-400">
                 <InfinityIcon className="w-3.5 h-3.5" />
                 Permanent Telegram-Backed Public File Links
@@ -470,10 +472,10 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
                 </div>
               </div>
 
-              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-3.5 text-xs text-zinc-400 leading-relaxed">
+              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-3.5 text-xs text-zinc-400 leading-relaxed min-w-0 overflow-hidden wrap-break-word">
                 Tip: Long-press any file in Telegram → <span className="text-zinc-200 font-medium">Copy Link</span> (e.g.{' '}
-                <code className="text-zinc-200">https://t.me/c/2480226145/123</code>) and paste it here to get a
-                lifetime public <code className="text-zinc-200">/f/&lt;code&gt;</code> player &amp; VLC link. For
+                <code className="text-zinc-200 break-all">https://t.me/c/2480226145/123</code>) and paste it here to
+                get a lifetime public <code className="text-zinc-200">/f/&lt;code&gt;</code> player &amp; VLC link. For
                 private <code className="text-zinc-200">t.me/c/</code> channels or files &gt;20 MB, ensure your
                 connected Telegram account (MTProto in Admin Console) is a member of that channel.
               </div>
@@ -485,37 +487,37 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
         {latestLink && (() => {
           const urls = buildUrls(latestLink);
           return (
-            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-emerald-300 text-sm font-semibold">
-                  <ShieldCheck className="w-4 h-4" />
+            <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/20 p-4 sm:p-5 space-y-3 w-full min-w-0 overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-2 text-emerald-300 text-sm font-semibold min-w-0">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
                   <span>Permanent Link Ready — Never Expires</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => onNavigate(urls.sharePath)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#E50914] hover:bg-red-700 px-3.5 py-1.5 text-xs font-semibold text-white transition"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#E50914] hover:bg-red-700 px-3.5 py-1.5 text-xs font-semibold text-white transition shrink-0"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   Open Public Page
                 </button>
               </div>
-              <p className="text-sm font-medium text-white wrap-break-word">{latestLink.fileName}</p>
-              <div className="grid sm:grid-cols-2 gap-2.5 text-xs">
+              <p className="text-sm font-medium text-white wrap-anywhere min-w-0">{latestLink.fileName}</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs w-full min-w-0">
                 <button
                   type="button"
                   onClick={() => copyText(urls.shareUrl, `new-share-${latestLink.id}`, 'Share URL')}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-zinc-900/90 px-3 py-2 text-left hover:border-white/25 transition"
+                  className="w-full min-w-0 overflow-hidden flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-zinc-900/90 px-3 py-2 text-left hover:border-white/25 transition"
                 >
-                  <span className="truncate text-zinc-300">{urls.shareUrl}</span>
+                  <span className="min-w-0 flex-1 truncate text-zinc-300">{urls.shareUrl}</span>
                   <Copy className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
                 </button>
                 <button
                   type="button"
                   onClick={() => copyText(urls.streamUrl, `new-stream-${latestLink.id}`, 'VLC Stream URL')}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-zinc-900/90 px-3 py-2 text-left hover:border-white/25 transition"
+                  className="w-full min-w-0 overflow-hidden flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-zinc-900/90 px-3 py-2 text-left hover:border-white/25 transition"
                 >
-                  <span className="truncate text-zinc-300">{urls.streamUrl}</span>
+                  <span className="min-w-0 flex-1 truncate text-zinc-300">{urls.streamUrl}</span>
                   <Tv className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
                 </button>
               </div>
@@ -524,9 +526,9 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
         })()}
 
         {/* Saved Links List */}
-        <div className="rounded-2xl border border-white/10 bg-zinc-950/90 p-6 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div>
+        <div className="rounded-2xl border border-white/10 bg-zinc-950/90 p-4 sm:p-6 space-y-4 w-full min-w-0 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
+            <div className="min-w-0 flex-1">
               <h2 className="text-lg font-semibold text-white">Permanent File Links ({links.length})</h2>
               <p className="text-xs text-zinc-400">
                 Direct HTTP 206 byte-range streaming for Browser, VLC (Desktop / Mobile / Android TV), and downloads
@@ -536,7 +538,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
               type="button"
               onClick={() => void fetchLinks()}
               disabled={loadingList}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-900 hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-300 transition"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-900 hover:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-300 transition shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
               Refresh
@@ -550,23 +552,23 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
               No permanent file links yet. Upload a file or archive a Telegram link above.
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-3 w-full min-w-0">
               {links.map((item) => {
                 const urls = buildUrls(item);
                 const media = isMediaFile(item.mimeType, item.fileName);
                 return (
                   <div
                     key={item.id}
-                    className="rounded-xl border border-white/10 bg-zinc-900/70 p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
+                    className="rounded-xl border border-white/10 bg-zinc-900/70 p-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between w-full min-w-0 overflow-hidden"
                   >
-                    <div className="flex items-start gap-3 min-w-0">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
                       <div className="rounded-lg border border-white/10 bg-zinc-950 p-2.5 shrink-0">
                         {getFileIcon(item.mimeType, item.fileName)}
                       </div>
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-sm font-semibold text-white wrap-break-word">{item.fileName}</h3>
-                          <span className="rounded bg-emerald-500/15 border border-emerald-500/25 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <h3 className="text-sm font-semibold text-white wrap-anywhere min-w-0">{item.fileName}</h3>
+                          <span className="rounded bg-emerald-500/15 border border-emerald-500/25 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 shrink-0">
                             Never Expires
                           </span>
                         </div>
@@ -579,7 +581,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0 sm:shrink-0">
                       <button
                         type="button"
                         onClick={() => onNavigate(urls.sharePath)}

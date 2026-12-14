@@ -5973,7 +5973,7 @@ export async function createStreamVaultApp(): Promise<Express> {
   });
 
   app.get('/api/files/list', async (_req: Request, res: Response) => {
-    if (!permSyncLoaded && telegramStorage.isReady()) {
+    if ((!permSyncLoaded || process.env.VERCEL) && telegramStorage.isReady()) {
       await syncPermLinksFromTelegram();
     }
     res.json({ ok: true, links: permanentLinks });
@@ -5984,7 +5984,11 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (!permSyncLoaded && telegramStorage.isReady()) {
       await syncPermLinksFromTelegram();
     }
-    const link = permanentLinks.find((l) => l.code === cleanCode);
+    let link = permanentLinks.find((l) => l.code === cleanCode);
+    if (!link && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+      link = permanentLinks.find((l) => l.code === cleanCode);
+    }
     if (!link) {
       res.status(404).json({ error: 'Permanent file link not found.' });
       return;
@@ -6253,7 +6257,11 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (!permSyncLoaded && telegramStorage.isReady()) {
       await syncPermLinksFromTelegram();
     }
-    const link = permanentLinks.find((l) => l.code === cleanCode);
+    let link = permanentLinks.find((l) => l.code === cleanCode);
+    if (!link && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+      link = permanentLinks.find((l) => l.code === cleanCode);
+    }
     if (!link) {
       res.status(404).json({ error: 'Permanent stream not found.' });
       return;
