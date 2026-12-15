@@ -9,6 +9,17 @@
   },
   "rewrites": [
     {
+      "source": "/f/:code",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(VLC|LibVLC|Lavf|ffmpeg|ExoPlayer|mpv|Kodi|MXPlayer|Dalvik|GStreamer|NSPlayer).*"
+        }
+      ],
+      "destination": "/api/files/stream/:code"
+    },
+    {
       "source": "/t/:code",
       "destination": "/api/tv/stream/:code"
     },

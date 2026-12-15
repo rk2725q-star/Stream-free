@@ -9,6 +9,19 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 async function startServer(): Promise<void> {
   const app = await createStreamVaultApp();
 
+  app.get('/f/:code', (req: Request, res: Response, next) => {
+    const ua = String(req.headers['user-agent'] || '');
+    const accept = String(req.headers.accept || '');
+    const isMediaClient =
+      /VLC|LibVLC|Lavf|ffmpeg|ExoPlayer|mpv|Kodi|MXPlayer|Dalvik|GStreamer|NSPlayer/i.test(ua) ||
+      (!accept.includes('text/html') && !accept.includes('*/*'));
+    if (isMediaClient && req.params.code) {
+      res.redirect(302, `/api/files/stream/${encodeURIComponent(req.params.code)}`);
+      return;
+    }
+    next();
+  });
+
   if (!IS_PROD) {
     const vite = await createViteServer({
       server: { middlewareMode: true },

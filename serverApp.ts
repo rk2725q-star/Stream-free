@@ -6986,7 +6986,15 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
     const proto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
-    const streamUrl = `${proto}://${host}/api/files/stream/${encodeURIComponent(link.code)}/${encodeURIComponent(link.fileName)}`;
+    const extMatch = (link.fileName || '').match(/\.[a-zA-Z0-9]{1,8}$/);
+    const ext = extMatch ? extMatch[0].toLowerCase() : '.bin';
+    const cleanSlug =
+      (link.fileName || 'stream')
+        .replace(/\.[a-zA-Z0-9]{1,8}$/, '')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 64) || 'stream';
+    const streamUrl = `${proto}://${host}/api/files/stream/${encodeURIComponent(link.code)}/${cleanSlug}${ext}`;
     res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${link.code}.m3u"`);
     res.send(

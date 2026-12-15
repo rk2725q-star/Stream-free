@@ -282,9 +282,16 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
   };
 
   const buildUrls = (rec: PermanentFileRecord) => {
-    const encodedName = encodeURIComponent(rec.fileName || 'file.bin');
+    const extMatch = (rec.fileName || '').match(/\.[a-zA-Z0-9]{1,8}$/);
+    const ext = extMatch ? extMatch[0].toLowerCase() : '.bin';
+    const cleanBase =
+      (rec.fileName || 'file')
+        .replace(/\.[a-zA-Z0-9]{1,8}$/, '')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 64) || 'file';
     const sharePath = `/f/${encodeURIComponent(rec.code)}`;
-    const streamPath = `/api/files/stream/${encodeURIComponent(rec.code)}/${encodedName}`;
+    const streamPath = `/api/files/stream/${encodeURIComponent(rec.code)}/${cleanBase}${ext}`;
     const downloadPath = `${streamPath}?download=1`;
     const playlistPath = `/api/files/playlist/${encodeURIComponent(rec.code)}.m3u`;
     return {

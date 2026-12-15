@@ -511,23 +511,16 @@ export function UniversalMediaPlayer({
   const progressPct = effectiveDuration > 0 ? Math.min(100, (currentGlobalSec / effectiveDuration) * 100) : 0;
 
   return (
-    <div className="space-y-3">
-      {/* Top Mode & Codec Status Bar */}
-      <div className="px-4 pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          {mode === 'hls' ? (
+    <div className="space-y-2">
+      {hlsAvailable && (
+        <div className="px-4 pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 font-medium text-emerald-300">
               <Sparkles className="w-3.5 h-3.5" />
-              Universal Web / Mobile / TV HLS
+              Universal Multi-Audio HLS
             </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-2.5 py-0.5 font-medium text-zinc-200">
-              StreamVault Player
-            </span>
-          )}
-          {codecBadge && <span className="text-zinc-400 truncate">{codecBadge}</span>}
-        </div>
-        {hlsAvailable && (
+            {codecBadge && <span className="text-zinc-400 truncate">{codecBadge}</span>}
+          </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
@@ -549,11 +542,11 @@ export function UniversalMediaPlayer({
                   : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
               }`}
             >
-              Direct File
+              Normal Browser Player
             </button>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Unified Custom StreamVault Player Surface (HLS + Direct) */}
       <div
@@ -597,12 +590,17 @@ export function UniversalMediaPlayer({
 
         <video
           ref={videoRef}
+          controls={mode === 'direct'}
           playsInline
           preload="metadata"
-          onClick={() => {
-            bumpControls();
-            togglePlay();
-          }}
+          onClick={
+            mode === 'direct'
+              ? undefined
+              : () => {
+                  bumpControls();
+                  togglePlay();
+                }
+          }
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onWaiting={() => setBuffering(true)}
@@ -669,8 +667,8 @@ export function UniversalMediaPlayer({
           </div>
         )}
 
-        {/* Mobile / Desktop Tap-to-Play Unmuted Fullscreen Overlay */}
-        {mode !== 'loading' && !playing && !buffering && (
+        {/* Mobile / Desktop Tap-to-Play Unmuted Fullscreen Overlay (HLS mode only) */}
+        {mode === 'hls' && !playing && !buffering && (
           <button
             type="button"
             onClick={handlePlayFullscreenWithSound}
@@ -686,7 +684,8 @@ export function UniversalMediaPlayer({
               </button>
             )}
 
-            {/* TV & Browser Custom Controls */}
+            {/* TV & Browser Custom Controls (HLS mode only; Direct mode uses native browser video controls) */}
+            {mode === 'hls' && (
             <div
               className={
                 isExpanded
@@ -934,6 +933,7 @@ export function UniversalMediaPlayer({
                 </div>
               </div>
             </div>
+            )}
       </div>
 
       {/* Warning / Fallback Banner when FFmpeg unavailable or direct .mkv playback fails */}

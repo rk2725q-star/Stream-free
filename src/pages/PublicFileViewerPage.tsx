@@ -145,8 +145,15 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
   }
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const encodedName = encodeURIComponent(record.fileName || 'file.bin');
-  const streamPath = `/api/files/stream/${encodeURIComponent(record.code)}/${encodedName}`;
+  const extMatch = (record.fileName || '').match(/\.[a-zA-Z0-9]{1,8}$/);
+  const ext = extMatch ? extMatch[0].toLowerCase() : '.bin';
+  const cleanSlug =
+    (record.fileName || 'file')
+      .replace(/\.[a-zA-Z0-9]{1,8}$/, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64) || 'file';
+  const streamPath = `/api/files/stream/${encodeURIComponent(record.code)}/${cleanSlug}${ext}`;
   const streamUrl = `${origin}${streamPath}`;
   const downloadUrl = `${streamUrl}?download=1`;
   const playlistUrl = `${origin}/api/files/playlist/${encodeURIComponent(record.code)}.m3u`;
