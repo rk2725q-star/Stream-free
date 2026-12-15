@@ -276,7 +276,7 @@ class CustomTorrentEngineClient {
   }): Promise<TorrentResolveResult> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {
-      if (!nativeTorrentEngine.isServerlessBlocked()) {
+      if (!nativeTorrentEngine.isDisabled()) {
         return nativeTorrentEngine.resolveTorrentToStream({
           magnetUri: params.magnetUri,
           torrentBuffer: params.torrentBuffer,
@@ -287,8 +287,7 @@ class CustomTorrentEngineClient {
       return {
         status: 'unconfigured',
         infoHash: extractInfoHashFromMagnet(params.magnetUri) || undefined,
-        message:
-          'Vercel Serverless cannot hold BitTorrent P2P sockets open. Deploy StreamVault using the included Dockerfile / Node runtime (Built-in BitTorrent Engine, zero setup) or set TORRENT_ENGINE_URL.',
+        message: 'Built-in BitTorrent engine is disabled; set TORRENT_ENGINE_URL to connect an external engine.',
       };
     }
 
@@ -371,17 +370,17 @@ class CustomTorrentEngineClient {
     infoHash?: string;
     fileIdx?: number;
     magnetUri?: string;
+    torrentBuffer?: Buffer;
     targetName?: string;
   }): Promise<TorrentResolveResult> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {
-      if (!nativeTorrentEngine.isServerlessBlocked()) {
+      if (!nativeTorrentEngine.isDisabled()) {
         return nativeTorrentEngine.checkTorrentProgress(params);
       }
       return {
         status: 'unconfigured',
-        message:
-          'Vercel Serverless cannot hold BitTorrent P2P sockets open. Deploy via the included Dockerfile / Node runtime or set TORRENT_ENGINE_URL.',
+        message: 'Built-in BitTorrent engine is disabled.',
       };
     }
 

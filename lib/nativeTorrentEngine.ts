@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Request, Response } from 'express';
+import { parseTorrentBuffer } from './torrentParser.js';
 
 export interface NativeTorrentResolveResult {
   status: 'ready' | 'downloading' | 'unconfigured' | 'error';
@@ -34,8 +35,14 @@ interface TrackedTorrentEntry {
   notifiedDone: boolean;
 }
 
-const MAX_CACHE_BYTES = Math.max(2, Number(process.env.MAX_TORRENT_CACHE_GB || process.env.MAX_CACHE_GB || 15)) * 1024 * 1024 * 1024;
-const IDLE_EVICT_MS = Math.max(10, Number(process.env.TORRENT_IDLE_EVICT_MINUTES || 180)) * 60_000;
+const IS_SERVERLESS = process.env.VERCEL === '1' || process.env.VERCEL === 'true';
+const MAX_CACHE_BYTES = IS_SERVERLESS
+  ? 128 * 1024 * 1024
+  : Math.max(2, Number(process.env.MAX_TORRENT_CACHE_GB || process.env.MAX_CACHE_GB || 15)) * 1024 * 1024 * 1024;
+const IDLE_EVICT_MS = IS_SERVERLESS
+  ? 90_000
+  : Math.max(10, Number(process.env.TORRENT_IDLE_EVICT_MINUTES || 180)) * 60_000;
+const SERVERLESS_MAX_SLICE_BYTES = 4 * 1024 * 1024; // 4 MB range slices fit safely within Vercel limits
 const DATA_DIR = path.resolve(
   process.env.TORRENT_DATA_DIR || path.join(os.tmpdir(), 'streamvault-torrents'),
 );
@@ -111,26 +118,37 @@ function focusTorrentOnFile(torrent: any, fileIdx: number): void {
 
 class NativeTorrentEngine {
   private client: any = null;
+  private memoryStoreCtor: any = null;
   private clientInitPromise: Promise<any | null> | null = null;
   private trackedTorrents = new Map<string, TrackedTorrentEntry>();
   private completionListeners = new Set<(event: NativeCompletedFileEvent) => void>();
 
-  public isServerlessBlocked(): boolean {
-    if (process.env.STREAMVAULT_ENABLE_NATIVE_TORRENT === '1') return false;
+  public isDisabled(): boolean {
+    return process.env.STREAMVAULT_ENABLE_NATIVE_TORRENT === '0';
+  }
+
+  public isServerlessRuntime(): boolean {
     return process.env.VERCEL === '1' || process.env.VERCEL === 'true';
   }
 
-  private async loadWebTorrentCtor(): Promise<any | null> {
-    if (this.isServerlessBlocked()) return null;
+  private async loadWebTorrentCtor(): Promise<{ WebTorrent: any; MemoryChunkStore: any } | null> {
+    if (this.isDisabled()) return null;
     try {
       const mod = await import('webtorrent');
-      return mod.default || mod;
+      let memStore: any = null;
+      try {
+        const memMod = await import('memory-chunk-store');
+        memStore = memMod.default || memMod;
+      } catch {
+        // Optional memory store
+      }
+      return { WebTorrent: mod.default || mod, MemoryChunkStore: memStore };
     } catch {
       try {
         const siblingPath = path.resolve(process.cwd(), 'torrent-engine/node_modules/webtorrent/index.js');
         if (fs.existsSync(siblingPath)) {
           const mod = await import(pathToFileURL(siblingPath).href);
-          return mod.default || mod;
+          return { WebTorrent: mod.default || mod, MemoryChunkStore: null };
         }
       } catch {
         // Unable to load fallback webtorrent module
@@ -143,10 +161,13 @@ class NativeTorrentEngine {
     if (this.client) return this.client;
     if (this.clientInitPromise) return this.clientInitPromise;
     this.clientInitPromise = (async () => {
-      const WebTorrentCtor = await this.loadWebTorrentCtor();
-      if (!WebTorrentCtor) return null;
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const instance = new WebTorrentCtor();
+      const loaded = await this.loadWebTorrentCtor();
+      if (!loaded?.WebTorrent) return null;
+      this.memoryStoreCtor = loaded.MemoryChunkStore;
+      if (!this.isServerlessRuntime()) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+      }
+      const instance = new loaded.WebTorrent();
       instance.on('error', (err: any) => {
         console.warn('[NativeTorrentEngine] Client warning:', err?.message || err);
       });
@@ -164,7 +185,7 @@ class NativeTorrentEngine {
   }
 
   private notifyDoneIfNeeded(entry: TrackedTorrentEntry): void {
-    if (entry.notifiedDone) return;
+    if (entry.notifiedDone || this.isServerlessRuntime()) return;
     const picked = pickPrimaryFile(entry.torrent);
     if (!picked) return;
     const localPath = path.join(entry.torrent.path || DATA_DIR, String(picked.file.path || picked.file.name || ''));
@@ -248,7 +269,7 @@ class NativeTorrentEngine {
   }
 
   public async isAvailable(): Promise<boolean> {
-    if (this.isServerlessBlocked()) return false;
+    if (this.isDisabled()) return false;
     const client = await this.ensureClient();
     return Boolean(client);
   }
@@ -264,7 +285,7 @@ class NativeTorrentEngine {
       diskUsedBytes += Number(entry.torrent?.downloaded || 0);
     }
     return {
-      available: !this.isServerlessBlocked() && Boolean(this.client),
+      available: !this.isDisabled() && Boolean(this.client),
       activeTorrents: this.trackedTorrents.size,
       diskUsedBytes,
       maxCacheBytes: MAX_CACHE_BYTES,
@@ -288,8 +309,7 @@ class NativeTorrentEngine {
       return {
         status: 'unconfigured',
         infoHash: extractBtihHex(params.magnetUri) || undefined,
-        message:
-          'Built-in BitTorrent P2P requires a persistent Node/Docker server (Vercel Serverless terminates P2P sockets). Deploy StreamVault via the included Dockerfile or set TORRENT_ENGINE_URL.',
+        message: 'Built-in BitTorrent runtime failed to initialize on this host.',
       };
     }
 
@@ -300,8 +320,10 @@ class NativeTorrentEngine {
       return { status: 'error', message: 'Provide a valid magnet:? URI or .torrent file.' };
     }
 
-    const knownHash = !hasBuffer ? extractBtihHex(cleanMagnet) : null;
-    const waitLimitMs = Math.min(12_000, Math.max(1000, Number(params.waitMs ?? 6500)));
+    const parsedBuf = hasBuffer ? parseTorrentBuffer(params.torrentBuffer as Buffer) : null;
+    const knownHash = hasBuffer ? (parsedBuf?.infoHash || null) : extractBtihHex(cleanMagnet);
+    const maxWait = this.isServerlessRuntime() ? 7000 : 12_000;
+    const waitLimitMs = Math.min(maxWait, Math.max(1000, Number(params.waitMs ?? 6000)));
 
     try {
       let entry = knownHash ? this.trackedTorrents.get(knownHash) : undefined;
@@ -321,12 +343,16 @@ class NativeTorrentEngine {
       }
 
       if (!entry) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+        const addOptions: Record<string, any> = { destroyStoreOnDestroy: true };
+        if (this.isServerlessRuntime() && this.memoryStoreCtor) {
+          addOptions.store = this.memoryStoreCtor;
+        } else {
+          fs.mkdirSync(DATA_DIR, { recursive: true });
+          addOptions.path = DATA_DIR;
+        }
+
         const torrent = await new Promise<any>((resolve, reject) => {
-          const added = client.add(source, {
-            path: DATA_DIR,
-            destroyStoreOnDestroy: true,
-          });
+          const added = client.add(source, addOptions);
           const onErr = (err: any) => {
             reject(err instanceof Error ? err : new Error(String(err)));
           };
@@ -385,21 +411,22 @@ class NativeTorrentEngine {
     infoHash?: string;
     fileIdx?: number;
     magnetUri?: string;
+    torrentBuffer?: Buffer;
     targetName?: string;
   }): Promise<NativeTorrentResolveResult> {
-    if (this.isServerlessBlocked()) {
+    if (this.isDisabled()) {
       return {
         status: 'unconfigured',
-        message:
-          'Built-in BitTorrent P2P requires a persistent Node/Docker server (Vercel Serverless terminates P2P sockets).',
+        message: 'Built-in BitTorrent engine is disabled by configuration.',
       };
     }
 
+    const hasBuffer = Buffer.isBuffer(params.torrentBuffer) && params.torrentBuffer.length > 0;
     const hash =
       (params.infoHash || '').trim().toLowerCase() ||
       (params.magnetUri ? extractBtihHex(params.magnetUri) || '' : '');
 
-    if (!hash) {
+    if (!hash && !hasBuffer) {
       if (params.magnetUri) {
         return this.resolveTorrentToStream({
           magnetUri: params.magnetUri,
@@ -410,13 +437,14 @@ class NativeTorrentEngine {
       return { status: 'error', message: 'Missing torrent infoHash.' };
     }
 
-    const entry = this.trackedTorrents.get(hash);
+    const entry = hash ? this.trackedTorrents.get(hash) : undefined;
     if (!entry) {
-      if (params.magnetUri) {
+      if (hasBuffer || params.magnetUri) {
         return this.resolveTorrentToStream({
-          magnetUri: params.magnetUri,
+          magnetUri: params.magnetUri || '',
+          torrentBuffer: params.torrentBuffer,
           targetName: params.targetName,
-          waitMs: 6000,
+          waitMs: 5500,
         });
       }
       return { status: 'error', message: 'Torrent session expired before completion.' };
@@ -426,13 +454,13 @@ class NativeTorrentEngine {
     return this.buildReadyPayload(entry, params.fileIdx);
   }
 
-  public streamTorrentRange(
+  public async streamTorrentRange(
     infoHash: string,
     fileIdx: number,
     req: Request,
     res: Response,
     wantsDownload = false,
-  ): boolean {
+  ): Promise<boolean> {
     const cleanHash = String(infoHash || '').trim().toLowerCase();
     const entry = this.trackedTorrents.get(cleanHash);
     if (!entry || !entry.torrent?.ready) {
@@ -483,14 +511,24 @@ class NativeTorrentEngine {
         return true;
       }
       statusCode = 206;
+    } else if (this.isServerlessRuntime() && !wantsDownload && total > SERVERLESS_MAX_SLICE_BYTES) {
+      statusCode = 206;
+    }
+
+    if (this.isServerlessRuntime() && !wantsDownload) {
+      end = Math.min(end, start + SERVERLESS_MAX_SLICE_BYTES - 1);
+      if (statusCode === 206) {
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      }
+    } else if (statusCode === 206) {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
     }
 
     const contentLength = end - start + 1;
-    res.status(statusCode);
-    res.setHeader('Content-Length', String(contentLength));
 
     if (req.method === 'HEAD') {
+      res.status(statusCode);
+      res.setHeader('Content-Length', String(contentLength));
       res.end();
       return true;
     }
@@ -507,17 +545,81 @@ class NativeTorrentEngine {
       }
     };
 
-    req.on('close', cleanup);
-    readStream.on('error', (err: any) => {
-      console.warn('[NativeTorrentEngine] Stream error:', err?.message || err);
-      cleanup();
-      if (!res.headersSent) {
-        res.status(502).end();
-      } else if (!res.writableEnded) {
-        res.end();
-      }
+    const firstByteTimeoutMs = this.isServerlessRuntime() ? 16_000 : 25_000;
+    await new Promise<void>((resolve) => {
+      let headersCommitted = false;
+      let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        timer = null;
+        if (!headersCommitted) {
+          cleanup();
+          if (!res.headersSent) {
+            res.status(503).json({
+              error:
+                'BitTorrent peers did not deliver piece data within timeout. Ensure the torrent has active TCP/HTTP seeders or deploy StreamVault on Docker/Node for long-running swarms.',
+            });
+          }
+          resolve();
+        }
+      }, firstByteTimeoutMs);
+
+      const clearWaitTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+
+      const onReqClose = () => {
+        clearWaitTimer();
+        cleanup();
+        resolve();
+      };
+      req.once('close', onReqClose);
+
+      readStream.once('error', (err: any) => {
+        clearWaitTimer();
+        cleanup();
+        req.removeListener('close', onReqClose);
+        if (!headersCommitted && !res.headersSent) {
+          res.status(502).json({
+            error: err?.message || 'BitTorrent piece stream failed.',
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        resolve();
+      });
+
+      readStream.once('end', () => {
+        clearWaitTimer();
+        req.removeListener('close', onReqClose);
+        if (!headersCommitted && !res.headersSent) {
+          res.status(statusCode);
+          res.setHeader('Content-Length', '0');
+          res.end();
+        }
+        resolve();
+      });
+
+      readStream.once('data', (firstChunk: Buffer) => {
+        clearWaitTimer();
+        headersCommitted = true;
+        if (req.destroyed || res.writableEnded) {
+          cleanup();
+          resolve();
+          return;
+        }
+        res.status(statusCode);
+        res.setHeader('Content-Length', String(contentLength));
+        res.write(firstChunk);
+        readStream.on('end', () => {
+          req.removeListener('close', onReqClose);
+          resolve();
+        });
+        readStream.pipe(res);
+      });
     });
-    readStream.pipe(res);
+
     return true;
   }
 

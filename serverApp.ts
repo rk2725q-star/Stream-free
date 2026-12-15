@@ -2186,6 +2186,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     torrentStreamUrl?: string;
     torrentDownloadUrl?: string;
     sourceMagnet?: string;
+    torrentBase64?: string;
     torrentInfoHash?: string;
     torrentFileIdx?: number;
     torrentStatus?: 'ready' | 'downloading' | 'unconfigured';
@@ -2314,6 +2315,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       ...(input.torrentStreamUrl ? { torrentStreamUrl: input.torrentStreamUrl } : {}),
       ...(input.torrentDownloadUrl ? { torrentDownloadUrl: input.torrentDownloadUrl } : {}),
       ...(input.sourceMagnet ? { sourceMagnet: input.sourceMagnet } : {}),
+      ...(input.torrentBase64 ? { torrentBase64: input.torrentBase64 } : {}),
       ...(input.torrentInfoHash ? { torrentInfoHash: input.torrentInfoHash } : {}),
       ...(typeof input.torrentFileIdx === 'number' ? { torrentFileIdx: input.torrentFileIdx } : {}),
       ...(input.torrentStatus ? { torrentStatus: input.torrentStatus } : {}),
@@ -6171,7 +6173,8 @@ export async function createStreamVaultApp(): Promise<Express> {
     if ((!permSyncLoaded || process.env.VERCEL) && telegramStorage.isReady()) {
       await syncPermLinksFromTelegram();
     }
-    res.json({ ok: true, links: permanentLinks });
+    const sanitized = permanentLinks.map(({ torrentBase64: _t, ...rest }) => rest);
+    res.json({ ok: true, links: sanitized });
   });
 
   app.get('/api/files/meta/:code', async (req: Request, res: Response) => {
@@ -6190,12 +6193,13 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
 
     // Auto-refresh buffering torrent status if needed
-    if (link.sourceKind === 'torrent' && link.torrentStatus !== 'ready' && (link.torrentInfoHash || link.sourceMagnet)) {
+    if (link.sourceKind === 'torrent' && link.torrentStatus !== 'ready' && (link.torrentInfoHash || link.sourceMagnet || link.torrentBase64)) {
       const st = await torrentEngine
         .checkTorrentProgress({
           infoHash: link.torrentInfoHash,
           fileIdx: link.torrentFileIdx,
           magnetUri: link.sourceMagnet,
+          torrentBuffer: link.torrentBase64 ? Buffer.from(link.torrentBase64, 'base64') : undefined,
           targetName: link.fileName,
         })
         .catch(() => null);
@@ -6231,6 +6235,11 @@ export async function createStreamVaultApp(): Promise<Express> {
       },
     });
   });
+
+  const toPublicPermLink = (rec: PermanentFileRecord): Omit<PermanentFileRecord, 'torrentBase64'> => {
+    const { torrentBase64: _t, ...rest } = rec;
+    return rest;
+  };
 
   async function createTorrentPermanentLink(opts: {
     req: Request;
@@ -6281,6 +6290,9 @@ export async function createStreamVaultApp(): Promise<Express> {
       ...(engine.streamUrl ? { torrentStreamUrl: engine.streamUrl } : {}),
       ...(engine.downloadUrl ? { torrentDownloadUrl: engine.downloadUrl } : {}),
       sourceMagnet: parsed.magnetUri,
+      ...(opts.torrentBuffer && opts.torrentBuffer.length <= 450 * 1024
+        ? { torrentBase64: opts.torrentBuffer.toString('base64') }
+        : {}),
       torrentInfoHash: engine.infoHash || parsed.infoHash,
       ...(typeof engine.fileIdx === 'number' ? { torrentFileIdx: engine.fileIdx } : {}),
       torrentStatus: engine.status === 'ready' ? 'ready' : 'downloading',
@@ -6365,7 +6377,7 @@ export async function createStreamVaultApp(): Promise<Express> {
               torrentBuffer: torrentBuf,
               overrideName: rawName.toLowerCase().endsWith('.torrent') ? undefined : rawName,
             });
-            res.status(201).json({ ok: true, neverExpires: true, link: rec });
+            res.status(201).json({ ok: true, neverExpires: true, link: toPublicPermLink(rec) });
             return;
           }
         }
@@ -6427,7 +6439,7 @@ export async function createStreamVaultApp(): Promise<Express> {
             originalSource: cleanUrl,
             overrideName: body.fileName,
           });
-          res.status(201).json({ ok: true, neverExpires: true, link: rec });
+          res.status(201).json({ ok: true, neverExpires: true, link: toPublicPermLink(rec) });
           return;
         }
         if (/^(?:t\.me|telegram\.me)\//i.test(cleanUrl)) {
@@ -6515,7 +6527,7 @@ export async function createStreamVaultApp(): Promise<Express> {
             originalSource: cleanUrl,
             overrideName: body.fileName,
           });
-          res.status(201).json({ ok: true, neverExpires: true, link: rec });
+          res.status(201).json({ ok: true, neverExpires: true, link: toPublicPermLink(rec) });
           return;
         }
 
@@ -6827,7 +6839,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       const checkNativeCandidate = parseNativePath(link.torrentStreamUrl);
       const needsRefresh =
         (!link.torrentStreamUrl || (checkNativeCandidate && !nativeTorrentEngine.hasReadyFile(checkNativeCandidate.infoHash, checkNativeCandidate.fileIdx))) &&
-        Boolean(link.torrentInfoHash || link.sourceMagnet);
+        Boolean(link.torrentInfoHash || link.sourceMagnet || link.torrentBase64);
 
       if (needsRefresh) {
         const st = await torrentEngine
@@ -6835,6 +6847,7 @@ export async function createStreamVaultApp(): Promise<Express> {
             infoHash: link.torrentInfoHash,
             fileIdx: link.torrentFileIdx,
             magnetUri: link.sourceMagnet,
+            torrentBuffer: link.torrentBase64 ? Buffer.from(link.torrentBase64, 'base64') : undefined,
             targetName: link.fileName,
           })
           .catch(() => null);
@@ -6850,7 +6863,7 @@ export async function createStreamVaultApp(): Promise<Express> {
 
       const nativeTarget = parseNativePath(link.torrentStreamUrl);
       if (nativeTarget) {
-        const served = nativeTorrentEngine.streamTorrentRange(
+        const served = await nativeTorrentEngine.streamTorrentRange(
           nativeTarget.infoHash,
           nativeTarget.fileIdx,
           req,
@@ -6912,7 +6925,7 @@ export async function createStreamVaultApp(): Promise<Express> {
 
     res.status(404).json({ error: 'Stream payload not found.' });
   };
-  const handleNativeTorrentStream = (req: Request, res: Response) => {
+  const handleNativeTorrentStream = async (req: Request, res: Response) => {
     const infoHash = String(req.params.infoHash || '').trim().toLowerCase();
     const fileIdx = Number(req.params.fileIdx || 0);
     const wantsDownload = req.query.download === '1' || req.query.download === 'true';
@@ -6920,7 +6933,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Valid torrent infoHash and file index required.' });
       return;
     }
-    const served = nativeTorrentEngine.streamTorrentRange(infoHash, fileIdx, req, res, wantsDownload);
+    const served = await nativeTorrentEngine.streamTorrentRange(infoHash, fileIdx, req, res, wantsDownload);
     if (!served && !res.headersSent) {
       res.status(404).json({ error: 'Torrent file is not active yet or buffering metadata.' });
     }

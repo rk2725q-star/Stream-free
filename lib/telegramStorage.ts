@@ -220,6 +220,7 @@ class DirectTelegramStorage {
   private autoChannelPromise: Promise<Api.TypeInputPeer> | null = null;
   private activeMtprotoOps = 0;
   private idleDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private sessionRevoked = false;
   private readonly kvLocks = new Map<string, Promise<unknown>>();
 
   public hasApiCredentials(): boolean {
@@ -550,7 +551,7 @@ class DirectTelegramStorage {
         this.client = null;
         void c.disconnect().catch(() => undefined);
       }
-    }, 25_000);
+    }, 1200);
   }
 
   private async getConnectedClient(): Promise<TelegramClient> {
@@ -588,6 +589,11 @@ class DirectTelegramStorage {
   }
 
   private async withReconnectRetry<T>(op: (client: TelegramClient) => Promise<T>): Promise<T> {
+    if (this.sessionRevoked) {
+      throw new Error(
+        'Telegram MTProto session was invalidated across concurrent serverless connections (406 AUTH_KEY_DUPLICATED). Re-link your Telegram session cleanly or use Bot Mode / Docker runtime.',
+      );
+    }
     this.activeMtprotoOps += 1;
     let lastErr: unknown;
     try {
@@ -599,10 +605,21 @@ class DirectTelegramStorage {
         } catch (err) {
           lastErr = err;
           const msg = err instanceof Error ? err.message : String(err);
-          const isTransient =
-            /timeout|not connected|disconnect|connection|econnreset|epipe|broken|socket|network|auth_key/i.test(
+          const isRevoked =
+            /AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|AUTH_KEY_UNREGISTERED|session is not authorized/i.test(
               msg,
-            ) && !/flood|password|session is not authorized/i.test(msg);
+            );
+          if (isRevoked) {
+            this.sessionRevoked = true;
+            await this.resetClient();
+            throw new Error(
+              'Telegram MTProto session collided across concurrent instances (406 AUTH_KEY_DUPLICATED). Re-link Telegram MTProto cleanly once, or switch to Docker / Bot Mode for <=20 MB files.',
+            );
+          }
+          const isTransient =
+            /timeout|not connected|disconnect|connection|econnreset|epipe|broken|socket|network/i.test(
+              msg,
+            ) && !/flood|password/i.test(msg);
           if (!isTransient || attempt === 1) {
             throw err;
           }
@@ -1060,6 +1077,7 @@ class DirectTelegramStorage {
       if (result instanceof Api.auth.LoginTokenSuccess) {
         const savedSession = readClientSessionString(client);
         this.sessionString = savedSession;
+        this.sessionRevoked = false;
         saveFallbackSessionString(savedSession);
         await this.resetClient();
         return {
@@ -1129,6 +1147,7 @@ class DirectTelegramStorage {
 
       const savedSession = readClientSessionString(client);
       this.sessionString = savedSession;
+      this.sessionRevoked = false;
       saveFallbackSessionString(savedSession);
       await this.resetClient();
       return {
@@ -1154,6 +1173,7 @@ class DirectTelegramStorage {
 
       const savedSession = readClientSessionString(client);
       this.sessionString = savedSession;
+      this.sessionRevoked = false;
       saveFallbackSessionString(savedSession);
       await this.resetClient();
       return { success: true, session_string: savedSession };
@@ -1174,6 +1194,7 @@ class DirectTelegramStorage {
       }
       const me = (await client.getMe()) as Api.User;
       this.sessionString = clean;
+      this.sessionRevoked = false;
       saveFallbackSessionString(clean);
       if (targetChat && targetChat.trim()) {
         this.targetChat = targetChat.trim();
@@ -2025,78 +2046,90 @@ class DirectTelegramStorage {
       );
     }
 
-    if (this.sessionString && this.hasApiCredentials()) {
-      return this.withReconnectRetry(async (client) => {
-        let sourceEntity: string | Api.TypeInputPeer;
-        try {
-          sourceEntity = await this.resolveTarget(client, parsed.mtprotoPeer);
-        } catch {
-          throw new Error(
-            parsed.isPrivate
-              ? `Cannot access private channel ${parsed.mtprotoPeer}. Make sure your connected Telegram account is a member of this channel.`
-              : `Cannot find Telegram channel @${parsed.username}.`,
-          );
-        }
-
-        const msgs = await client.getMessages(sourceEntity, { ids: [parsed.messageId] });
-        const src = msgs[0];
-        if (!src || !(src instanceof Api.Message) || (!src.document && !src.photo)) {
-          throw new Error('No downloadable file, video, or document found on that Telegram message.');
-        }
-
-        const target = await this.resolveTarget(client);
-        const sameChannel =
-          sourceEntity instanceof Api.InputPeerChannel &&
-          target instanceof Api.InputPeerChannel &&
-          String(sourceEntity.channelId) === String(target.channelId);
-
-        let msgId = parsed.messageId;
-        let targetChatId = parsed.isPrivate ? parsed.mtprotoPeer : this.targetChat.trim() || parsed.mtprotoPeer;
-
-        if (!sameChannel) {
+    if (this.sessionString && this.hasApiCredentials() && !this.sessionRevoked) {
+      try {
+        return await this.withReconnectRetry(async (client) => {
+          let sourceEntity: string | Api.TypeInputPeer;
           try {
-            const forwarded = await client.forwardMessages(target, {
-              messages: [parsed.messageId],
-              fromPeer: sourceEntity,
-              dropAuthor: true,
-            });
-            const archived = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-            if (archived?.id) {
-              msgId = archived.id;
-              targetChatId = this.targetChat.trim() || parsed.mtprotoPeer;
-            }
-          } catch (fwdErr) {
-            const errMsg = fwdErr instanceof Error ? fwdErr.message : String(fwdErr);
-            // If channel restricts forwarding (noforwards), keep direct reference to source channel message
-            if (!/CHAT_FORWARDS_RESTRICTED/i.test(errMsg)) {
-              throw fwdErr;
-            }
-            msgId = parsed.messageId;
-            targetChatId = parsed.mtprotoPeer;
+            sourceEntity = await this.resolveTarget(client, parsed.mtprotoPeer);
+          } catch {
+            throw new Error(
+              parsed.isPrivate
+                ? `Cannot access private channel ${parsed.mtprotoPeer}. Make sure your connected Telegram account is a member of this channel.`
+                : `Cannot find Telegram channel @${parsed.username}.`,
+            );
           }
-        } else {
-          targetChatId = this.targetChat.trim() || parsed.mtprotoPeer;
-        }
 
-        const info = this.extractDocInfo(src);
-        if (info) {
+          const msgs = await client.getMessages(sourceEntity, { ids: [parsed.messageId] });
+          const src = msgs[0];
+          if (!src || !(src instanceof Api.Message) || (!src.document && !src.photo)) {
+            throw new Error('No downloadable file, video, or document found on that Telegram message.');
+          }
+
+          const target = await this.resolveTarget(client);
+          const sameChannel =
+            sourceEntity instanceof Api.InputPeerChannel &&
+            target instanceof Api.InputPeerChannel &&
+            String(sourceEntity.channelId) === String(target.channelId);
+
+          let msgId = parsed.messageId;
+          let targetChatId = parsed.isPrivate ? parsed.mtprotoPeer : this.targetChat.trim() || parsed.mtprotoPeer;
+
+          if (!sameChannel) {
+            try {
+              const forwarded = await client.forwardMessages(target, {
+                messages: [parsed.messageId],
+                fromPeer: sourceEntity,
+                dropAuthor: true,
+              });
+              const archived = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+              if (archived?.id) {
+                msgId = archived.id;
+                targetChatId = this.targetChat.trim() || parsed.mtprotoPeer;
+              }
+            } catch (fwdErr) {
+              const errMsg = fwdErr instanceof Error ? fwdErr.message : String(fwdErr);
+              // If channel restricts forwarding (noforwards), keep direct reference to source channel message
+              if (!/CHAT_FORWARDS_RESTRICTED/i.test(errMsg)) {
+                throw fwdErr;
+              }
+              msgId = parsed.messageId;
+              targetChatId = parsed.mtprotoPeer;
+            }
+          } else {
+            targetChatId = this.targetChat.trim() || parsed.mtprotoPeer;
+          }
+
+          const info = this.extractDocInfo(src);
+          if (info) {
+            return {
+              messageId: msgId,
+              chatId: targetChatId,
+              fileName: (fallbackName || '').trim() || info.fileName,
+              mimeType: info.mimeType,
+              sizeBytes: info.totalBytes,
+            };
+          }
+
           return {
             messageId: msgId,
             chatId: targetChatId,
-            fileName: (fallbackName || '').trim() || info.fileName,
-            mimeType: info.mimeType,
-            sizeBytes: info.totalBytes,
+            fileName: (fallbackName || '').trim() || `telegram_photo_${msgId}.jpg`,
+            mimeType: 'image/jpeg',
+            sizeBytes: 0,
           };
+        });
+      } catch (mtErr) {
+        const msg = mtErr instanceof Error ? mtErr.message : String(mtErr);
+        const canFallbackToBot =
+          this.isBotModeActive() &&
+          (/AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|not authorized|Cannot access private channel/i.test(msg) ||
+            this.sessionRevoked);
+        if (!canFallbackToBot) {
+          throw mtErr;
         }
-
-        return {
-          messageId: msgId,
-          chatId: targetChatId,
-          fileName: (fallbackName || '').trim() || `telegram_photo_${msgId}.jpg`,
-          mimeType: 'image/jpeg',
-          sizeBytes: 0,
-        };
-      });
+        // Fall through to Bot API when MTProto session was invalidated across serverless containers
+      }
     }
 
     if (this.isBotModeActive()) {
