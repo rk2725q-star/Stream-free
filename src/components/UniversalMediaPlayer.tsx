@@ -14,7 +14,9 @@ import {
   Sparkles,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
+import { enterBrowserFullscreenLandscape, exitBrowserFullscreen } from '../lib/fullscreen';
 
 export interface ProbedAudioTrackUi {
   streamIndex: number;
@@ -118,6 +120,9 @@ export function UniversalMediaPlayer({
   const [volume, setVolume] = useState(1);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [cinemaFullscreen, setCinemaFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const hideControlsTimerRef = useRef<number | null>(null);
 
   const [audioTracks, setAudioTracks] = useState<Array<{ id: number; label: string; lang: string }>>([]);
   const [activeAudioId, setActiveAudioId] = useState<number>(0);
@@ -352,11 +357,45 @@ export function UniversalMediaPlayer({
     };
   }, [cleanupHls, requestedSeek, startSession]);
 
+  const isExpanded = cinemaFullscreen || isFullscreen;
+
+  const bumpControls = useCallback(() => {
+    setControlsVisible(true);
+    if (hideControlsTimerRef.current) window.clearTimeout(hideControlsTimerRef.current);
+    if (playing && activeMenu === 'none') {
+      hideControlsTimerRef.current = window.setTimeout(() => {
+        setControlsVisible(false);
+      }, 3500);
+    }
+  }, [activeMenu, playing]);
+
   useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    bumpControls();
+    return () => {
+      if (hideControlsTimerRef.current) window.clearTimeout(hideControlsTimerRef.current);
+    };
+  }, [bumpControls]);
+
+  useEffect(() => {
+    const onFs = () => {
+      const nativeFs = Boolean(document.fullscreenElement);
+      setIsFullscreen(nativeFs);
+      if (!nativeFs) {
+        setCinemaFullscreen(false);
+      }
+    };
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
+
+  useEffect(() => {
+    if (!isExpanded) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isExpanded]);
 
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
@@ -393,15 +432,34 @@ export function UniversalMediaPlayer({
     [bufferedEndLocal, mode, seekOffset, totalDuration],
   );
 
-  const toggleFullscreen = useCallback(async () => {
-    const el = containerRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      await document.exitFullscreen().catch(() => undefined);
-    } else {
-      await el.requestFullscreen?.().catch(() => undefined);
-    }
+  const enterCinemaFullscreen = useCallback(async () => {
+    setCinemaFullscreen(true);
+    bumpControls();
+    await enterBrowserFullscreenLandscape();
+  }, [bumpControls]);
+
+  const exitCinemaFullscreen = useCallback(async () => {
+    setCinemaFullscreen(false);
+    setControlsVisible(true);
+    await exitBrowserFullscreen();
   }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (isExpanded) {
+      await exitCinemaFullscreen();
+    } else {
+      await enterCinemaFullscreen();
+    }
+  }, [enterCinemaFullscreen, exitCinemaFullscreen, isExpanded]);
+
+  const handlePlayFullscreenWithSound = useCallback(() => {
+    void enterCinemaFullscreen();
+    const v = videoRef.current;
+    if (v) {
+      v.muted = false;
+      void v.play().catch(() => undefined);
+    }
+  }, [enterCinemaFullscreen]);
 
   // JioSphere / Android TV / Samsung TV Remote & Keyboard D-Pad shortcuts
   useEffect(() => {
@@ -425,6 +483,9 @@ export function UniversalMediaPlayer({
       } else if (e.key === 'ArrowLeft' || e.key === 'MediaRewind') {
         e.preventDefault();
         handleGlobalSeek(globalNow - 10);
+      } else if (e.key === 'Escape' && isExpanded) {
+        e.preventDefault();
+        void exitCinemaFullscreen();
       } else if (e.key.toLowerCase() === 'f') {
         e.preventDefault();
         void toggleFullscreen();
@@ -439,7 +500,7 @@ export function UniversalMediaPlayer({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleGlobalSeek, localTime, seekOffset, toggleFullscreen, togglePlay]);
+  }, [exitCinemaFullscreen, handleGlobalSeek, isExpanded, localTime, seekOffset, toggleFullscreen, togglePlay]);
 
   const effectiveDuration =
     mode === 'direct'
@@ -497,13 +558,51 @@ export function UniversalMediaPlayer({
       {/* Unified Custom StreamVault Player Surface (HLS + Direct) */}
       <div
         ref={containerRef}
-        className="relative bg-black group select-none"
+        onMouseMove={bumpControls}
+        onTouchStart={bumpControls}
+        className={
+          isExpanded
+            ? 'fixed inset-0 z-120 w-screen h-dvh bg-black flex flex-col justify-between overflow-hidden select-none'
+            : 'relative bg-black group select-none overflow-hidden'
+        }
       >
+        {isExpanded && (
+          <div
+            className={`absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-linear-to-b from-black/90 via-black/50 to-transparent px-4 py-3 transition-opacity duration-300 ${
+              controlsVisible || !playing ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            <p className="text-xs sm:text-sm font-medium text-white truncate max-w-[60vw]">{fileName}</p>
+            <div className="flex items-center gap-2 shrink-0">
+              {vlcUri && (
+                <a
+                  href={vlcUri}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-white/15 px-3 py-1.5 text-xs font-medium text-white"
+                >
+                  Open in VLC
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => void exitCinemaFullscreen()}
+                aria-label="Exit fullscreen player"
+                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-white/15 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+                Exit
+              </button>
+            </div>
+          </div>
+        )}
+
         <video
           ref={videoRef}
           playsInline
           preload="metadata"
-          onClick={togglePlay}
+          onClick={() => {
+            bumpControls();
+            togglePlay();
+          }}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onWaiting={() => setBuffering(true)}
@@ -553,12 +652,16 @@ export function UniversalMediaPlayer({
               setBufferedEndLocal(v.buffered.end(v.buffered.length - 1));
             }
           }}
-          className="w-full max-h-[68vh] bg-black cursor-pointer"
+          className={
+            isExpanded
+              ? 'flex-1 w-full h-full min-h-0 object-contain bg-black cursor-pointer'
+              : 'w-full aspect-video max-h-[68vh] object-contain bg-black cursor-pointer'
+          }
         />
 
         {/* Loading / Buffering Overlay */}
         {(mode === 'loading' || buffering) && (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/50 gap-2">
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/50 gap-2 z-20">
             <Loader2 className="w-9 h-9 text-[#E50914] animate-spin" />
             <span className="text-xs text-zinc-200 font-medium text-center px-4">
               {mode === 'loading' ? `Probing tracks & starting stream for ${fileName}...` : 'Buffering...'}
@@ -566,25 +669,33 @@ export function UniversalMediaPlayer({
           </div>
         )}
 
-        {/* Mobile / Desktop Tap-to-Play Unmuted Overlay */}
+        {/* Mobile / Desktop Tap-to-Play Unmuted Fullscreen Overlay */}
         {mode !== 'loading' && !playing && !buffering && (
           <button
             type="button"
-            onClick={togglePlay}
-            aria-label="Play video with audio"
-            className="absolute inset-x-0 top-0 bottom-24 flex flex-col items-center justify-center gap-2 bg-black/30 hover:bg-black/40 transition cursor-pointer"
+            onClick={handlePlayFullscreenWithSound}
+            aria-label="Play video fullscreen with audio"
+            className="absolute inset-x-0 top-12 bottom-24 flex flex-col items-center justify-center gap-2 bg-black/30 hover:bg-black/40 transition cursor-pointer z-20"
           >
                 <span className="w-14 h-14 rounded-full bg-[#E50914] hover:bg-red-700 text-white shadow-xl flex items-center justify-center">
                   <Play className="w-6 h-6 ml-0.5 fill-current" />
                 </span>
                 <span className="rounded-full bg-black/75 border border-white/15 px-3 py-1 text-[11px] font-medium text-zinc-100">
-                  Tap to Play with Sound
+                  {isExpanded ? 'Tap to Play with Sound' : 'Tap to Play Fullscreen'}
                 </span>
               </button>
             )}
 
             {/* TV & Browser Custom Controls */}
-            <div className="bg-linear-to-t from-black/95 via-black/75 to-transparent px-4 pt-6 pb-3 space-y-2.5">
+            <div
+              className={
+                isExpanded
+                  ? `absolute inset-x-0 bottom-0 z-30 bg-linear-to-t from-black/95 via-black/75 to-transparent px-4 pt-8 pb-4 space-y-2.5 transition-opacity duration-300 ${
+                      controlsVisible || !playing ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                    }`
+                  : 'bg-linear-to-t from-black/95 via-black/75 to-transparent px-4 pt-6 pb-3 space-y-2.5'
+              }
+            >
               {/* Seek Timeline */}
               <div className="space-y-1">
                 <input

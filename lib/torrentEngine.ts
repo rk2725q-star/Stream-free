@@ -372,6 +372,7 @@ class CustomTorrentEngineClient {
     magnetUri?: string;
     torrentBuffer?: Buffer;
     targetName?: string;
+    waitMs?: number;
   }): Promise<TorrentResolveResult> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {

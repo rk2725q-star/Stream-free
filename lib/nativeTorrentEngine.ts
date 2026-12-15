@@ -533,6 +533,7 @@ class NativeTorrentEngine {
     magnetUri?: string;
     torrentBuffer?: Buffer;
     targetName?: string;
+    waitMs?: number;
   }): Promise<NativeTorrentResolveResult> {
     if (this.isDisabled()) {
       return {
@@ -541,6 +542,7 @@ class NativeTorrentEngine {
       };
     }
 
+    const waitLimit = params.waitMs ?? (this.isServerlessRuntime() ? 7000 : 12_000);
     const hasBuffer = Buffer.isBuffer(params.torrentBuffer) && params.torrentBuffer.length > 0;
     const hash =
       (params.infoHash || '').trim().toLowerCase() ||
@@ -551,26 +553,35 @@ class NativeTorrentEngine {
         return this.resolveTorrentToStream({
           magnetUri: params.magnetUri,
           targetName: params.targetName,
-          waitMs: 5500,
+          waitMs: waitLimit,
         });
       }
       return { status: 'error', message: 'Missing torrent infoHash.' };
     }
 
-    const entry = hash ? this.trackedTorrents.get(hash) : undefined;
+    let entry = hash ? this.trackedTorrents.get(hash) : undefined;
     if (!entry) {
       if (hasBuffer || params.magnetUri) {
         return this.resolveTorrentToStream({
           magnetUri: params.magnetUri || '',
           torrentBuffer: params.torrentBuffer,
           targetName: params.targetName,
-          waitMs: 5500,
+          waitMs: waitLimit,
         });
       }
       return { status: 'error', message: 'Torrent session expired before completion.' };
     }
 
     entry.lastAccessAt = Date.now();
+    if (!entry.torrent.ready && waitLimit > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, waitLimit);
+        entry!.torrent.once('ready', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
     return this.buildReadyPayload(entry, params.fileIdx);
   }
 
@@ -623,28 +634,31 @@ class NativeTorrentEngine {
 
     if (rangeHeader) {
       const m = String(rangeHeader).match(/^bytes=(\d*)-(\d*)$/i);
-      if (!m) {
+      if (!m || (!m[1] && !m[2])) {
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return true;
       }
-      start = m[1] ? Number(m[1]) : 0;
-      end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+      if (!m[1] && m[2]) {
+        // RFC 7233 suffix range (e.g. bytes=-65536 for MKV trailer Cues / MP4 moov-at-end)
+        const suffix = Number(m[2]);
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+      } else {
+        start = Number(m[1]);
+        end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return true;
       }
       statusCode = 206;
-    } else if (this.isServerlessRuntime() && !wantsDownload && total > SERVERLESS_MAX_SLICE_BYTES) {
-      statusCode = 206;
-    }
-
-    if (this.isServerlessRuntime() && !wantsDownload) {
-      end = Math.min(end, start + SERVERLESS_MAX_SLICE_BYTES - 1);
-      if (statusCode === 206) {
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      if (req.method !== 'HEAD' && this.isServerlessRuntime() && !wantsDownload) {
+        end = Math.min(end, start + SERVERLESS_MAX_SLICE_BYTES - 1);
       }
-    } else if (statusCode === 206) {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    } else if (req.method !== 'HEAD' && this.isServerlessRuntime() && !wantsDownload && total > SERVERLESS_MAX_SLICE_BYTES) {
+      // Un-ranged GET returns 200 OK; VLC sees Accept-Ranges: bytes and uses Range seeks
+      end = Math.min(total - 1, SERVERLESS_MAX_SLICE_BYTES - 1);
     }
 
     // Prioritize sequential 48 MB lookahead + 8 MB critical tip right ahead of `start`

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { PermanentFileRecord } from './FileSharePage';
 import { UniversalMediaPlayer } from '../components/UniversalMediaPlayer';
+import { buildVlcLaunchUri } from '../context/PlaybackContext';
 
 interface PublicFileViewerPageProps {
   code: string;
@@ -152,7 +153,10 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
   const shareUrl = `${origin}/f/${encodeURIComponent(record.code)}`;
   const streamNoScheme = streamUrl.replace(/^https?:\/\//i, '');
   const streamScheme = streamUrl.startsWith('https://') ? 'https' : 'http';
-  const vlcUri = `vlc://${streamNoScheme}`;
+  const vlcLaunch = streamUrl
+    ? buildVlcLaunchUri(streamUrl, record.fileName)
+    : { uri: '', altUri: '' };
+  const vlcUri = vlcLaunch.uri || `vlc://${streamUrl}`;
   const androidIntentUri = `intent://${streamNoScheme}#Intent;scheme=${streamScheme};action=android.intent.action.VIEW;type=video/*;S.title=${encodeURIComponent(record.fileName)};end`;
 
   const previewKind = detectPreviewKind(record.mimeType, record.fileName);

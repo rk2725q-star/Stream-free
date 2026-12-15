@@ -7,6 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import zlib from 'node:zlib';
 import { telegramStorage } from './lib/telegramStorage.js';
 import { getMediaBinaries, hlsTranscoder, probeMediaUrl } from './lib/hlsTranscoder.js';
 import { decryptVaultPayload, encryptVaultPayload } from './lib/vaultCrypto.js';
@@ -2187,6 +2188,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     torrentDownloadUrl?: string;
     sourceMagnet?: string;
     torrentBase64?: string;
+    torrentGzBase64?: string;
     torrentInfoHash?: string;
     torrentFileIdx?: number;
     torrentStatus?: 'ready' | 'downloading' | 'unconfigured';
@@ -2316,6 +2318,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       ...(input.torrentDownloadUrl ? { torrentDownloadUrl: input.torrentDownloadUrl } : {}),
       ...(input.sourceMagnet ? { sourceMagnet: input.sourceMagnet } : {}),
       ...(input.torrentBase64 ? { torrentBase64: input.torrentBase64 } : {}),
+      ...(input.torrentGzBase64 ? { torrentGzBase64: input.torrentGzBase64 } : {}),
       ...(input.torrentInfoHash ? { torrentInfoHash: input.torrentInfoHash } : {}),
       ...(typeof input.torrentFileIdx === 'number' ? { torrentFileIdx: input.torrentFileIdx } : {}),
       ...(input.torrentStatus ? { torrentStatus: input.torrentStatus } : {}),
@@ -6173,9 +6176,23 @@ export async function createStreamVaultApp(): Promise<Express> {
     if ((!permSyncLoaded || process.env.VERCEL) && telegramStorage.isReady()) {
       await syncPermLinksFromTelegram();
     }
-    const sanitized = permanentLinks.map(({ torrentBase64: _t, ...rest }) => rest);
+    const sanitized = permanentLinks.map(({ torrentBase64: _t, torrentGzBase64: _gz, ...rest }) => rest);
     res.json({ ok: true, links: sanitized });
   });
+
+  const decodePermTorrentBuffer = (link: PermanentFileRecord): Buffer | undefined => {
+    if (link.torrentGzBase64) {
+      try {
+        return zlib.gunzipSync(Buffer.from(link.torrentGzBase64, 'base64'));
+      } catch {
+        // Ignore corrupt gzip payload
+      }
+    }
+    if (link.torrentBase64) {
+      return Buffer.from(link.torrentBase64, 'base64');
+    }
+    return undefined;
+  };
 
   app.get('/api/files/meta/:code', async (req: Request, res: Response) => {
     const cleanCode = String(req.params.code || '').trim();
@@ -6193,13 +6210,13 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
 
     // Auto-refresh buffering torrent status if needed
-    if (link.sourceKind === 'torrent' && link.torrentStatus !== 'ready' && (link.torrentInfoHash || link.sourceMagnet || link.torrentBase64)) {
+    if (link.sourceKind === 'torrent' && link.torrentStatus !== 'ready' && (link.torrentInfoHash || link.sourceMagnet || link.torrentBase64 || link.torrentGzBase64)) {
       const st = await torrentEngine
         .checkTorrentProgress({
           infoHash: link.torrentInfoHash,
           fileIdx: link.torrentFileIdx,
           magnetUri: link.sourceMagnet,
-          torrentBuffer: link.torrentBase64 ? Buffer.from(link.torrentBase64, 'base64') : undefined,
+          torrentBuffer: decodePermTorrentBuffer(link),
           targetName: link.fileName,
         })
         .catch(() => null);
@@ -6236,8 +6253,10 @@ export async function createStreamVaultApp(): Promise<Express> {
     });
   });
 
-  const toPublicPermLink = (rec: PermanentFileRecord): Omit<PermanentFileRecord, 'torrentBase64'> => {
-    const { torrentBase64: _t, ...rest } = rec;
+  const toPublicPermLink = (
+    rec: PermanentFileRecord,
+  ): Omit<PermanentFileRecord, 'torrentBase64' | 'torrentGzBase64'> => {
+    const { torrentBase64: _t, torrentGzBase64: _gz, ...rest } = rec;
     return rest;
   };
 
@@ -6290,8 +6309,11 @@ export async function createStreamVaultApp(): Promise<Express> {
       ...(engine.streamUrl ? { torrentStreamUrl: engine.streamUrl } : {}),
       ...(engine.downloadUrl ? { torrentDownloadUrl: engine.downloadUrl } : {}),
       sourceMagnet: parsed.magnetUri,
-      ...(opts.torrentBuffer && opts.torrentBuffer.length <= 450 * 1024
-        ? { torrentBase64: opts.torrentBuffer.toString('base64') }
+      ...(opts.torrentBuffer && opts.torrentBuffer.length <= 2 * 1024 * 1024
+        ? (() => {
+            const gz = zlib.gzipSync(opts.torrentBuffer);
+            return gz.length <= 450 * 1024 ? { torrentGzBase64: gz.toString('base64') } : {};
+          })()
         : {}),
       torrentInfoHash: engine.infoHash || parsed.infoHash,
       ...(typeof engine.fileIdx === 'number' ? { torrentFileIdx: engine.fileIdx } : {}),
@@ -6837,9 +6859,10 @@ export async function createStreamVaultApp(): Promise<Express> {
       };
 
       const checkNativeCandidate = parseNativePath(link.torrentStreamUrl);
+      const cachedTorrentBuf = decodePermTorrentBuffer(link);
       const needsRefresh =
         (!link.torrentStreamUrl || (checkNativeCandidate && !nativeTorrentEngine.hasReadyFile(checkNativeCandidate.infoHash, checkNativeCandidate.fileIdx))) &&
-        Boolean(link.torrentInfoHash || link.sourceMagnet || link.torrentBase64);
+        Boolean(link.torrentInfoHash || link.sourceMagnet || cachedTorrentBuf);
 
       if (needsRefresh) {
         const st = await torrentEngine
@@ -6847,8 +6870,9 @@ export async function createStreamVaultApp(): Promise<Express> {
             infoHash: link.torrentInfoHash,
             fileIdx: link.torrentFileIdx,
             magnetUri: link.sourceMagnet,
-            torrentBuffer: link.torrentBase64 ? Buffer.from(link.torrentBase64, 'base64') : undefined,
+            torrentBuffer: cachedTorrentBuf,
             targetName: link.fileName,
+            waitMs: process.env.VERCEL ? 8500 : 18_000,
           })
           .catch(() => null);
         if (st?.status === 'ready' && st.streamUrl) {
@@ -6877,8 +6901,9 @@ export async function createStreamVaultApp(): Promise<Express> {
         ? link.torrentDownloadUrl || link.torrentStreamUrl
         : link.torrentStreamUrl || link.torrentDownloadUrl;
       if (!upstreamTarget || upstreamTarget.startsWith('/api/torrent/native/')) {
-        res.status(202).json({
-          error: 'Built-in BitTorrent engine is buffering peers & metadata. Please retry in a few seconds.',
+        res.setHeader('Retry-After', '3');
+        res.status(503).json({
+          error: 'Built-in BitTorrent engine is connecting to peers & fetching metadata. VLC/player will retry shortly.',
         });
         return;
       }
