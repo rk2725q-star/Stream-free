@@ -229,9 +229,13 @@ export function UniversalMediaPlayer({
             const hls = new Hls({
               enableWorker: true,
               lowLatencyMode: false,
-              maxBufferLength: 30,
-              maxMaxBufferLength: 90,
+              maxBufferLength: 60,
+              maxMaxBufferLength: 180,
+              maxBufferSize: 200 * 1000 * 1000,
               backBufferLength: 30,
+              fragLoadingTimeOut: 45_000,
+              fragLoadingMaxRetry: 6,
+              manifestLoadingTimeOut: 30_000,
             });
             hlsRef.current = hls;
 

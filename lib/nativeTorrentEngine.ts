@@ -33,16 +33,23 @@ interface TrackedTorrentEntry {
   createdAt: number;
   lastAccessAt: number;
   notifiedDone: boolean;
+  warmedFileIndices: Set<number>;
+  activeLookahead?: { from: number; to: number; priority: number };
 }
 
-const IS_SERVERLESS = process.env.VERCEL === '1' || process.env.VERCEL === 'true';
-const MAX_CACHE_BYTES = IS_SERVERLESS
-  ? 128 * 1024 * 1024
-  : Math.max(2, Number(process.env.MAX_TORRENT_CACHE_GB || process.env.MAX_CACHE_GB || 15)) * 1024 * 1024 * 1024;
-const IDLE_EVICT_MS = IS_SERVERLESS
-  ? 90_000
-  : Math.max(10, Number(process.env.TORRENT_IDLE_EVICT_MINUTES || 180)) * 60_000;
-const SERVERLESS_MAX_SLICE_BYTES = 4 * 1024 * 1024; // 4 MB range slices fit safely within Vercel limits
+const DEFAULT_PUBLIC_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://open.demonii.com:1337/announce',
+  'udp://explodie.org:6969/announce',
+  'udp://tracker.dler.org:6969/announce',
+  'https://tracker.moeblog.cn:443/announce',
+  'https://tracker.zhuqiy.com:443/announce',
+  'https://tracker.pmman.tech:443/announce',
+];
+
+const SERVERLESS_MAX_SLICE_BYTES = 8 * 1024 * 1024; // 8 MB aligns cleanly with 4K piece sizes
 const DATA_DIR = path.resolve(
   process.env.TORRENT_DATA_DIR || path.join(os.tmpdir(), 'streamvault-torrents'),
 );
@@ -131,6 +138,108 @@ class NativeTorrentEngine {
     return process.env.VERCEL === '1' || process.env.VERCEL === 'true';
   }
 
+  private getMaxCacheBytes(): number {
+    if (this.isServerlessRuntime()) return 128 * 1024 * 1024;
+    return Math.max(2, Number(process.env.MAX_TORRENT_CACHE_GB || process.env.MAX_CACHE_GB || 15)) * 1024 * 1024 * 1024;
+  }
+
+  private getIdleEvictMs(): number {
+    if (this.isServerlessRuntime()) return 90_000;
+    return Math.max(10, Number(process.env.TORRENT_IDLE_EVICT_MINUTES || 180)) * 60_000;
+  }
+
+  /**
+   * Immediately prioritizes the first 12 MB + trailing 2 MB of a video file so
+   * MP4 moov atoms, MKV Cues, and initial frames are pre-warmed before playback begins.
+   */
+  private warmVideoFileOnReady(entry: TrackedTorrentEntry, fileIdx: number): void {
+    if (entry.warmedFileIndices.has(fileIdx)) return;
+    const torrent = entry.torrent;
+    const file = torrent?.files?.[fileIdx];
+    const pieceLength = Number(torrent?.pieceLength || 0);
+    const totalPieces = Array.isArray(torrent?.pieces) ? torrent.pieces.length : 0;
+    if (!torrent?.ready || !file || pieceLength <= 0 || totalPieces <= 0) return;
+
+    entry.warmedFileIndices.add(fileIdx);
+    try {
+      const fileOffset = Number(file.offset || 0);
+      const fileLength = Number(file.length || 0);
+      if (fileLength <= 0) return;
+
+      const fileStartPiece = Math.max(0, Math.floor(fileOffset / pieceLength));
+      const fileEndPiece = Math.min(totalPieces - 1, Math.floor((fileOffset + fileLength - 1) / pieceLength));
+
+      // Header warm: first 12 MB sequential + first 4 MB critical
+      const headPieces = Math.max(1, Math.ceil((12 * 1024 * 1024) / pieceLength));
+      const headEnd = Math.min(fileEndPiece, fileStartPiece + headPieces - 1);
+      torrent.select(fileStartPiece, headEnd, 15);
+      const critHeadPieces = Math.max(1, Math.ceil((4 * 1024 * 1024) / pieceLength));
+      torrent.critical(fileStartPiece, Math.min(headEnd, fileStartPiece + critHeadPieces - 1));
+
+      // Footer warm: last 2 MB for MP4 moov-at-end & MKV Cues seek tables
+      const tailPieces = Math.max(1, Math.ceil((2 * 1024 * 1024) / pieceLength));
+      const tailStart = Math.max(fileStartPiece, fileEndPiece - tailPieces + 1);
+      if (tailStart > headEnd) {
+        torrent.select(tailStart, fileEndPiece, 12);
+        torrent.critical(tailStart, fileEndPiece);
+      }
+    } catch {
+      // Non-fatal piece warm-up failure
+    }
+  }
+
+  /**
+   * Slides a high-priority sequential lookahead window ahead of the live playback offset
+   * (48 MB on Node/Docker for 4K HDR; 24 MB on Vercel) and marks the immediate 8 MB critical.
+   */
+  private advanceSequentialLookahead(entry: TrackedTorrentEntry, file: any, fileByteOffset: number): void {
+    const torrent = entry.torrent;
+    const pieceLength = Number(torrent?.pieceLength || 0);
+    const totalPieces = Array.isArray(torrent?.pieces) ? torrent.pieces.length : 0;
+    const fileLength = Number(file?.length || 0);
+    if (!torrent?.ready || torrent.destroyed || pieceLength <= 0 || totalPieces <= 0 || fileLength <= 0) {
+      return;
+    }
+
+    try {
+      const fileOffset = Number(file.offset || 0);
+      const safeByte = Math.max(0, Math.min(fileLength - 1, fileByteOffset));
+      const startPiece = Math.max(0, Math.floor((fileOffset + safeByte) / pieceLength));
+      const fileEndPiece = Math.min(totalPieces - 1, Math.floor((fileOffset + fileLength - 1) / pieceLength));
+
+      const lookaheadBytes = this.isServerlessRuntime() ? 24 * 1024 * 1024 : 48 * 1024 * 1024;
+      const aheadPieces = Math.max(2, Math.ceil(lookaheadBytes / pieceLength));
+      const endPiece = Math.min(fileEndPiece, startPiece + aheadPieces - 1);
+      const priority = 20;
+
+      if (
+        entry.activeLookahead &&
+        entry.activeLookahead.from === startPiece &&
+        entry.activeLookahead.to === endPiece
+      ) {
+        return;
+      }
+
+      if (entry.activeLookahead) {
+        try {
+          torrent.deselect(entry.activeLookahead.from, entry.activeLookahead.to, entry.activeLookahead.priority);
+        } catch {
+          // Ignore stale deselect errors
+        }
+      }
+
+      torrent.select(startPiece, endPiece, priority);
+      entry.activeLookahead = { from: startPiece, to: endPiece, priority };
+
+      const criticalBytes = 8 * 1024 * 1024;
+      const critPieces = Math.max(1, Math.ceil(criticalBytes / pieceLength));
+      const critEnd = Math.min(endPiece, startPiece + critPieces - 1);
+      torrent.critical(startPiece, critEnd);
+    } catch {
+      // Ignore piece selection timing errors
+    }
+  }
+
   private async loadWebTorrentCtor(): Promise<{ WebTorrent: any; MemoryChunkStore: any } | null> {
     if (this.isDisabled()) return null;
     try {
@@ -167,7 +276,9 @@ class NativeTorrentEngine {
       if (!this.isServerlessRuntime()) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
-      const instance = new loaded.WebTorrent();
+      const instance = new loaded.WebTorrent({
+        maxConns: this.isServerlessRuntime() ? 48 : 120,
+      });
       instance.on('error', (err: any) => {
         console.warn('[NativeTorrentEngine] Client warning:', err?.message || err);
       });
@@ -213,12 +324,14 @@ class NativeTorrentEngine {
       totalBytes += Number(item.torrent?.downloaded || item.torrent?.length || 0);
     }
     const now = Date.now();
+    const maxCacheBytes = this.getMaxCacheBytes();
+    const idleEvictMs = this.getIdleEvictMs();
     entries.sort((a, b) => a.lastAccessAt - b.lastAccessAt);
 
     for (const item of entries) {
       if (item.infoHash === keepInfoHash) continue;
-      const isIdle = now - item.lastAccessAt > IDLE_EVICT_MS;
-      const overLimit = totalBytes > MAX_CACHE_BYTES;
+      const isIdle = now - item.lastAccessAt > idleEvictMs;
+      const overLimit = totalBytes > maxCacheBytes;
       if (!isIdle && !overLimit) break;
 
       const itemBytes = Number(item.torrent?.downloaded || item.torrent?.length || 0);
@@ -253,6 +366,8 @@ class NativeTorrentEngine {
     }
 
     focusTorrentOnFile(entry.torrent, picked.idx);
+    this.warmVideoFileOnReady(entry, picked.idx);
+
     const streamPath = `/api/torrent/native/stream/${entry.infoHash}/${picked.idx}`;
     return {
       status: 'ready',
@@ -288,7 +403,7 @@ class NativeTorrentEngine {
       available: !this.isDisabled() && Boolean(this.client),
       activeTorrents: this.trackedTorrents.size,
       diskUsedBytes,
-      maxCacheBytes: MAX_CACHE_BYTES,
+      maxCacheBytes: this.getMaxCacheBytes(),
     };
   }
 
@@ -337,13 +452,17 @@ class NativeTorrentEngine {
             createdAt: Date.now(),
             lastAccessAt: Date.now(),
             notifiedDone: false,
+            warmedFileIndices: new Set<number>(),
           };
           this.trackedTorrents.set(knownHash, entry);
         }
       }
 
       if (!entry) {
-        const addOptions: Record<string, any> = { destroyStoreOnDestroy: true };
+        const addOptions: Record<string, any> = {
+          destroyStoreOnDestroy: true,
+          announce: DEFAULT_PUBLIC_TRACKERS,
+        };
         if (this.isServerlessRuntime() && this.memoryStoreCtor) {
           addOptions.store = this.memoryStoreCtor;
         } else {
@@ -376,6 +495,7 @@ class NativeTorrentEngine {
           createdAt: Date.now(),
           lastAccessAt: Date.now(),
           notifiedDone: false,
+          warmedFileIndices: new Set<number>(),
         };
         this.trackedTorrents.set(infoHash, entry);
 
@@ -474,6 +594,8 @@ class NativeTorrentEngine {
 
     entry.lastAccessAt = Date.now();
     focusTorrentOnFile(entry.torrent, fileIdx);
+    this.warmVideoFileOnReady(entry, fileIdx);
+    req.socket?.setNoDelay?.(true);
 
     const total = Number(file.length || 0);
     if (total <= 0) {
@@ -488,6 +610,7 @@ class NativeTorrentEngine {
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Connection', 'keep-alive');
     res.setHeader(
       'Content-Disposition',
       wantsDownload ? `attachment; filename="${safeName}"` : `inline; filename="${safeName}"`,
@@ -524,6 +647,9 @@ class NativeTorrentEngine {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
     }
 
+    // Prioritize sequential 48 MB lookahead + 8 MB critical tip right ahead of `start`
+    this.advanceSequentialLookahead(entry, file, start);
+
     const contentLength = end - start + 1;
 
     if (req.method === 'HEAD') {
@@ -545,9 +671,11 @@ class NativeTorrentEngine {
       }
     };
 
-    const firstByteTimeoutMs = this.isServerlessRuntime() ? 16_000 : 25_000;
+    const firstByteTimeoutMs = this.isServerlessRuntime() ? 18_000 : 30_000;
     await new Promise<void>((resolve) => {
       let headersCommitted = false;
+      let bytesSent = 0;
+      let nextLookaheadShiftBytes = 4 * 1024 * 1024;
       let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
         timer = null;
         if (!headersCommitted) {
@@ -555,7 +683,7 @@ class NativeTorrentEngine {
           if (!res.headersSent) {
             res.status(503).json({
               error:
-                'BitTorrent peers did not deliver piece data within timeout. Ensure the torrent has active TCP/HTTP seeders or deploy StreamVault on Docker/Node for long-running swarms.',
+                'BitTorrent peers did not deliver piece data within timeout. Ensure the torrent has active TCP/HTTP seeders or deploy StreamVault on Docker/Node for full 4K swarms.',
             });
           }
           resolve();
@@ -569,17 +697,19 @@ class NativeTorrentEngine {
         }
       };
 
-      const onReqClose = () => {
-        clearWaitTimer();
-        cleanup();
-        resolve();
+      const onClientClose = () => {
+        if (!res.writableFinished) {
+          clearWaitTimer();
+          cleanup();
+          resolve();
+        }
       };
-      req.once('close', onReqClose);
+      res.once('close', onClientClose);
 
-      readStream.once('error', (err: any) => {
+      const handleError = (err: any) => {
         clearWaitTimer();
         cleanup();
-        req.removeListener('close', onReqClose);
+        res.removeListener('close', onClientClose);
         if (!headersCommitted && !res.headersSent) {
           res.status(502).json({
             error: err?.message || 'BitTorrent piece stream failed.',
@@ -588,34 +718,56 @@ class NativeTorrentEngine {
           res.end();
         }
         resolve();
-      });
+      };
+
+      readStream.once('error', handleError);
 
       readStream.once('end', () => {
-        clearWaitTimer();
-        req.removeListener('close', onReqClose);
-        if (!headersCommitted && !res.headersSent) {
-          res.status(statusCode);
-          res.setHeader('Content-Length', '0');
-          res.end();
+        if (!headersCommitted) {
+          clearWaitTimer();
+          res.removeListener('close', onClientClose);
+          if (!res.headersSent) {
+            res.status(statusCode);
+            res.setHeader('Content-Length', '0');
+            res.end();
+          }
+          resolve();
         }
-        resolve();
       });
 
       readStream.once('data', (firstChunk: Buffer) => {
         clearWaitTimer();
+        readStream.pause();
         headersCommitted = true;
-        if (req.destroyed || res.writableEnded) {
+
+        if (res.writableEnded || res.destroyed) {
           cleanup();
+          res.removeListener('close', onClientClose);
           resolve();
           return;
         }
+
         res.status(statusCode);
         res.setHeader('Content-Length', String(contentLength));
+        bytesSent += firstChunk.length;
         res.write(firstChunk);
-        readStream.on('end', () => {
-          req.removeListener('close', onReqClose);
+
+        // Slide sequential lookahead forward every 4 MB during continuous 1080p/4K streaming
+        readStream.on('data', (chunk: Buffer) => {
+          bytesSent += chunk.length;
+          entry.lastAccessAt = Date.now();
+          if (bytesSent >= nextLookaheadShiftBytes) {
+            nextLookaheadShiftBytes = bytesSent + 4 * 1024 * 1024;
+            this.advanceSequentialLookahead(entry, file, start + bytesSent);
+          }
+        });
+
+        readStream.once('end', () => {
+          res.removeListener('close', onClientClose);
           resolve();
         });
+
+        readStream.resume();
         readStream.pipe(res);
       });
     });

@@ -6968,8 +6968,10 @@ export async function createStreamVaultApp(): Promise<Express> {
       [
         '#EXTM3U',
         `#EXTINF:-1,${link.fileName}`,
-        '#EXTVLCOPT:network-caching=5000',
+        '#EXTVLCOPT:network-caching=12000',
+        '#EXTVLCOPT:file-caching=10000',
         '#EXTVLCOPT:http-reconnect=true',
+        '#EXTVLCOPT:http-continuous=true',
         streamUrl,
         '',
       ].join('\n'),
