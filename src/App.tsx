@@ -89,7 +89,7 @@ function StreamVaultRouter() {
       <div className="flex-1">{pageView}</div>
       {!isAdminRoute && (
         <footer className="border-t border-zinc-900 py-8 px-4 sm:px-6 lg:px-10 text-xs text-zinc-500">
-          <div className="max-w-[1440px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="max-w-360 mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
             <p className="font-display font-semibold text-zinc-300">StreamVault</p>
             <p>Adaptive HLS &amp; Cinema Streaming Platform</p>
           </div>
