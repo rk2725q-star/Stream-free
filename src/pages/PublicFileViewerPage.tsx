@@ -223,8 +223,12 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
                   fileName={record.fileName}
                   fallbackStreamPath={streamPath}
                   isBrowserFriendlyDirect={browserVideoOk}
+                  initialAudioTracks={record.audioTracks}
+                  sourceKind={record.sourceKind}
+                  torrentStatus={record.torrentStatus}
                   vlcUri={vlcUri}
                   playlistUrl={playlistUrl}
+                  tvIntentUri={androidIntentUri}
                 />
               )
             )}

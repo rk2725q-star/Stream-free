@@ -5,7 +5,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { Navbar } from './components/Navbar';
 import { PlayerChoiceModal } from './components/PlayerChoiceModal';
 import { AuthProvider } from './context/AuthContext';
-import { CatalogProvider } from './context/CatalogContext';
+import { CatalogProvider, useCatalog } from './context/CatalogContext';
 import { PlaybackProvider } from './context/PlaybackContext';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { AdminSecretPage } from './pages/AdminSecretPage';
@@ -20,10 +20,17 @@ import { TvConnectPage } from './pages/TvConnectPage';
 import { WatchPage } from './pages/WatchPage';
 
 function StreamVaultRouter() {
+  const { ensureCatalogLoaded } = useCatalog();
   const [locationState, setLocationState] = useState(() => ({
     pathname: window.location.pathname,
     search: window.location.search,
   }));
+
+  useEffect(() => {
+    if (!locationState.pathname.startsWith('/f/')) {
+      ensureCatalogLoaded();
+    }
+  }, [ensureCatalogLoaded, locationState.pathname]);
 
   useEffect(() => {
     const onPopState = () => {

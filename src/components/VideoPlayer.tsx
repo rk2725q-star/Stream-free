@@ -34,6 +34,12 @@ import { toast } from 'sonner';
 import { useAuth } from '../context/AuthContext';
 import { describeContentAudio } from '../context/PlaybackContext';
 import {
+  appendTrackQueryParam,
+  canBrowserPlayAudioCodec,
+  getSafeHlsConfig,
+  isConstrainedTvBrowser,
+} from '../lib/mediaSupport';
+import {
   enterBrowserFullscreenLandscape,
   exitBrowserFullscreen,
   lockLandscapeOrientationOnce,
@@ -705,7 +711,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     const rawProxyBase = probe.proxyUrl || `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
     const proxyBase =
       serverTrackOverride !== null && !/\.m3u8(\?|$)/i.test(rawProxyBase) && !/^\/api\/hls\//i.test(rawProxyBase)
-        ? `${rawProxyBase}${rawProxyBase.includes('?') ? '&' : '?'}track=${serverTrackOverride}`
+        ? appendTrackQueryParam(rawProxyBase, serverTrackOverride)
         : rawProxyBase;
     const activeSrc = useProxySource || serverTrackOverride !== null ? proxyBase : directSrc;
     const isHls = probe.kind === 'hls' || /\.m3u8(\?.*)?$/i.test(activeSrc);
@@ -719,7 +725,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           shortLabel: deriveShortLangLabel(t.language, t.label, idx),
           language: t.language,
           codec: t.codec,
-          active: Boolean(t.isDefault) || idx === 0,
+          active:
+            serverTrackOverride !== null
+              ? t.trackNumber === serverTrackOverride
+              : Boolean(t.isDefault) || idx === 0,
         }));
         setAudioTracks(list);
       }
@@ -787,18 +796,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     };
 
     if (isHls && Hls.isSupported()) {
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: false,
-        maxBufferLength: 60,
-        maxMaxBufferLength: 180,
-        maxBufferSize: 200 * 1000 * 1000,
-        backBufferLength: 30,
-        fragLoadingTimeOut: 45_000,
-        fragLoadingMaxRetry: 6,
-        manifestLoadingTimeOut: 30_000,
-        startLevel: -1,
-      });
+      const hls = new Hls(getSafeHlsConfig());
       hlsRef.current = hls;
 
       const syncHlsTracks = () => {
@@ -1588,7 +1586,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         ref={videoRef}
         poster={content.thumbnailUrl}
         playsInline
-        preload="auto"
+        preload={isConstrainedTvBrowser() ? 'none' : 'metadata'}
         style={{ filter: brightness !== 1 ? `brightness(${brightness})` : undefined }}
         onWaiting={() => setBuffering(true)}
         onCanPlay={() => setBuffering(false)}
@@ -2148,6 +2146,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                                 )}
                               </button>
                             ))}
+                            {hlsAvailable === false &&
+                              audioTracks.some((t) => t.source === 'server' && !canBrowserPlayAudioCodec(t.codec || t.label)) && (
+                                <p className="mt-1 px-2 py-1.5 text-[10px] leading-snug text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-lg">
+                                  AC3/DTS tracks require FFmpeg/Docker or TV hardware; use VLC if audio stays silent.
+                                </p>
+                              )}
                           </div>
                         )}
 

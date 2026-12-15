@@ -26,6 +26,7 @@ export interface StreamAudioTrack {
   label: string;
   codec?: string;
   isDefault?: boolean;
+  browserPlayable?: boolean;
 }
 
 export type StreamProbeResult =

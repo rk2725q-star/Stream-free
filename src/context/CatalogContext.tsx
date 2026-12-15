@@ -26,6 +26,7 @@ interface CatalogContextValue {
   items: ContentItem[];
   organized: OrganizedCatalog;
   loading: boolean;
+  ensureCatalogLoaded: () => void;
   totalUsersCount: number;
   telegramStatus: TelegramStorageStatus | null;
   refreshAdminStats: () => Promise<void>;
@@ -77,9 +78,22 @@ function writeCachedCatalog(items: ContentItem[]): void {
   }
 }
 
+function isStandaloneShareRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.pathname.startsWith('/f/');
+}
+
 export function CatalogProvider({ children }: { children: React.ReactNode }) {
-  const [serverItems, setServerItems] = useState<ContentItem[]>(() => readCachedCatalog());
-  const [loading, setLoading] = useState(() => readCachedCatalog().length === 0);
+  const [catalogActivated, setCatalogActivated] = useState<boolean>(() => !isStandaloneShareRoute());
+  const [serverItems, setServerItems] = useState<ContentItem[]>(() =>
+    isStandaloneShareRoute() ? [] : readCachedCatalog(),
+  );
+  const [loading, setLoading] = useState(() =>
+    isStandaloneShareRoute() ? false : readCachedCatalog().length === 0,
+  );
+  const ensureCatalogLoaded = useCallback(() => {
+    setCatalogActivated(true);
+  }, []);
   const [totalUsersCount, setTotalUsersCount] = useState(0);
   const [telegramStatus, setTelegramStatus] = useState<TelegramStorageStatus | null>(null);
   const recentWritesRef = useRef<Map<string, { item: ContentItem; at: number }>>(new Map());
@@ -113,6 +127,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
 
   // Fetch public catalog cleanly & let Edge CDN prevent concurrent MTProto collisions
   useEffect(() => {
+    if (!catalogActivated) return;
     let active = true;
     let inFlight = false;
     let lastFetchedAt = 0;
@@ -166,7 +181,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       window.clearInterval(pollTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [reconcileWithRecentWrites]);
+  }, [catalogActivated, reconcileWithRecentWrites]);
 
   const items = useMemo(() => {
     return [...serverItems]
@@ -578,6 +593,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
         items,
         organized,
         loading,
+        ensureCatalogLoaded,
         totalUsersCount,
         telegramStatus,
         refreshAdminStats,

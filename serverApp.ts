@@ -51,7 +51,7 @@ import {
 import {
   getMkvPatchWindowEnd,
   isEbmlStream,
-  parseMkvAudioTracks,
+  parseContainerAudioTracks,
   patchMkvDefaultAudioTrack,
   type MkvAudioTrackInfo,
 } from './lib/mkvTracks.js';
@@ -4057,6 +4057,230 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.json(status);
   });
 
+  interface CachedMkvHeader {
+    buf: Buffer;
+    totalSizeLabel: string;
+    outType: string;
+    patchWindowEnd: number;
+    expiresAt: number;
+  }
+  const mkvHeaderCache = new Map<string, CachedMkvHeader>();
+  const containerTrackCache = new Map<string, { tracks: MkvAudioTrackInfo[]; expiresAt: number }>();
+
+  function resolveMediaContentType(rawType: string, urlHint: string, dispHint: string): string {
+    const hint = `${urlHint} ${dispHint}`.toLowerCase();
+    let outType = rawType || 'video/mp4';
+    if (outType.includes('application/octet-stream') || outType.includes('binary/octet-stream')) {
+      if (/\.webm(\?|"|$|\s)/i.test(hint)) outType = 'video/webm';
+      else if (/\.mkv(\?|"|$|\s)/i.test(hint)) outType = 'video/x-matroska';
+      else if (/\.ts(\?|"|$|\s)/i.test(hint)) outType = 'video/mp2t';
+      else outType = 'video/mp4';
+    }
+    return outType;
+  }
+
+  function cacheMkvHeaderBuffer(
+    urlKey: string,
+    buf: Buffer,
+    totalSizeLabel: string,
+    outType: string,
+  ): void {
+    const windowEnd = getMkvPatchWindowEnd(buf);
+    if (!windowEnd) return;
+    if (mkvHeaderCache.size >= 16) {
+      const oldestKey = mkvHeaderCache.keys().next().value;
+      if (oldestKey) mkvHeaderCache.delete(oldestKey);
+    }
+    mkvHeaderCache.set(urlKey, {
+      buf,
+      totalSizeLabel,
+      outType,
+      patchWindowEnd: windowEnd,
+      expiresAt: Date.now() + 5 * 60_000,
+    });
+  }
+
+  function parseTrackQueryParam(req: Request): number | null {
+    return typeof req.query.track === 'string' && /^\d{1,2}$/.test(req.query.track)
+      ? Number(req.query.track)
+      : null;
+  }
+
+  async function readTelegramHeadBuffer(
+    msgId: number,
+    totalBytes: number,
+    chatId?: string,
+    limitBytes = 65536,
+  ): Promise<Buffer | null> {
+    if (!telegramStorage.isReady() || totalBytes <= 0) return null;
+    const endByte = Math.min(totalBytes - 1, limitBytes - 1);
+    const chunks: Buffer[] = [];
+    const abortSignal = { aborted: false };
+    const timer = setTimeout(() => {
+      abortSignal.aborted = true;
+    }, 3500);
+    try {
+      await telegramStorage.streamMediaRange(
+        msgId,
+        0,
+        endByte,
+        async (chunk) => {
+          chunks.push(Buffer.from(chunk));
+        },
+        chatId,
+        abortSignal,
+      );
+      return chunks.length > 0 ? Buffer.concat(chunks) : null;
+    } catch {
+      return chunks.length > 0 ? Buffer.concat(chunks) : null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function servePatchedMkvPrefixIfApplicable(opts: {
+    req: Request;
+    res: Response;
+    cacheKey: string;
+    total: number;
+    start: number;
+    end: number;
+    statusCode: number;
+    trackParam: number | null;
+    wantsDownload: boolean;
+    outType: string;
+    fetchHead: (headEndByte: number) => Promise<Buffer | null>;
+  }): Promise<boolean> {
+    const { req, res, cacheKey, total, start, end, statusCode, trackParam, wantsDownload, outType, fetchHead } = opts;
+    const HEADER_PATCH_LIMIT = 65536;
+    if (trackParam === null || wantsDownload || req.method === 'HEAD') return false;
+    const cachedHead = mkvHeaderCache.get(cacheKey);
+    const validCache = cachedHead && cachedHead.expiresAt > Date.now() ? cachedHead : undefined;
+    const patchEnd = validCache ? validCache.patchWindowEnd : HEADER_PATCH_LIMIT;
+    if (start >= patchEnd) return false;
+
+    let headBuf = validCache?.buf || null;
+    if (!headBuf) {
+      const targetHeadEnd = Math.min(total - 1, HEADER_PATCH_LIMIT - 1);
+      headBuf = await fetchHead(targetHeadEnd);
+      if (headBuf && headBuf.length > 0 && isEbmlStream(headBuf)) {
+        cacheMkvHeaderBuffer(cacheKey, headBuf, String(total), outType);
+      }
+    }
+    if (!headBuf || headBuf.length === 0 || !isEbmlStream(headBuf)) return false;
+
+    const patchedResult = patchMkvDefaultAudioTrack(headBuf, trackParam);
+    const activeBuf = patchedResult ? patchedResult.patched : headBuf;
+    const sliceStart = Math.min(start, activeBuf.length);
+    const outEnd = Math.min(end, activeBuf.length - 1);
+    const outSlice = activeBuf.subarray(sliceStart, outEnd + 1);
+    const outStatus = sliceStart > 0 || outEnd < total - 1 ? 206 : statusCode;
+
+    res.status(outStatus);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    if (outStatus === 206) {
+      res.setHeader('Content-Range', `bytes ${sliceStart}-${outEnd}/${total}`);
+    }
+    res.setHeader('Content-Length', String(outSlice.length));
+    res.end(outSlice);
+    return true;
+  }
+
+  async function probePermanentLinkAudioTracks(link: PermanentFileRecord): Promise<MkvAudioTrackInfo[]> {
+    const cacheKey = `file:${link.code}:${link.sizeBytes}`;
+    const cached = containerTrackCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.tracks;
+    }
+
+    const mediaLike =
+      /^video\//i.test(link.mimeType || '') ||
+      /\.(mp4|mkv|webm|mov|m4v|ts|avi)(\?|$)/i.test(link.fileName || '');
+    if (!mediaLike) return [];
+
+    let headBuf: Buffer | null = null;
+    const headLen = 65536;
+    if (link.localFileName) {
+      const fullPath = path.join(uploadsDir, link.localFileName);
+      if (fs.existsSync(fullPath)) {
+        const fd = fs.openSync(fullPath, 'r');
+        try {
+          const statSize = fs.statSync(fullPath).size;
+          const readCount = Math.min(statSize, headLen);
+          if (readCount > 0) {
+            const b = Buffer.alloc(readCount);
+            fs.readSync(fd, b, 0, readCount, 0);
+            headBuf = b;
+            if (isEbmlStream(b)) {
+              cacheMkvHeaderBuffer(`file:${link.code}`, b, String(statSize), link.mimeType || 'video/x-matroska');
+            }
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    } else if (link.tgMessageId && link.sizeBytes > 0) {
+      headBuf = await readTelegramHeadBuffer(link.tgMessageId, link.sizeBytes, link.tgChatId, headLen);
+      if (headBuf && isEbmlStream(headBuf)) {
+        cacheMkvHeaderBuffer(`file:${link.code}`, headBuf, String(link.sizeBytes), link.mimeType || 'video/x-matroska');
+      }
+    } else if (link.sourceKind === 'torrent' && link.torrentInfoHash && typeof link.torrentFileIdx === 'number') {
+      headBuf = await nativeTorrentEngine.readTorrentHeaderSlice(link.torrentInfoHash, link.torrentFileIdx, headLen, 3000);
+      if (headBuf && isEbmlStream(headBuf) && link.sizeBytes > 0) {
+        cacheMkvHeaderBuffer(`file:${link.code}`, headBuf, String(link.sizeBytes), link.mimeType || 'video/x-matroska');
+      }
+    }
+
+    const tracks = headBuf ? parseContainerAudioTracks(headBuf) : [];
+    if (containerTrackCache.size > 100) containerTrackCache.clear();
+    containerTrackCache.set(cacheKey, { tracks, expiresAt: Date.now() + 5 * 60_000 });
+    return tracks;
+  }
+
+  async function probeInternalStreamAudioTracks(internalUrl: string): Promise<MkvAudioTrackInfo[]> {
+    const fileMatch = internalUrl.match(/^\/api\/files\/stream\/([^/?#]+)/i);
+    if (fileMatch) {
+      const code = decodeURIComponent(fileMatch[1]);
+      if (!permSyncLoaded && telegramStorage.isReady()) {
+        await syncPermLinksFromTelegram();
+      }
+      const link = permanentLinks.find((l) => l.code === code);
+      return link ? probePermanentLinkAudioTracks(link) : [];
+    }
+
+    const tgMatch = internalUrl.match(/^\/api\/tg\/stream\/(\d+)/i);
+    if (tgMatch) {
+      const msgId = Number(tgMatch[1]);
+      const cacheKey = `tg:${msgId}`;
+      const cached = containerTrackCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) return cached.tracks;
+      const meta = await telegramStorage.inspectMediaById(msgId).catch(() => null);
+      if (!meta || !meta.totalBytes) return [];
+      const headBuf = await readTelegramHeadBuffer(msgId, meta.totalBytes, undefined, 65536);
+      if (headBuf && isEbmlStream(headBuf)) {
+        cacheMkvHeaderBuffer(cacheKey, headBuf, String(meta.totalBytes), meta.mimeType || 'video/x-matroska');
+      }
+      const tracks = headBuf ? parseContainerAudioTracks(headBuf) : [];
+      containerTrackCache.set(cacheKey, { tracks, expiresAt: Date.now() + 5 * 60_000 });
+      return tracks;
+    }
+
+    const torMatch = internalUrl.match(/^\/api\/torrent\/native\/stream\/([a-f0-9]{40})\/(\d+)/i);
+    if (torMatch) {
+      const infoHash = torMatch[1].toLowerCase();
+      const fileIdx = Number(torMatch[2]);
+      const cacheKey = `tor:${infoHash}:${fileIdx}`;
+      const cached = containerTrackCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) return cached.tracks;
+      const headBuf = await nativeTorrentEngine.readTorrentHeaderSlice(infoHash, fileIdx, 65536, 3000);
+      const tracks = headBuf ? parseContainerAudioTracks(headBuf) : [];
+      containerTrackCache.set(cacheKey, { tracks, expiresAt: Date.now() + 5 * 60_000 });
+      return tracks;
+    }
+
+    return [];
+  }
+
   // ── Thumbnail Serving from Telegram (Globally Cached on Vercel Edge) ────────
   const handleTelegramMediaGet = async (req: Request, res: Response) => {
     const rawId = req.params.messageId;
@@ -4126,6 +4350,25 @@ export async function createStreamVaultApp(): Promise<Express> {
           end = Math.min(requestedEnd, start + MAX_SERVERLESS_SLICE - 1);
           statusCode = 206;
         }
+
+        const trackParam = parseTrackQueryParam(req);
+        if (trackParam !== null) {
+          res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+        }
+        const handledPatched = await servePatchedMkvPrefixIfApplicable({
+          req,
+          res,
+          cacheKey: `tg:${msgId}`,
+          total,
+          start,
+          end,
+          statusCode,
+          trackParam,
+          wantsDownload,
+          outType: meta.mimeType || 'video/x-matroska',
+          fetchHead: (headEndByte) => readTelegramHeadBuffer(msgId, headEndByte + 1, undefined, headEndByte + 1),
+        });
+        if (handledPatched) return;
 
         const contentLength = end - start + 1;
         res.status(statusCode);
@@ -4444,48 +4687,6 @@ export async function createStreamVaultApp(): Promise<Express> {
     string,
     { payload: Record<string, unknown>; expiresAt: number }
   >();
-
-  interface CachedMkvHeader {
-    buf: Buffer;
-    totalSizeLabel: string;
-    outType: string;
-    patchWindowEnd: number;
-    expiresAt: number;
-  }
-  const mkvHeaderCache = new Map<string, CachedMkvHeader>();
-
-  function resolveMediaContentType(rawType: string, urlHint: string, dispHint: string): string {
-    const hint = `${urlHint} ${dispHint}`.toLowerCase();
-    let outType = rawType || 'video/mp4';
-    if (outType.includes('application/octet-stream') || outType.includes('binary/octet-stream')) {
-      if (/\.webm(\?|"|$|\s)/i.test(hint)) outType = 'video/webm';
-      else if (/\.mkv(\?|"|$|\s)/i.test(hint)) outType = 'video/x-matroska';
-      else if (/\.ts(\?|"|$|\s)/i.test(hint)) outType = 'video/mp2t';
-      else outType = 'video/mp4';
-    }
-    return outType;
-  }
-
-  function cacheMkvHeaderBuffer(
-    urlKey: string,
-    buf: Buffer,
-    totalSizeLabel: string,
-    outType: string,
-  ): void {
-    const windowEnd = getMkvPatchWindowEnd(buf);
-    if (!windowEnd) return;
-    if (mkvHeaderCache.size >= 16) {
-      const oldestKey = mkvHeaderCache.keys().next().value;
-      if (oldestKey) mkvHeaderCache.delete(oldestKey);
-    }
-    mkvHeaderCache.set(urlKey, {
-      buf,
-      totalSizeLabel,
-      outType,
-      patchWindowEnd: windowEnd,
-      expiresAt: Date.now() + 5 * 60_000,
-    });
-  }
 
   async function resolvePlayableWithEngineState(
     rawUrl: string,
@@ -5425,10 +5626,12 @@ export async function createStreamVaultApp(): Promise<Express> {
     const streamUrl = resolvedState.url;
 
     if (/^\/api\/(?:tg|files|torrent\/native)\/stream\//i.test(streamUrl)) {
+      const detectedTracks = await probeInternalStreamAudioTracks(streamUrl).catch(() => []);
       res.json({
         kind: 'video',
         directUrl: streamUrl,
         proxyUrl: streamUrl,
+        ...(detectedTracks.length > 0 ? { audioTracks: detectedTracks } : {}),
       });
       return;
     }
@@ -5656,7 +5859,7 @@ export async function createStreamVaultApp(): Promise<Express> {
             firstChunk = fullBuf.subarray(0, 256).toString('utf8');
           }
           if (isEbmlStream(fullBuf)) {
-            const parsed = parseMkvAudioTracks(fullBuf);
+            const parsed = parseContainerAudioTracks(fullBuf);
             if (parsed.length > 0) {
               audioTracks = parsed;
               const cr = response.headers.get('content-range') || '';
@@ -5668,6 +5871,11 @@ export async function createStreamVaultApp(): Promise<Express> {
                 response.headers.get('content-disposition') || '',
               );
               cacheMkvHeaderBuffer(finalUrl, fullBuf, totalSizeLabel, outType);
+            }
+          } else {
+            const parsed = parseContainerAudioTracks(fullBuf);
+            if (parsed.length > 0) {
+              audioTracks = parsed;
             }
           }
         }
@@ -5901,7 +6109,12 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
 
     if (/^\/api\/(?:tg|files|torrent\/native)\/stream\//i.test(targetUrl)) {
-      res.redirect(307, targetUrl);
+      const trackNum = parseTrackQueryParam(req);
+      const redirectUrl =
+        trackNum !== null && !/[?&]track=/i.test(targetUrl)
+          ? `${targetUrl}${targetUrl.includes('?') ? '&' : '?'}track=${trackNum}`
+          : targetUrl;
+      res.redirect(307, redirectUrl);
       return;
     }
 
@@ -6272,6 +6485,8 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
     }
 
+    const detectedTracks = await probePermanentLinkAudioTracks(link).catch(() => []);
+
     res.json({
       ok: true,
       neverExpires: true,
@@ -6285,6 +6500,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         ...(link.torrentStatus ? { torrentStatus: link.torrentStatus } : {}),
         ...(typeof link.torrentProgress === 'number' ? { torrentProgress: link.torrentProgress } : {}),
         ...(link.sourceMagnet ? { sourceMagnet: link.sourceMagnet } : {}),
+        ...(detectedTracks.length > 0 ? { audioTracks: detectedTracks } : {}),
         downloadsCount: link.downloadsCount,
         createdAtMs: link.createdAtMs,
       },
@@ -6669,6 +6885,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
 
     const wantsDownload = req.query.download === '1' || req.query.dl === '1';
+    const trackParam = parseTrackQueryParam(req);
     const safeName = path.basename(link.fileName || `streamvault_${link.code}.bin`).replace(/["\r\n]/g, '_');
 
     res.setHeader('Accept-Ranges', 'bytes');
@@ -6676,7 +6893,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Cache-Control', trackParam !== null ? 'private, no-store, max-age=0' : 'public, max-age=3600');
     res.setHeader(
       'Content-Disposition',
       `${wantsDownload ? 'attachment' : 'inline'}; filename="${safeName}"`,
@@ -6731,6 +6948,31 @@ export async function createStreamVaultApp(): Promise<Express> {
         statusCode = 206;
         res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
       }
+
+      const patchedLocal = await servePatchedMkvPrefixIfApplicable({
+        req,
+        res,
+        cacheKey: `file:${link.code}`,
+        total,
+        start,
+        end,
+        statusCode,
+        trackParam,
+        wantsDownload,
+        outType: link.mimeType || 'video/x-matroska',
+        fetchHead: async (headEndByte) => {
+          const readLen = Math.min(total, headEndByte + 1);
+          const fd = fs.openSync(fullPath, 'r');
+          try {
+            const b = Buffer.alloc(readLen);
+            fs.readSync(fd, b, 0, readLen, 0);
+            return b;
+          } finally {
+            fs.closeSync(fd);
+          }
+        },
+      });
+      if (patchedLocal) return;
 
       res.status(statusCode).setHeader('Content-Length', String(end - start + 1));
       if (req.method === 'HEAD') {
@@ -6834,6 +7076,22 @@ export async function createStreamVaultApp(): Promise<Express> {
           statusCode = 206;
         }
 
+        const patchedTg = await servePatchedMkvPrefixIfApplicable({
+          req,
+          res,
+          cacheKey: `file:${link.code}`,
+          total,
+          start,
+          end,
+          statusCode,
+          trackParam,
+          wantsDownload,
+          outType: link.mimeType || 'video/x-matroska',
+          fetchHead: (headEndByte) =>
+            readTelegramHeadBuffer(link.tgMessageId!, headEndByte + 1, link.tgChatId, headEndByte + 1),
+        });
+        if (patchedTg) return;
+
         res.status(statusCode);
         if (statusCode === 206) {
           res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
@@ -6931,13 +7189,18 @@ export async function createStreamVaultApp(): Promise<Express> {
           req,
           res,
           wantsDownload,
+          trackParam,
         );
         if (served) return;
       }
 
-      const upstreamTarget = wantsDownload
+      const baseUpstreamTarget = wantsDownload
         ? link.torrentDownloadUrl || link.torrentStreamUrl
         : link.torrentStreamUrl || link.torrentDownloadUrl;
+      const upstreamTarget =
+        baseUpstreamTarget && trackParam !== null && !wantsDownload && !/[?&]track=/i.test(baseUpstreamTarget)
+          ? `${baseUpstreamTarget}${baseUpstreamTarget.includes('?') ? '&' : '?'}track=${trackParam}`
+          : baseUpstreamTarget;
       if (!upstreamTarget || upstreamTarget.startsWith('/api/torrent/native/')) {
         res.setHeader('Retry-After', '3');
         res.status(503).json({
@@ -6992,11 +7255,19 @@ export async function createStreamVaultApp(): Promise<Express> {
     const infoHash = String(req.params.infoHash || '').trim().toLowerCase();
     const fileIdx = Number(req.params.fileIdx || 0);
     const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    const trackParam = parseTrackQueryParam(req);
     if (!/^[a-f0-9]{40}$/.test(infoHash) || !Number.isInteger(fileIdx) || fileIdx < 0) {
       res.status(400).json({ error: 'Valid torrent infoHash and file index required.' });
       return;
     }
-    const served = await nativeTorrentEngine.streamTorrentRange(infoHash, fileIdx, req, res, wantsDownload);
+    const served = await nativeTorrentEngine.streamTorrentRange(
+      infoHash,
+      fileIdx,
+      req,
+      res,
+      wantsDownload,
+      trackParam,
+    );
     if (!served && !res.headersSent) {
       res.status(404).json({ error: 'Torrent file is not active yet or buffering metadata.' });
     }

@@ -20,6 +20,8 @@ import {
   Upload,
 } from 'lucide-react';
 
+import type { StreamAudioTrack } from '../types/streamvault';
+
 export interface PermanentFileRecord {
   id: string;
   code: string;
@@ -29,6 +31,7 @@ export interface PermanentFileRecord {
   sourceKind: string;
   torrentStatus?: 'ready' | 'downloading' | 'unconfigured';
   torrentProgress?: number;
+  audioTracks?: StreamAudioTrack[];
   downloadsCount: number;
   createdAtMs: number;
   tgChatId?: string;

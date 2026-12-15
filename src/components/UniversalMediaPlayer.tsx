@@ -17,6 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import { enterBrowserFullscreenLandscape, exitBrowserFullscreen } from '../lib/fullscreen';
+import {
+  appendTrackQueryParam,
+  canBrowserPlayAudioCodec,
+  getSafeHlsConfig,
+  isConstrainedTvBrowser,
+} from '../lib/mediaSupport';
+import type { StreamAudioTrack } from '../types/streamvault';
 
 export interface ProbedAudioTrackUi {
   streamIndex: number;
@@ -62,8 +69,12 @@ interface UniversalMediaPlayerProps {
   fileName: string;
   fallbackStreamPath: string;
   isBrowserFriendlyDirect: boolean;
+  initialAudioTracks?: StreamAudioTrack[];
+  sourceKind?: string;
+  torrentStatus?: 'ready' | 'downloading' | 'unconfigured';
   vlcUri?: string;
   playlistUrl?: string;
+  tvIntentUri?: string;
   onHlsAvailabilityChange?: (available: boolean) => void;
 }
 
@@ -94,18 +105,25 @@ export function UniversalMediaPlayer({
   fileName,
   fallbackStreamPath,
   isBrowserFriendlyDirect,
+  initialAudioTracks,
+  sourceKind,
+  torrentStatus,
   vlcUri,
   playlistUrl,
+  tvIntentUri,
   onHlsAvailabilityChange,
 }: UniversalMediaPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const isTvDevice = isConstrainedTvBrowser();
+  const pendingResumeRef = useRef<{ time: number; autoPlay: boolean } | null>(null);
 
   const [mode, setMode] = useState<'loading' | 'hls' | 'direct'>('loading');
   const [hlsAvailable, setHlsAvailable] = useState(false);
   const [statusError, setStatusError] = useState('');
   const [codecBadge, setCodecBadge] = useState('');
+  const [tvTapToAttach, setTvTapToAttach] = useState(false);
 
   // Seek offset when FFmpeg starts at a jumped timestamp (-ss seekSec)
   const [seekOffset, setSeekOffset] = useState(0);
@@ -124,8 +142,30 @@ export function UniversalMediaPlayer({
   const [controlsVisible, setControlsVisible] = useState(true);
   const hideControlsTimerRef = useRef<number | null>(null);
 
-  const [audioTracks, setAudioTracks] = useState<Array<{ id: number; label: string; lang: string }>>([]);
-  const [activeAudioId, setActiveAudioId] = useState<number>(0);
+  const [audioTracks, setAudioTracks] = useState<
+    Array<{
+      id: number;
+      label: string;
+      lang: string;
+      codec?: string;
+      browserPlayable?: boolean;
+      source: 'hls' | 'native' | 'server';
+    }>
+  >(() =>
+    (initialAudioTracks || []).map((t) => ({
+      id: t.trackNumber,
+      label: t.label,
+      lang: t.language || 'und',
+      codec: t.codec,
+      browserPlayable: t.browserPlayable ?? canBrowserPlayAudioCodec(t.codec || t.label),
+      source: 'server' as const,
+    })),
+  );
+  const [activeAudioId, setActiveAudioId] = useState<number>(() => {
+    const def = (initialAudioTracks || []).find((t) => t.isDefault) || initialAudioTracks?.[0];
+    return def ? def.trackNumber : 0;
+  });
+  const [serverTrackNum, setServerTrackNum] = useState<number | null>(null);
   const [subtitleTracks, setSubtitleTracks] = useState<Array<{ id: number; label: string; lang: string }>>([]);
   const [activeSubId, setActiveSubId] = useState<number>(-1);
   const [activeMenu, setActiveMenu] = useState<'none' | 'audio' | 'subs' | 'speed'>('none');
@@ -139,24 +179,68 @@ export function UniversalMediaPlayer({
 
   const hevcRetryRef = useRef(false);
 
+  const attachDirectSource = useCallback(
+    (trackNum: number | null, resumeTime = 0, shouldPlay = false) => {
+      const v = videoRef.current;
+      if (!v) return;
+      const targetUrl = appendTrackQueryParam(fallbackStreamPath, trackNum);
+      pendingResumeRef.current = resumeTime > 0 || shouldPlay ? { time: resumeTime, autoPlay: shouldPlay } : null;
+      setTvTapToAttach(false);
+      v.src = targetUrl;
+      v.muted = false;
+      v.load();
+    },
+    [fallbackStreamPath],
+  );
+
+  const switchDirectAudioTrack = useCallback(
+    (track: { id: number; label: string; codec?: string; source: 'hls' | 'native' | 'server' }) => {
+      const v = videoRef.current;
+      if (track.source === 'native' && v) {
+        const nativeAud = (
+          v as unknown as {
+            audioTracks?: { length: number; [k: number]: { enabled: boolean } };
+          }
+        ).audioTracks;
+        if (nativeAud) {
+          for (let i = 0; i < nativeAud.length; i += 1) {
+            nativeAud[i].enabled = i === track.id;
+          }
+        }
+        setActiveAudioId(track.id);
+        setActiveMenu('none');
+        return;
+      }
+
+      const resumeTime = v?.currentTime || 0;
+      const wasPlaying = Boolean(v && !v.paused);
+      setActiveAudioId(track.id);
+      setServerTrackNum(track.id);
+      setActiveMenu('none');
+      attachDirectSource(track.id, resumeTime, wasPlaying || resumeTime > 0);
+    },
+    [attachDirectSource],
+  );
+
   const startSession = useCallback(
     async (seekTargetSec: number, forceDirect = false, allowHevcOverride?: boolean) => {
       cleanupHls();
       setStatusError('');
       setBuffering(true);
 
+      const shouldDeferTvRawAttach =
+        isTvDevice && (!isBrowserFriendlyDirect || (sourceKind === 'torrent' && torrentStatus === 'unconfigured'));
+
       if (forceDirect) {
         setMode('direct');
         setSeekOffset(0);
-        setCodecBadge(isBrowserFriendlyDirect ? 'Direct HTML5 Stream' : 'Direct Stream (External Player recommended for MKV/AC3)');
+        setCodecBadge(isBrowserFriendlyDirect ? 'Direct HTML5 Stream' : 'Direct Stream');
         setBuffering(false);
-        window.requestAnimationFrame(() => {
-          const v = videoRef.current;
-          if (!v) return;
-          v.src = fallbackStreamPath;
-          v.muted = false;
-          v.load();
-        });
+        if (shouldDeferTvRawAttach) {
+          setTvTapToAttach(true);
+        } else {
+          window.requestAnimationFrame(() => attachDirectSource(serverTrackNum));
+        }
         return;
       }
 
@@ -182,16 +266,15 @@ export function UniversalMediaPlayer({
           setSeekOffset(0);
           setCodecBadge(isBrowserFriendlyDirect ? 'Direct HTML5 Stream' : 'Direct Stream');
           setBuffering(false);
-          window.requestAnimationFrame(() => {
-            const v = videoRef.current;
-            if (!v) return;
-            v.src = fallbackStreamPath;
-            v.muted = false;
-            v.load();
-          });
+          if (shouldDeferTvRawAttach) {
+            setTvTapToAttach(true);
+          } else {
+            window.requestAnimationFrame(() => attachDirectSource(serverTrackNum));
+          }
           return;
         }
 
+        setTvTapToAttach(false);
         setHlsAvailable(true);
         onHlsAvailabilityChange?.(true);
         setSeekOffset(data.seekSec || 0);
@@ -210,6 +293,9 @@ export function UniversalMediaPlayer({
               id: idx,
               label: a.label,
               lang: a.language,
+              codec: a.codec,
+              browserPlayable: true,
+              source: 'hls' as const,
             })),
           );
           setActiveAudioId(0);
@@ -234,17 +320,7 @@ export function UniversalMediaPlayer({
           if (!video || !data.masterUrl) return;
 
           if (Hls.isSupported()) {
-            const hls = new Hls({
-              enableWorker: true,
-              lowLatencyMode: false,
-              maxBufferLength: 60,
-              maxMaxBufferLength: 180,
-              maxBufferSize: 200 * 1000 * 1000,
-              backBufferLength: 30,
-              fragLoadingTimeOut: 45_000,
-              fragLoadingMaxRetry: 6,
-              manifestLoadingTimeOut: 30_000,
-            });
+            const hls = new Hls(getSafeHlsConfig());
             hlsRef.current = hls;
 
             const syncTracks = () => {
@@ -254,6 +330,8 @@ export function UniversalMediaPlayer({
                     id: t.id,
                     label: data.probe?.audioTracks?.[i]?.label || t.name || `Audio ${i + 1}`,
                     lang: t.lang || 'und',
+                    browserPlayable: true,
+                    source: 'hls' as const,
                   })),
                 );
                 setActiveAudioId(hls.audioTrack >= 0 ? hls.audioTrack : 0);
@@ -316,7 +394,14 @@ export function UniversalMediaPlayer({
                   }
                 ).audioTracks;
                 if (nativeAud && nativeAud.length > 0) {
-                  const list: Array<{ id: number; label: string; lang: string }> = [];
+                  const list: Array<{
+                    id: number;
+                    label: string;
+                    lang: string;
+                    codec?: string;
+                    browserPlayable?: boolean;
+                    source: 'hls' | 'native' | 'server';
+                  }> = [];
                   let activeIdx = 0;
                   for (let i = 0; i < nativeAud.length; i += 1) {
                     const t = nativeAud[i];
@@ -325,6 +410,8 @@ export function UniversalMediaPlayer({
                       id: i,
                       label: data.probe?.audioTracks?.[i]?.label || t.label || `Audio ${i + 1}`,
                       lang: t.language || data.probe?.audioTracks?.[i]?.language || 'und',
+                      browserPlayable: true,
+                      source: 'native' as const,
                     });
                   }
                   setAudioTracks(list);
@@ -347,7 +434,7 @@ export function UniversalMediaPlayer({
         setBuffering(false);
       }
     },
-    [cleanupHls, fallbackStreamPath, fileCode, isBrowserFriendlyDirect, onHlsAvailabilityChange],
+    [attachDirectSource, cleanupHls, fileCode, isBrowserFriendlyDirect, isTvDevice, onHlsAvailabilityChange, serverTrackNum, sourceKind, torrentStatus],
   );
 
   useEffect(() => {
@@ -590,9 +677,9 @@ export function UniversalMediaPlayer({
 
         <video
           ref={videoRef}
-          controls={mode === 'direct'}
+          controls={mode === 'direct' && !tvTapToAttach}
           playsInline
-          preload="metadata"
+          preload={isTvDevice ? 'none' : 'metadata'}
           onClick={
             mode === 'direct'
               ? undefined
@@ -609,6 +696,16 @@ export function UniversalMediaPlayer({
           onLoadedMetadata={(e) => {
             const v = e.currentTarget;
             if (Number.isFinite(v.duration) && v.duration > 0) setTotalDuration(v.duration);
+            if (pendingResumeRef.current) {
+              const pending = pendingResumeRef.current;
+              pendingResumeRef.current = null;
+              if (pending.time > 0 && (!v.duration || pending.time < v.duration - 2)) {
+                v.currentTime = pending.time;
+              }
+              if (pending.autoPlay) {
+                void v.play().catch(() => undefined);
+              }
+            }
             if (mode === 'direct') {
               const nativeAud = (
                 v as unknown as {
@@ -616,7 +713,14 @@ export function UniversalMediaPlayer({
                 }
               ).audioTracks;
               if (nativeAud && nativeAud.length > 0) {
-                const list: Array<{ id: number; label: string; lang: string }> = [];
+                const list: Array<{
+                  id: number;
+                  label: string;
+                  lang: string;
+                  codec?: string;
+                  browserPlayable?: boolean;
+                  source: 'hls' | 'native' | 'server';
+                }> = [];
                 let activeIdx = 0;
                 for (let i = 0; i < nativeAud.length; i += 1) {
                   const t = nativeAud[i];
@@ -625,6 +729,8 @@ export function UniversalMediaPlayer({
                     id: i,
                     label: t.label || `Audio ${i + 1}`,
                     lang: t.language || 'und',
+                    browserPlayable: true,
+                    source: 'native',
                   });
                 }
                 setAudioTracks(list);
@@ -664,6 +770,42 @@ export function UniversalMediaPlayer({
             <span className="text-xs text-zinc-200 font-medium text-center px-4">
               {mode === 'loading' ? `Probing tracks & starting stream for ${fileName}...` : 'Buffering...'}
             </span>
+          </div>
+        )}
+
+        {/* TV Safe Click-to-Play Gate (prevents JioSphere / Android TV tab OOM before user presses OK/Play) */}
+        {mode === 'direct' && tvTapToAttach && (
+          <div className="absolute inset-0 z-25 flex flex-col items-center justify-center gap-3 bg-zinc-950/90 px-5 text-center">
+            <p className="text-sm font-semibold text-white">TV Safe Playback Ready</p>
+            <p className="max-w-md text-xs text-zinc-400">
+              Press Play to start browser streaming (or launch System TV Player / VLC for 4K / Dolby audio).
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => attachDirectSource(serverTrackNum, 0, true)}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#E50914] hover:bg-red-700 px-4 py-2 text-xs font-semibold text-white cursor-pointer focus-visible:ring-2 focus-visible:ring-white"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                Play in TV Browser
+              </button>
+              {tvIntentUri && (
+                <a
+                  href={tvIntentUri}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 hover:bg-zinc-800 px-3.5 py-2 text-xs font-medium text-sky-300 focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  Open in TV Player
+                </a>
+              )}
+              {vlcUri && (
+                <a
+                  href={vlcUri}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 hover:bg-zinc-800 px-3.5 py-2 text-xs font-medium text-amber-300 focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  Open in VLC
+                </a>
+              )}
+            </div>
           </div>
         )}
 
@@ -935,6 +1077,41 @@ export function UniversalMediaPlayer({
             </div>
             )}
       </div>
+
+      {/* Audio Language Switcher in Direct Mode (works on TV / PC / Mobile whenever container has tracks) */}
+      {mode === 'direct' && audioTracks.length > 1 && (
+        <div className="mx-3 sm:mx-4 my-2 rounded-xl border border-white/10 bg-zinc-900/75 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
+            <Languages className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>Audio Track:</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {audioTracks.map((tr) => {
+              const active = activeAudioId === tr.id;
+              const browserReady = tr.browserPlayable !== false && canBrowserPlayAudioCodec(tr.codec || tr.label);
+              return (
+                <button
+                  key={`${tr.source}-${tr.id}`}
+                  type="button"
+                  onClick={() => switchDirectAudioTrack(tr)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition cursor-pointer focus-visible:ring-2 focus-visible:ring-white ${
+                    active
+                      ? 'bg-[#E50914] text-white'
+                      : 'border border-white/10 bg-zinc-950 text-zinc-200 hover:bg-zinc-800'
+                  }`}
+                  title={
+                    browserReady
+                      ? 'Browser-compatible audio track'
+                      : 'Dolby/DTS track — works with FFmpeg HLS, TV hardware, or VLC'
+                  }
+                >
+                  {tr.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Warning / Fallback Banner when FFmpeg unavailable or direct .mkv playback fails */}
       {statusError && (

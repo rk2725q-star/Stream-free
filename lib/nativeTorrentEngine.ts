@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Request, Response } from 'express';
+import { getMkvPatchWindowEnd, isEbmlStream, patchMkvDefaultAudioTrack } from './mkvTracks.js';
 import { parseTorrentBuffer } from './torrentParser.js';
 
 export interface NativeTorrentResolveResult {
@@ -585,12 +586,59 @@ class NativeTorrentEngine {
     return this.buildReadyPayload(entry, params.fileIdx);
   }
 
+  public async readTorrentHeaderSlice(
+    infoHash: string,
+    fileIdx: number,
+    maxBytes = 65536,
+    timeoutMs = 3500,
+  ): Promise<Buffer | null> {
+    const cleanHash = String(infoHash || '').trim().toLowerCase();
+    const entry = this.trackedTorrents.get(cleanHash);
+    if (!entry || !entry.torrent?.ready) return null;
+    const file = entry.torrent.files?.[fileIdx];
+    if (!file || !file.length) return null;
+
+    const end = Math.min(Number(file.length) - 1, Math.max(0, maxBytes - 1));
+    this.advanceSequentialLookahead(entry, file, 0);
+
+    return new Promise<Buffer | null>((resolve) => {
+      const rs = file.createReadStream({ start: 0, end });
+      const chunks: Buffer[] = [];
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        try {
+          rs.destroy();
+        } catch {
+          // Ignore
+        }
+        resolve(chunks.length > 0 ? Buffer.concat(chunks) : null);
+      }, timeoutMs);
+
+      rs.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      rs.once('error', () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(chunks.length > 0 ? Buffer.concat(chunks) : null);
+      });
+      rs.once('end', () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(chunks.length > 0 ? Buffer.concat(chunks) : null);
+      });
+    });
+  }
+
   public async streamTorrentRange(
     infoHash: string,
     fileIdx: number,
     req: Request,
     res: Response,
     wantsDownload = false,
+    trackNumber: number | null = null,
   ): Promise<boolean> {
     const cleanHash = String(infoHash || '').trim().toLowerCase();
     const entry = this.trackedTorrents.get(cleanHash);
@@ -664,6 +712,45 @@ class NativeTorrentEngine {
     // Prioritize sequential 48 MB lookahead + 8 MB critical tip right ahead of `start`
     this.advanceSequentialLookahead(entry, file, start);
 
+    const firstByteTimeoutMs = this.isServerlessRuntime() ? 18_000 : 30_000;
+    const HEADER_PATCH_LIMIT = 65536;
+    const shouldPatchHeader =
+      trackNumber !== null &&
+      !wantsDownload &&
+      /\.mkv$/i.test(String(file.name || '')) &&
+      start < HEADER_PATCH_LIMIT;
+
+    if (shouldPatchHeader && req.method !== 'HEAD') {
+      const cappedHeadEnd = Math.min(total - 1, HEADER_PATCH_LIMIT - 1);
+      const fullHead = await this.readTorrentHeaderSlice(cleanHash, fileIdx, cappedHeadEnd + 1, firstByteTimeoutMs);
+      if (!fullHead || fullHead.length === 0) {
+        if (!res.headersSent) {
+          res.status(503).json({
+            error:
+              'BitTorrent peers did not deliver piece data within timeout. Ensure the torrent has active TCP/HTTP seeders or deploy StreamVault on Docker/Node for full 4K swarms.',
+          });
+        }
+        return true;
+      }
+      const patchBuf =
+        isEbmlStream(fullHead) && getMkvPatchWindowEnd(fullHead)
+          ? patchMkvDefaultAudioTrack(fullHead, trackNumber!)
+          : null;
+      const mergedHead = patchBuf ? patchBuf.patched : fullHead;
+      const sliceStart = Math.min(start, mergedHead.length);
+      const effectiveEnd = Math.min(end, mergedHead.length - 1);
+      const outSlice = mergedHead.subarray(sliceStart, effectiveEnd + 1);
+      const outStatus = start > 0 || effectiveEnd < total - 1 ? 206 : statusCode;
+      res.status(outStatus);
+      res.setHeader('Content-Length', String(outSlice.length));
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      if (outStatus === 206) {
+        res.setHeader('Content-Range', `bytes ${start}-${start + outSlice.length - 1}/${total}`);
+      }
+      res.end(outSlice);
+      return true;
+    }
+
     const contentLength = end - start + 1;
 
     if (req.method === 'HEAD') {
@@ -684,8 +771,6 @@ class NativeTorrentEngine {
         // Ignore stream cleanup failure
       }
     };
-
-    const firstByteTimeoutMs = this.isServerlessRuntime() ? 18_000 : 30_000;
     await new Promise<void>((resolve) => {
       let headersCommitted = false;
       let bytesSent = 0;
