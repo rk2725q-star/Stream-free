@@ -1590,11 +1590,12 @@ class DirectTelegramStorage {
     }
   >();
 
-  // Aligned 512 KB block LRU cache & in-flight deduplicator for smooth Browser/VLC seeking & fast startup
+  // Aligned 512 KB block LRU cache & in-flight deduplicator for smooth Browser/VLC 4K seeking & fast startup
   private static readonly STREAM_BLOCK_SIZE = 512 * 1024;
-  private static readonly STREAM_CACHE_MAX_BLOCKS = process.env.VERCEL ? 40 : 96;
+  private static readonly STREAM_CACHE_MAX_BLOCKS = process.env.VERCEL ? 80 : 512;
   private streamBlockCache = new Map<string, Buffer>();
   private inFlightStreamBlocks = new Map<string, Promise<Buffer>>();
+  private warmedEdgeDocIds = new Set<string>();
 
   private getCachedStreamBlock(key: string): Buffer | undefined {
     const hit = this.streamBlockCache.get(key);
@@ -1722,8 +1723,48 @@ class DirectTelegramStorage {
       };
       if (this.mediaMetaCache.size > 200) this.mediaMetaCache.clear();
       this.mediaMetaCache.set(cacheKey, entry);
+
+      // Background pre-warm head (2 MB) + tail Cues/moov (3 MB) on persistent runtimes for instant 4K seek
+      if (!process.env.VERCEL && entry.isVideo && entry.totalBytes > 4 * 1024 * 1024 && entry.location && entry.dcId !== undefined && entry.docIdStr) {
+        this.warmMediaEdgesBackground(messageId, chatOverride, {
+          totalBytes: entry.totalBytes,
+          dcId: entry.dcId,
+          docIdStr: entry.docIdStr,
+          location: entry.location,
+        });
+      }
+
       return entry;
     });
+  }
+
+  private warmMediaEdgesBackground(
+    messageId: number,
+    chatOverride: string | undefined,
+    meta: {
+      totalBytes: number;
+      dcId: number;
+      docIdStr: string;
+      location: Api.InputDocumentFileLocation;
+    },
+  ): void {
+    if (this.warmedEdgeDocIds.has(meta.docIdStr)) return;
+    if (this.warmedEdgeDocIds.size > 100) this.warmedEdgeDocIds.clear();
+    this.warmedEdgeDocIds.add(meta.docIdStr);
+
+    const blockSize = DirectTelegramStorage.STREAM_BLOCK_SIZE;
+    const totalBlocks = Math.max(1, Math.ceil(meta.totalBytes / blockSize));
+    const edgeIndices = new Set<number>();
+    for (let i = 0; i < Math.min(4, totalBlocks); i += 1) edgeIndices.add(i);
+    for (let i = Math.max(0, totalBlocks - 6); i < totalBlocks; i += 1) edgeIndices.add(i);
+
+    void this.withReconnectRetry(async (client) => {
+      await Promise.all(
+        Array.from(edgeIndices).map((idx) =>
+          this.fetchAlignedTelegramBlock(client, messageId, chatOverride, { ...meta }, idx).catch(() => undefined),
+        ),
+      );
+    }).catch(() => undefined);
   }
 
   private async fetchAlignedTelegramBlock(
@@ -1837,8 +1878,8 @@ class DirectTelegramStorage {
       const totalBlocks = Math.max(1, Math.ceil(meta.totalBytes / blockSize));
       const firstBlock = Math.floor(safeStart / blockSize);
       const lastBlock = Math.floor(safeEnd / blockSize);
-      const PREFETCH_WINDOW = 4; // 4 parallel 512 KB requests (2 MB ahead in flight)
-      const PREFETCH_TAIL_BONUS = 2; // Keep +1 MB ready beyond slice end for instant next HTTP Range
+      const PREFETCH_WINDOW = process.env.VERCEL ? 6 : 10; // Parallel 512 KB pipelined RPCs (5 MB in flight on Node/Docker)
+      const PREFETCH_TAIL_BONUS = process.env.VERCEL ? 8 : 14; // +7 MB lookahead ready in LRU cache beyond slice end for zero-stall next Range
 
       return this.withReconnectRetry(async (client) => {
         const activeMeta = {

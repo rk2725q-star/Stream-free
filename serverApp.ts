@@ -4290,6 +4290,8 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
     const msgId = Number(rawId);
     const wantsDownload = req.query.download === '1';
+    req.socket?.setNoDelay?.(true);
+    res.socket?.setNoDelay?.(true);
 
     try {
       const meta = await telegramStorage.inspectMediaById(msgId);
@@ -6130,7 +6132,9 @@ export async function createStreamVaultApp(): Promise<Express> {
           : null;
       const HEADER_PATCH_LIMIT = 65536;
       const forwardHeaders: Record<string, string> = {};
-      const MAX_PROXY_CHUNK_BYTES = process.env.VERCEL ? 4 * 1024 * 1024 : 12 * 1024 * 1024;
+      const MAX_PROXY_CHUNK_BYTES = process.env.VERCEL ? 4 * 1024 * 1024 : 64 * 1024 * 1024;
+      req.socket?.setNoDelay?.(true);
+      res.socket?.setNoDelay?.(true);
       let reqStart = 0;
       let reqEnd: number | null = null;
       const hasClientRange = typeof req.headers.range === 'string';
@@ -6886,6 +6890,8 @@ export async function createStreamVaultApp(): Promise<Express> {
 
     const wantsDownload = req.query.download === '1' || req.query.dl === '1';
     const trackParam = parseTrackQueryParam(req);
+    req.socket?.setNoDelay?.(true);
+    res.socket?.setNoDelay?.(true);
     const safeName = path.basename(link.fileName || `streamvault_${link.code}.bin`).replace(/["\r\n]/g, '_');
 
     res.setHeader('Accept-Ranges', 'bytes');
@@ -7310,8 +7316,8 @@ export async function createStreamVaultApp(): Promise<Express> {
       [
         '#EXTM3U',
         `#EXTINF:-1,${link.fileName}`,
-        '#EXTVLCOPT:network-caching=12000',
-        '#EXTVLCOPT:file-caching=10000',
+        '#EXTVLCOPT:network-caching=20000',
+        '#EXTVLCOPT:file-caching=15000',
         '#EXTVLCOPT:http-reconnect=true',
         '#EXTVLCOPT:http-continuous=true',
         streamUrl,

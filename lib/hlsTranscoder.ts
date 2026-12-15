@@ -270,9 +270,9 @@ export async function probeMediaUrl(inputUrl: string, cacheKey?: string): Promis
       '-show_format',
       '-show_streams',
       '-analyzeduration',
-      '10000000',
+      '2500000',
       '-probesize',
-      '10000000',
+      '3000000',
       inputUrl,
     ],
     { timeout: 25_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
@@ -466,13 +466,30 @@ export class HlsTranscodeManager {
       '-loglevel',
       'warning',
       '-y',
+      '-threads',
+      '0',
       '-fflags',
       '+genpts+discardcorrupt',
       '-analyzeduration',
-      '10000000',
+      '1500000',
       '-probesize',
-      '10000000',
+      '2500000',
     ];
+
+    if (/^https?:\/\//i.test(opts.inputUrl)) {
+      args.push(
+        '-seekable',
+        '1',
+        '-reconnect',
+        '1',
+        '-reconnect_streamed',
+        '1',
+        '-reconnect_delay_max',
+        '2',
+        '-rw_timeout',
+        '20000000',
+      );
+    }
 
     if (seekSec > 0) {
       args.push('-ss', String(seekSec));
@@ -541,11 +558,11 @@ export class HlsTranscodeManager {
       '-avoid_negative_ts',
       'make_zero',
       '-max_muxing_queue_size',
-      '4096',
+      '8192',
       '-f',
       'hls',
       '-hls_time',
-      '4',
+      '2',
       '-hls_list_size',
       '0',
       '-hls_playlist_type',

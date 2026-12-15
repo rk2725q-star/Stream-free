@@ -212,6 +212,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [serverTrackOverride, setServerTrackOverride] = useState<number | null>(null);
   const [hlsAvailable, setHlsAvailable] = useState<boolean | null>(null);
   const [forceH264Fallback, setForceH264Fallback] = useState(false);
+  const [hlsSeekOffset, setHlsSeekOffset] = useState(0);
+  const [hlsTotalDuration, setHlsTotalDuration] = useState(0);
+  const rawBaseProbeRef = useRef<StreamProbeResult | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -449,7 +452,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   }, [isExpanded]);
 
   const upgradeProbeIfNeeded = useCallback(
-    async (baseProbe: StreamProbeResult, forceH264 = forceH264Fallback): Promise<StreamProbeResult> => {
+    async (baseProbe: StreamProbeResult, forceH264 = forceH264Fallback, seekSec = 0): Promise<StreamProbeResult> => {
+      rawBaseProbeRef.current = baseProbe;
       if (baseProbe.kind !== 'video') return baseProbe;
 
       try {
@@ -465,6 +469,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           contentId: content.id,
           smart: '1',
           hevc: hevcSupported,
+          seek: String(Math.max(0, Math.floor(seekSec))),
         });
         if (episode?.id) qs.set('ep', episode.id);
         const hlsRes = await fetch(`/api/hls/start?${qs.toString()}`, { cache: 'no-store' });
@@ -473,7 +478,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           available?: boolean;
           needsTransmux?: boolean;
           masterUrl?: string;
+          seekSec?: number;
           probe?: {
+            durationSec?: number;
             audioTracks?: Array<{
               audioPos: number;
               language: string;
@@ -493,6 +500,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           hlsData.needsTransmux !== false &&
           hlsData.masterUrl
         ) {
+          setHlsSeekOffset(hlsData.seekSec || 0);
+          if (hlsData.probe?.durationSec && hlsData.probe.durationSec > 0) {
+            setHlsTotalDuration(hlsData.probe.durationSec);
+          }
           const mappedTracks = hlsData.probe?.audioTracks?.map((a, idx) => ({
             trackNumber: typeof a.audioPos === 'number' ? a.audioPos : idx,
             language: a.language || 'und',
@@ -511,6 +522,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       } catch {
         // Ignore and keep original direct/proxy probe
       }
+      setHlsSeekOffset(0);
       return baseProbe;
     },
     [content.id, episode?.id, forceH264Fallback],
@@ -560,6 +572,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setCurrentTime(0);
     setBufferedEnd(0);
     setDuration(0);
+    setHlsSeekOffset(0);
+    setHlsTotalDuration(0);
 
     const runProbe = async () => {
       try {
@@ -930,13 +944,53 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
   };
 
+  const isFfmpegHlsSession = Boolean(
+    probe?.kind === 'hls' && 'directUrl' in probe && probe.directUrl && /\/api\/hls\//i.test(probe.directUrl),
+  );
+  const displayDuration = isFfmpegHlsSession ? hlsTotalDuration || hlsSeekOffset + duration : duration;
+  const displayCurrentTime = isFfmpegHlsSession ? hlsSeekOffset + currentTime : currentTime;
+  const displayBufferedEnd = isFfmpegHlsSession ? hlsSeekOffset + bufferedEnd : bufferedEnd;
+
+  const jumpToTime = useCallback(
+    (targetGlobalSec: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+      const upper = displayDuration > 0 ? Math.max(0, displayDuration - 1) : targetGlobalSec;
+      const clamped = Math.max(0, Math.min(upper, targetGlobalSec));
+
+      if (isFfmpegHlsSession && rawBaseProbeRef.current) {
+        const targetLocal = clamped - hlsSeekOffset;
+        const horizonLocal = Math.max(
+          bufferedEnd,
+          video.duration && Number.isFinite(video.duration) ? video.duration : 0,
+        );
+        if (targetLocal >= 0 && targetLocal <= horizonLocal + 2) {
+          video.currentTime = targetLocal;
+          setCurrentTime(targetLocal);
+        } else {
+          setBuffering(true);
+          void upgradeProbeIfNeeded(rawBaseProbeRef.current, forceH264Fallback, Math.floor(clamped)).then(
+            (jumped) => {
+              setProbe(jumped);
+              setUseProxySource(false);
+            },
+          );
+        }
+        return;
+      }
+
+      video.currentTime = clamped;
+      setCurrentTime(clamped);
+    },
+    [bufferedEnd, displayDuration, forceH264Fallback, hlsSeekOffset, isFfmpegHlsSession, upgradeProbeIfNeeded],
+  );
+
   const seekBy = useCallback(
     (delta: number, showRipple = false) => {
       const video = videoRef.current;
       if (!video) return;
-      const next = Math.max(0, Math.min(video.duration || 0, video.currentTime + delta));
-      video.currentTime = next;
-      setCurrentTime(next);
+      const baseNow = isFfmpegHlsSession ? hlsSeekOffset + video.currentTime : video.currentTime;
+      jumpToTime(baseNow + delta);
       if (showRipple) {
         const side: 'left' | 'right' = delta < 0 ? 'left' : 'right';
         setSeekHud((prev) => ({
@@ -951,7 +1005,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       }
       revealControls();
     },
-    [revealControls],
+    [hlsSeekOffset, isFfmpegHlsSession, jumpToTime, revealControls],
   );
 
   const toggleMute = useCallback(() => {
@@ -1189,10 +1243,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     const ratio = needsCssRotateLandscape
       ? Math.max(0, Math.min(1, (clientY - rect.top) / (rect.height || 1)))
       : Math.max(0, Math.min(1, (clientX - rect.left) / (rect.width || 1)));
-    const next = ratio * (duration || 0);
+    const next = ratio * (displayDuration || 0);
     setHoverRatio(ratio);
-    video.currentTime = next;
-    setCurrentTime(next);
+    jumpToTime(next);
   };
 
   // Surface tap / double-tap / vertical swipe gesture handling
@@ -1349,8 +1402,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         ? 'object-cover scale-[1.14]'
         : 'object-contain';
 
-  const playedPct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
-  const bufferedPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / duration) * 100)) : 0;
+  const playedPct = displayDuration > 0 ? Math.min(100, Math.max(0, (displayCurrentTime / displayDuration) * 100)) : 0;
+  const bufferedPct = displayDuration > 0 ? Math.min(100, Math.max(0, (displayBufferedEnd / displayDuration) * 100)) : 0;
   const activeQualityLabel =
     selectedQuality === -1
       ? 'Auto'
@@ -2038,17 +2091,17 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
             role="slider"
             aria-label="Seek timeline"
             aria-valuemin={0}
-            aria-valuemax={Math.floor(duration || 100)}
-            aria-valuenow={Math.floor(currentTime)}
+            aria-valuemax={Math.floor(displayDuration || 100)}
+            aria-valuenow={Math.floor(displayCurrentTime)}
             tabIndex={0}
             className="relative h-6 flex items-center cursor-pointer touch-none group/bar"
           >
-            {hoverRatio !== null && duration > 0 && (
+            {hoverRatio !== null && displayDuration > 0 && (
               <div
                 className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-[11px] font-mono-tabular text-white shadow-lg"
                 style={{ left: `${hoverRatio * 100}%` }}
               >
-                {formatTimecode(hoverRatio * duration)}
+                {formatTimecode(hoverRatio * displayDuration)}
               </div>
             )}
             <div className="relative w-full h-1 group-hover/bar:h-1.5 transition-all rounded-full bg-white/25 overflow-hidden">
@@ -2100,7 +2153,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               </div>
 
               <span className="ml-1 text-xs text-zinc-200 font-mono-tabular whitespace-nowrap">
-                {formatTimecode(currentTime)} <span className="text-zinc-500">/</span> {formatTimecode(duration)}
+                {formatTimecode(displayCurrentTime)} <span className="text-zinc-500">/</span> {formatTimecode(displayDuration)}
               </span>
             </div>
 
