@@ -1,8 +1,25 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import QRCode from 'qrcode';
 import { Api, TelegramClient, client as tgClient, errors as tgErrors, helpers, password as tgPassword, sessions as tgSessions } from 'telegram';
 import type { StringSession } from 'telegram/sessions/index.js';
+import {
+  decryptVaultPayload,
+  encryptVaultPayload,
+  obfuscateKvKey,
+} from './vaultCrypto.js';
+
+const PRIVATE_VAULT_KEYS = new Set([
+  'streamvault_users',
+  'streamvault_admin_config',
+  'streamvault_transcoder_config',
+  'streamvault_torrent_engine',
+]);
+
+function isPrivateVaultKey(key: string): boolean {
+  return PRIVATE_VAULT_KEYS.has(key);
+}
 
 function normalizePhoneNumber(raw: string): string {
   const cleaned = raw.replace(/[\s\-().]+/g, '').trim();
@@ -308,10 +325,37 @@ class DirectTelegramStorage {
     return { buffer: Buffer.from(arr), filePath: fileInfo.file_path };
   }
 
+  private getBotVaultBackupPath(): string {
+    return path.join(os.tmpdir(), '.sv_bot_vault_backup.json');
+  }
+
+  private readBotVaultBackup(): Record<string, unknown> | null {
+    try {
+      const p = this.getBotVaultBackupPath();
+      if (!fs.existsSync(p)) return null;
+      const parsed = decryptVaultPayload<unknown>(JSON.parse(fs.readFileSync(p, 'utf8')));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore corrupt backup
+    }
+    return null;
+  }
+
+  private writeBotVaultBackup(vault: Record<string, unknown>): void {
+    try {
+      fs.writeFileSync(this.getBotVaultBackupPath(), JSON.stringify(encryptVaultPayload(vault)), 'utf8');
+    } catch {
+      // Non-fatal
+    }
+  }
+
   private async botLoadVault(): Promise<{
     vault: Record<string, unknown>;
     pinnedMsgId: number | null;
     pinnedCaption: string;
+    pinnedForeign: boolean;
   }> {
     const chatId = this.targetChat.trim();
     const chat = await this.botApiRequest<{
@@ -326,48 +370,86 @@ class DirectTelegramStorage {
 
     const pinned = chat.pinned_message;
     if (!pinned?.document?.file_id) {
-      return { vault: {}, pinnedMsgId: null, pinnedCaption: '' };
+      const backup = this.readBotVaultBackup();
+      return {
+        vault: backup ?? {},
+        pinnedMsgId: null,
+        pinnedCaption: '',
+        pinnedForeign: Boolean(pinned && backup),
+      };
     }
 
     const caption = (pinned.caption || '').trim();
-    const { buffer } = await this.botDownloadByFileId(pinned.document.file_id);
-    const parsed = JSON.parse(buffer.toString('utf8')) as unknown;
-
-    if (caption === 'SV_VAULT_V1' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (caption !== 'SV_VAULT_V1' && !caption.startsWith('SV_KV:')) {
+      // Another message (e.g. a movie post) was pinned by the channel owner; do NOT treat as empty vault!
+      const backup = this.readBotVaultBackup();
       return {
-        vault: parsed as Record<string, unknown>,
+        vault: backup ?? {},
         pinnedMsgId: pinned.message_id,
         pinnedCaption: caption,
+        pinnedForeign: true,
+      };
+    }
+
+    const { buffer } = await this.botDownloadByFileId(pinned.document.file_id);
+    const parsedRaw = JSON.parse(buffer.toString('utf8')) as unknown;
+    const parsed = decryptVaultPayload<unknown>(parsedRaw);
+
+    if (caption === 'SV_VAULT_V1' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const vaultObj = parsed as Record<string, unknown>;
+      this.writeBotVaultBackup(vaultObj);
+      return {
+        vault: vaultObj,
+        pinnedMsgId: pinned.message_id,
+        pinnedCaption: caption,
+        pinnedForeign: false,
       };
     }
 
     if (caption.startsWith('SV_KV:')) {
       const legacyKey = caption.slice('SV_KV:'.length).trim();
+      const vaultObj = legacyKey ? { [legacyKey]: parsed } : {};
+      if (legacyKey) this.writeBotVaultBackup(vaultObj);
       return {
-        vault: legacyKey ? { [legacyKey]: parsed } : {},
+        vault: vaultObj,
         pinnedMsgId: pinned.message_id,
         pinnedCaption: caption,
+        pinnedForeign: false,
       };
     }
 
-    return { vault: {}, pinnedMsgId: pinned.message_id, pinnedCaption: caption };
+    return { vault: {}, pinnedMsgId: pinned.message_id, pinnedCaption: caption, pinnedForeign: false };
   }
 
   private async botKvGet<T>(key: string): Promise<{ found: boolean; data: T | null }> {
     const { vault } = await this.botLoadVault();
+    const secField = `_sec_${obfuscateKvKey(key)}`;
+    if (Object.prototype.hasOwnProperty.call(vault, secField)) {
+      return { found: true, data: decryptVaultPayload<T>(vault[secField]) };
+    }
     if (Object.prototype.hasOwnProperty.call(vault, key)) {
-      return { found: true, data: vault[key] as T };
+      return { found: true, data: decryptVaultPayload<T>(vault[key]) };
     }
     return { found: false, data: null };
   }
 
   private async botKvPut(key: string, data: unknown): Promise<{ messageId: number; bytes: number }> {
     return this.runWithKeyLock('__bot_vault__', async () => {
-      const { vault, pinnedMsgId, pinnedCaption } = await this.botLoadVault();
-      const nextVault: Record<string, unknown> = {
-        ...vault,
-        [key]: data,
-      };
+      const { vault, pinnedMsgId, pinnedCaption, pinnedForeign } = await this.botLoadVault();
+      if (pinnedForeign && Object.keys(vault).length === 0) {
+        throw new Error(
+          'Channel pinned message was changed to a non-vault post and no local backup exists — refusing to overwrite channel vault.',
+        );
+      }
+      const nextVault: Record<string, unknown> = { ...vault };
+      if (isPrivateVaultKey(key)) {
+        const secField = `_sec_${obfuscateKvKey(key)}`;
+        nextVault[secField] = encryptVaultPayload(data);
+        delete nextVault[key]; // Remove legacy plaintext copy
+      } else {
+        nextVault[key] = data;
+      }
+      this.writeBotVaultBackup(nextVault);
       const jsonBuf = Buffer.from(JSON.stringify(nextVault), 'utf8');
       const formData = new FormData();
       formData.append('chat_id', this.targetChat.trim());
@@ -1162,6 +1244,55 @@ class DirectTelegramStorage {
     return this.getTargetChat();
   }
 
+  private async findLatestKvMessage(
+    client: TelegramClient,
+    peer: string | Api.TypeInputPeer,
+    markers: string[],
+  ): Promise<Api.Message | null> {
+    const markerSet = new Set(markers);
+    const matches: Api.Message[] = [];
+
+    const recent = await client.getMessages(peer, { limit: 100 });
+    for (const m of recent) {
+      if (m instanceof Api.Message && m.document && markerSet.has((m.message || '').trim())) {
+        matches.push(m);
+      }
+    }
+
+    if (matches.length === 0) {
+      for (const marker of markers) {
+        const searched = await client.getMessages(peer, { search: marker, limit: 25 }).catch(() => []);
+        for (const m of searched) {
+          if (m instanceof Api.Message && m.document && (m.message || '').trim() === marker) {
+            matches.push(m);
+          }
+        }
+      }
+    }
+
+    // Paginate deeper into channel history (up to ~600 msgs) so high movie volume never hides catalog JSON
+    if (matches.length === 0 && recent.length >= 100) {
+      let offsetId = recent[recent.length - 1]?.id || 0;
+      for (let page = 0; page < 5 && offsetId > 0; page += 1) {
+        const older = await client.getMessages(peer, { limit: 100, offsetId }).catch(() => []);
+        if (!older.length) break;
+        for (const m of older) {
+          if (m instanceof Api.Message && m.document && markerSet.has((m.message || '').trim())) {
+            matches.push(m);
+          }
+        }
+        if (matches.length > 0) break;
+        const nextOffset = older[older.length - 1]?.id || 0;
+        if (!nextOffset || nextOffset >= offsetId) break;
+        offsetId = nextOffset;
+      }
+    }
+
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => b.id - a.id);
+    return matches[0];
+  }
+
   public async kvGet<T>(key: string): Promise<{ found: boolean; data: T | null }> {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(key)) {
       throw new Error('Invalid KV key.');
@@ -1171,39 +1302,34 @@ class DirectTelegramStorage {
     }
     return this.runWithKeyLock(key, async () => {
       return this.withReconnectRetry(async (client) => {
-        const target = await this.resolveTarget(client);
-        const marker = `SV_KV:${key}`;
+        const isPriv = isPrivateVaultKey(key);
+        const secMarker = `SV_SEC:${obfuscateKvKey(key)}`;
+        const legacyMarker = `SV_KV:${key}`;
+        const markers = isPriv ? [secMarker, legacyMarker] : [legacyMarker];
 
-        // Always read live channel history first (real-time ordered by message id, zero search-index lag)
-        const recent = await client.getMessages(target, { limit: 100 });
-        let candidates = recent.filter(
-          (m): m is Api.Message =>
-            m instanceof Api.Message && Boolean(m.document) && (m.message || '').trim() === marker,
-        );
-
-        if (candidates.length === 0) {
-          const searched = await client.getMessages(target, { search: marker, limit: 25 });
-          candidates = searched.filter(
-            (m): m is Api.Message =>
-              m instanceof Api.Message && Boolean(m.document) && (m.message || '').trim() === marker,
-          );
+        let foundMsg: Api.Message | null = null;
+        if (isPriv) {
+          const userVaultChat = (process.env.USER_VAULT_CHANNEL_ID || '').trim() || 'me';
+          const privPeer = userVaultChat === 'me' ? 'me' : await this.resolveTarget(client, userVaultChat);
+          foundMsg = await this.findLatestKvMessage(client, privPeer, markers);
         }
 
-        if (candidates.length === 0) {
+        if (!foundMsg) {
+          const target = await this.resolveTarget(client);
+          foundMsg = await this.findLatestKvMessage(client, target, markers);
+        }
+
+        if (!foundMsg) {
           return { found: false, data: null };
         }
-
-        // Strictly pick highest message ID (newest write)
-        candidates.sort((a, b) => b.id - a.id);
-        const foundMsg = candidates[0];
 
         const downloaded = await client.downloadMedia(foundMsg, {});
         if (!Buffer.isBuffer(downloaded)) {
           return { found: false, data: null };
         }
 
-        const parsed = JSON.parse(downloaded.toString('utf8')) as T;
-        return { found: true, data: parsed };
+        const parsedRaw = JSON.parse(downloaded.toString('utf8')) as unknown;
+        return { found: true, data: decryptVaultPayload<T>(parsedRaw) };
       });
     });
   }
@@ -1217,12 +1343,20 @@ class DirectTelegramStorage {
     }
     return this.runWithKeyLock(key, async () => {
       return this.withReconnectRetry(async (client) => {
-        const target = await this.resolveTarget(client);
-        const marker = `SV_KV:${key}`;
-        const jsonBuf = Buffer.from(JSON.stringify(data), 'utf8');
-        const fileName = `sv_kv_${key}.json`;
+        const isPriv = isPrivateVaultKey(key);
+        const privChat = (process.env.USER_VAULT_CHANNEL_ID || '').trim() || 'me';
+        const peer = isPriv
+          ? privChat === 'me'
+            ? 'me'
+            : await this.resolveTarget(client, privChat)
+          : await this.resolveTarget(client);
 
-        const sent = await client.sendFile(target, {
+        const marker = isPriv ? `SV_SEC:${obfuscateKvKey(key)}` : `SV_KV:${key}`;
+        const fileName = isPriv ? `sv_sec_${obfuscateKvKey(key)}.bin` : `sv_kv_${key}.json`;
+        const payloadToStore = isPriv ? encryptVaultPayload(data) : data;
+        const jsonBuf = Buffer.from(JSON.stringify(payloadToStore), 'utf8');
+
+        const sent = await client.sendFile(peer, {
           file: new CustomFile(fileName, jsonBuf.length, '', jsonBuf),
           caption: marker,
           forceDocument: true,
@@ -1230,22 +1364,36 @@ class DirectTelegramStorage {
         });
 
         try {
-          const recent = await client.getMessages(target, { limit: 80 });
-          const older = await client.getMessages(target, { search: marker, limit: 25 }).catch(() => []);
-          const staleSet = new Set<number>();
-          for (const m of [...recent, ...older]) {
-            if (
+          const recent = await client.getMessages(peer, { limit: 80 });
+          const older = await client.getMessages(peer, { search: marker, limit: 25 }).catch(() => []);
+          const existingList = [...recent, ...older].filter(
+            (m): m is Api.Message =>
               m instanceof Api.Message &&
               m.id < sent.id &&
               Boolean(m.document) &&
-              (m.message || '').trim() === marker
-            ) {
-              staleSet.add(m.id);
-            }
+              (m.message || '').trim() === marker,
+          );
+          existingList.sort((a, b) => b.id - a.id);
+          // Keep the previous 1 backup snapshot (msg #0 below sent.id) and prune only older snapshots
+          const toPrune = Array.from(new Set(existingList.slice(1).map((m) => m.id)));
+          if (toPrune.length > 0) {
+            await client.deleteMessages(peer, toPrune, { revoke: true });
           }
-          const staleIds = Array.from(staleSet);
-          if (staleIds.length > 0) {
-            await client.deleteMessages(target, staleIds, { revoke: true });
+
+          // For private encrypted keys, also delete any legacy unencrypted copies from the main channel
+          if (isPriv) {
+            const channelTarget = await this.resolveTarget(client);
+            const legacyMarker = `SV_KV:${key}`;
+            const legacyMsgs = await client.getMessages(channelTarget, { search: legacyMarker, limit: 25 }).catch(() => []);
+            const legacyIds = legacyMsgs
+              .filter(
+                (m): m is Api.Message =>
+                  m instanceof Api.Message && Boolean(m.document) && (m.message || '').trim() === legacyMarker,
+              )
+              .map((m) => m.id);
+            if (legacyIds.length > 0) {
+              await client.deleteMessages(channelTarget, legacyIds, { revoke: true }).catch(() => undefined);
+            }
           }
         } catch {
           // Non-fatal cleanup; kvGet always sorts by highest msg.id
@@ -1253,6 +1401,70 @@ class DirectTelegramStorage {
 
         return { messageId: sent.id, bytes: jsonBuf.length };
       });
+    });
+  }
+
+  /**
+   * Scans the Telegram storage channel directly for uploaded video files (and any archived
+   * SV_KV:streamvault_catalog snapshot) so missing catalog entries can be restored.
+   */
+  public async scanChannelVideosForRecovery(limit = 500): Promise<
+    Array<{
+      messageId: number;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      dateMs: number;
+      streamUrl: string;
+      caption: string;
+    }>
+  > {
+    if (!(this.sessionString && this.hasApiCredentials())) {
+      return [];
+    }
+    return this.withReconnectRetry(async (client) => {
+      const target = await this.resolveTarget(client);
+      const out: Array<{
+        messageId: number;
+        fileName: string;
+        mimeType: string;
+        sizeBytes: number;
+        dateMs: number;
+        streamUrl: string;
+        caption: string;
+      }> = [];
+      let offsetId = 0;
+      const pageLimit = Math.min(100, limit);
+      for (let fetched = 0; fetched < limit; ) {
+        const batch = await client.getMessages(target, {
+          limit: pageLimit,
+          ...(offsetId > 0 ? { offsetId } : {}),
+        });
+        if (!batch.length) break;
+        fetched += batch.length;
+        for (const m of batch) {
+          if (!(m instanceof Api.Message) || !m.document) continue;
+          const cap = (m.message || '').trim();
+          if (cap.startsWith('SV_KV:') || cap.startsWith('SV_SEC:') || cap.startsWith('SV_THUMB:')) {
+            continue;
+          }
+          const info = this.extractDocInfo(m);
+          if (!info || (!info.isVideo && info.totalBytes < 5 * 1024 * 1024)) continue;
+          out.push({
+            messageId: m.id,
+            fileName: info.fileName,
+            mimeType: info.mimeType,
+            sizeBytes: info.totalBytes,
+            dateMs: (m.date || Math.floor(Date.now() / 1000)) * 1000,
+            streamUrl: `/api/tg/stream/${m.id}`,
+            caption: cap,
+          });
+        }
+        const tailId = batch[batch.length - 1]?.id || 0;
+        if (!tailId || tailId === offsetId || batch.length < pageLimit) break;
+        offsetId = tailId;
+      }
+      return out;
     });
   }
 

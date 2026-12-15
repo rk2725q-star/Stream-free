@@ -1682,6 +1682,41 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 >
                   {tgSyncing ? 'Syncing...' : 'Sync Now'}
                 </button>
+                <button
+                  type="button"
+                  disabled={tgSyncing}
+                  onClick={async () => {
+                    setTgSyncing(true);
+                    try {
+                      const res = await fetch('/api/admin/tg/recover', {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: getAdminRequestHeaders(),
+                      });
+                      const data = (await res.json()) as {
+                        ok?: boolean;
+                        recoveredCount?: number;
+                        scannedVideos?: number;
+                        totalCatalog?: number;
+                        error?: string;
+                      };
+                      if (!res.ok || !data.ok) {
+                        throw new Error(data.error || 'Recovery failed');
+                      }
+                      await refreshAdminStats();
+                      toast.success(
+                        `Recovered ${data.recoveredCount ?? 0} video(s) from ${data.scannedVideos ?? 0} Telegram channel post(s) (Catalog: ${data.totalCatalog ?? 0})!`,
+                      );
+                    } catch (err) {
+                      toast.error(err instanceof Error ? err.message : 'Unable to recover channel videos');
+                    } finally {
+                      setTgSyncing(false);
+                    }
+                  }}
+                  className="min-h-9 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  Recover Channel Videos
+                </button>
               </div>
             </div>
           </div>

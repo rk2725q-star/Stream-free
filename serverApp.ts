@@ -9,6 +9,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { telegramStorage } from './lib/telegramStorage.js';
 import { getMediaBinaries, hlsTranscoder, probeMediaUrl } from './lib/hlsTranscoder.js';
+import { decryptVaultPayload, encryptVaultPayload } from './lib/vaultCrypto.js';
 import {
   QUALITY_RANK,
   fetchAutoMetadata,
@@ -74,7 +75,10 @@ function deriveSigningKey(): string {
   const explicit = (process.env.SESSION_SECRET || '').trim();
   if (explicit) return explicit;
   const seed = [
+    process.env.ENCRYPTION_KEY || '',
     process.env.ADMIN_SECRET || '',
+    process.env.TELEGRAM_BOT_TOKEN || '',
+    process.env.STORAGE_CHANNEL_ID || '',
     process.env.TELEGRAM_API_ID || '',
     process.env.TELEGRAM_API_HASH || '',
     process.env.TELEGRAM_SESSION_STRING || '',
@@ -88,7 +92,19 @@ function deriveSigningKey(): string {
       .update(seed)
       .digest('hex');
   }
-  return crypto.randomBytes(32).toString('hex');
+  const keyFile = path.resolve(process.cwd(), 'data', '.signing-key');
+  try {
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) return hex;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+    fs.writeFileSync(keyFile, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
 }
 
 // Deterministic across serverless instances when env credentials are configured
@@ -239,10 +255,19 @@ function clearAdminSessionCookie(req: Request, res: Response): void {
   });
 }
 
-function createSignedUserToken(uid: string): string {
+interface SignedUserClaims {
+  uid: string;
+  name?: string;
+  email?: string;
+  role?: 'user' | 'admin';
+}
+
+function createSignedUserToken(uid: string, meta?: { name?: string; email?: string; role?: 'user' | 'admin' }): string {
+  const encMeta = meta ? encryptVaultPayload(meta) : undefined;
   const payload = JSON.stringify({
     role: 'user',
     uid,
+    ...(encMeta ? { sec: encMeta } : {}),
     exp: Date.now() + USER_SESSION_TTL_MS,
     nonce: crypto.randomBytes(10).toString('hex'),
   });
@@ -251,7 +276,7 @@ function createSignedUserToken(uid: string): string {
   return `${payloadB64}.${sig}`;
 }
 
-function decodeSignedUserToken(token: string | undefined): { uid: string } | null {
+function decodeSignedUserToken(token: string | undefined): SignedUserClaims | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -265,6 +290,7 @@ function decodeSignedUserToken(token: string | undefined): { uid: string } | nul
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
       role?: string;
       uid?: string;
+      sec?: unknown;
       exp?: number;
     };
     if (
@@ -273,7 +299,15 @@ function decodeSignedUserToken(token: string | undefined): { uid: string } | nul
       typeof parsed.exp === 'number' &&
       parsed.exp > Date.now()
     ) {
-      return { uid: parsed.uid };
+      let meta: { name?: string; email?: string; role?: 'user' | 'admin' } = {};
+      if (parsed.sec) {
+        try {
+          meta = decryptVaultPayload<{ name?: string; email?: string; role?: 'user' | 'admin' }>(parsed.sec) || {};
+        } catch {
+          meta = {};
+        }
+      }
+      return { uid: parsed.uid, ...meta };
     }
     return null;
   } catch {
@@ -1809,7 +1843,7 @@ class UserStore {
     try {
       if (!fs.existsSync(this.dataFile)) return;
       const raw = fs.readFileSync(this.dataFile, 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
+      const parsed = decryptVaultPayload<unknown>(JSON.parse(raw));
       if (Array.isArray(parsed)) {
         this.users = parsed as StoredUserRecord[];
       }
@@ -1821,11 +1855,36 @@ class UserStore {
   private flushNow(): void {
     try {
       const tmp = `${this.dataFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.users), 'utf8');
+      const encrypted = encryptVaultPayload(this.users);
+      fs.writeFileSync(tmp, JSON.stringify(encrypted), 'utf8');
       fs.renameSync(tmp, this.dataFile);
     } catch {
       // Non-fatal
     }
+  }
+
+  public restoreFromSessionClaims(claims: SignedUserClaims): StoredUserRecord | null {
+    const existing = this.findByUid(claims.uid);
+    if (existing) return existing;
+    if (!claims.email) return null;
+    const now = Date.now();
+    const ephemeral: StoredUserRecord = {
+      uid: claims.uid,
+      name: claims.name || claims.email.split('@')[0],
+      email: claims.email,
+      passwordSalt: '',
+      passwordHash: '',
+      photoUrl: '',
+      role: claims.role || 'user',
+      watchlist: [],
+      storageItemIds: [],
+      fileSystem: { folders: [], files: [] },
+      watchHistory: [],
+      createdAtMs: now,
+      updatedAtMs: 0,
+    };
+    this.users.push(ephemeral);
+    return ephemeral;
   }
 
   public async ensureFresh(maxAgeMs = process.env.VERCEL ? 1500 : 8000): Promise<void> {
@@ -2117,12 +2176,19 @@ export async function createStreamVaultApp(): Promise<Express> {
     fileName: string;
     mimeType: string;
     sizeBytes: number;
-    sourceKind: 'upload' | 'url_mirror' | 'tg_post' | 'tg_bot' | 'tg_vault';
+    sourceKind: 'upload' | 'url_mirror' | 'tg_post' | 'tg_bot' | 'tg_vault' | 'torrent';
     tgChatId?: string;
     tgMessageId?: number;
     tgFileId?: string;
     localFileName?: string;
     originalSource?: string;
+    torrentStreamUrl?: string;
+    torrentDownloadUrl?: string;
+    sourceMagnet?: string;
+    torrentInfoHash?: string;
+    torrentFileIdx?: number;
+    torrentStatus?: 'ready' | 'downloading' | 'unconfigured';
+    torrentProgress?: number;
     downloadsCount: number;
     createdByUid?: string;
     createdAtMs: number;
@@ -2209,6 +2275,13 @@ export async function createStreamVaultApp(): Promise<Express> {
       ...(input.tgFileId ? { tgFileId: input.tgFileId } : {}),
       ...(input.localFileName ? { localFileName: input.localFileName } : {}),
       ...(input.originalSource ? { originalSource: input.originalSource } : {}),
+      ...(input.torrentStreamUrl ? { torrentStreamUrl: input.torrentStreamUrl } : {}),
+      ...(input.torrentDownloadUrl ? { torrentDownloadUrl: input.torrentDownloadUrl } : {}),
+      ...(input.sourceMagnet ? { sourceMagnet: input.sourceMagnet } : {}),
+      ...(input.torrentInfoHash ? { torrentInfoHash: input.torrentInfoHash } : {}),
+      ...(typeof input.torrentFileIdx === 'number' ? { torrentFileIdx: input.torrentFileIdx } : {}),
+      ...(input.torrentStatus ? { torrentStatus: input.torrentStatus } : {}),
+      ...(typeof input.torrentProgress === 'number' ? { torrentProgress: input.torrentProgress } : {}),
       downloadsCount: 0,
       ...(input.createdByUid ? { createdByUid: input.createdByUid } : {}),
       createdAtMs: Date.now(),
@@ -2248,17 +2321,26 @@ export async function createStreamVaultApp(): Promise<Express> {
     const cookies = parseCookies(req.headers.cookie);
     const decoded = decodeSignedUserToken(cookies[USER_COOKIE_NAME]);
     if (!decoded) return null;
-    await userStore.ensureFresh();
-    return userStore.findByUid(decoded.uid);
+    await userStore.ensureFresh().catch(() => undefined);
+    const found = userStore.findByUid(decoded.uid);
+    if (found) return found;
+    return userStore.restoreFromSessionClaims(decoded);
   }
 
   app.get('/api/auth/me', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const user = await getRequestUser(req);
     if (!user) {
       res.json({ user: null, profile: null, watchHistory: [], privateStorageItems: [] });
       return;
     }
-    await catalogStore.ensureFresh();
+    // Slide cookie lifetime cleanly across page refreshes
+    setUserSessionCookie(
+      req,
+      res,
+      createSignedUserToken(user.uid, { name: user.name, email: user.email, role: user.role }),
+    );
+    await catalogStore.ensureFresh().catch(() => undefined);
     res.json({
       ...userStore.sanitizePublic(user),
       privateStorageItems: catalogStore.getPrivateItemsForUser(user.uid),
@@ -2282,7 +2364,11 @@ export async function createStreamVaultApp(): Promise<Express> {
     try {
       const displayName = typeof name === 'string' && name.trim() ? name.trim() : email.split('@')[0];
       const record = await userStore.register(displayName, email, password);
-      const token = createSignedUserToken(record.uid);
+      const token = createSignedUserToken(record.uid, {
+        name: record.name,
+        email: record.email,
+        role: record.role,
+      });
       setUserSessionCookie(req, res, token);
       res.status(201).json(userStore.sanitizePublic(record));
     } catch (err) {
@@ -2296,13 +2382,17 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(400).json({ error: 'Invalid email or password.' });
       return;
     }
-    await userStore.ensureFresh();
+    await userStore.ensureFresh().catch(() => undefined);
     const record = userStore.verifyLogin(email, password);
     if (!record) {
       res.status(401).json({ error: 'Incorrect email or password.' });
       return;
     }
-    const token = createSignedUserToken(record.uid);
+    const token = createSignedUserToken(record.uid, {
+      name: record.name,
+      email: record.email,
+      role: record.role,
+    });
     setUserSessionCookie(req, res, token);
     res.json(userStore.sanitizePublic(record));
   });
@@ -3486,6 +3576,64 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
     res.json({ ok: true, count: catalogStore.getSnapshot().items.length });
+  });
+
+  app.post('/api/admin/tg/recover', verifyCsrfOrigin, requireAdminSession, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      await catalogStore.syncFromTelegram();
+      const scanned = await telegramStorage.scanChannelVideosForRecovery(500);
+      const existing = catalogStore.getSnapshot().items;
+      const knownStreams = new Set<string>();
+      for (const item of existing) {
+        if (item.streamUrl) knownStreams.add(item.streamUrl);
+        for (const season of item.seasons || []) {
+          for (const ep of season.episodes || []) {
+            if (ep.streamUrl) knownStreams.add(ep.streamUrl);
+          }
+        }
+      }
+      let recoveredCount = 0;
+      for (const vid of scanned) {
+        if (knownStreams.has(vid.streamUrl)) continue;
+        const parsedName = extractReleaseDetailsFromName(vid.fileName, vid.sizeBytes);
+        const title = parsedName.title || vid.fileName.replace(/\.[^.]+$/, '');
+        const year = parsedName.year || new Date(vid.dateMs).getFullYear();
+        const quality = parsedName.quality || 'HD';
+        await catalogStore.create(
+          {
+            title,
+            description: `${title} (${year}) — Recovered from Private Telegram Channel`,
+            type: 'movie',
+            genre: ['Drama'],
+            industry: 'Catalog',
+            year,
+            imdb: 7.5,
+            duration: '2h 00m',
+            language: parsedName.language || 'Multi Audio',
+            quality,
+            sizeBytes: vid.sizeBytes,
+            thumbnailUrl: 'https://images.unsplash.com/photo-1536440136628-849c177e76a1?w=800&q=80',
+            streamUrl: vid.streamUrl,
+            featured: false,
+            privateOnly: false,
+          },
+          req.adminEmail || 'admin-recover',
+        );
+        knownStreams.add(vid.streamUrl);
+        recoveredCount += 1;
+      }
+      res.json({
+        ok: true,
+        recoveredCount,
+        scannedVideos: scanned.length,
+        totalCatalog: catalogStore.getSnapshot().items.length,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to recover catalog from Telegram channel.',
+      });
+    }
   });
 
   // ── Custom Unlimited Torrent Engine & Telegram Vault Streaming ──────────────
@@ -6004,6 +6152,31 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.status(404).json({ error: 'Permanent file link not found.' });
       return;
     }
+
+    // Auto-refresh buffering torrent status if needed
+    if (link.sourceKind === 'torrent' && link.torrentStatus !== 'ready' && (link.torrentInfoHash || link.sourceMagnet)) {
+      const st = await torrentEngine
+        .checkTorrentProgress({
+          infoHash: link.torrentInfoHash,
+          fileIdx: link.torrentFileIdx,
+          magnetUri: link.sourceMagnet,
+          targetName: link.fileName,
+        })
+        .catch(() => null);
+      if (st) {
+        if (typeof st.progress === 'number') link.torrentProgress = st.progress;
+        if (st.status === 'ready' && st.streamUrl) {
+          link.torrentStatus = 'ready';
+          link.torrentStreamUrl = st.streamUrl;
+          link.torrentDownloadUrl = st.downloadUrl || st.streamUrl;
+          if (st.sizeBytes) link.sizeBytes = st.sizeBytes;
+          await pushPermLinksToTelegram();
+        } else if (st.status === 'downloading') {
+          link.torrentStatus = 'downloading';
+        }
+      }
+    }
+
     res.json({
       ok: true,
       neverExpires: true,
@@ -6014,11 +6187,73 @@ export async function createStreamVaultApp(): Promise<Express> {
         mimeType: link.mimeType,
         sizeBytes: link.sizeBytes,
         sourceKind: link.sourceKind,
+        ...(link.torrentStatus ? { torrentStatus: link.torrentStatus } : {}),
+        ...(typeof link.torrentProgress === 'number' ? { torrentProgress: link.torrentProgress } : {}),
+        ...(link.sourceMagnet ? { sourceMagnet: link.sourceMagnet } : {}),
         downloadsCount: link.downloadsCount,
         createdAtMs: link.createdAtMs,
       },
     });
   });
+
+  async function createTorrentPermanentLink(opts: {
+    req: Request;
+    user: StoredUserRecord | null;
+    magnetUri?: string;
+    torrentBuffer?: Buffer;
+    originalSource?: string;
+    overrideName?: string;
+  }): Promise<PermanentFileRecord> {
+    const parsed = opts.torrentBuffer
+      ? parseTorrentBuffer(opts.torrentBuffer)
+      : parseMagnetUri(opts.magnetUri || '');
+    if (!parsed) {
+      throw new Error('Provide a valid magnet:? URI or .torrent file.');
+    }
+
+    const proto = opts.req.headers['x-forwarded-proto'] === 'https' || opts.req.secure ? 'https' : 'http';
+    const host = String(opts.req.headers['x-forwarded-host'] || opts.req.headers.host || '').split(',')[0].trim();
+    const callbackUrl = host ? `${proto}://${host}/api/torrent-engine/archived` : undefined;
+
+    const engine = await torrentEngine.resolveTorrentToStream({
+      magnetUri: parsed.magnetUri,
+      torrentBuffer: opts.torrentBuffer,
+      targetName: (opts.overrideName || '').trim() || parsed.videoFileName || parsed.name,
+      waitMs: 8500,
+      callbackUrl,
+    });
+
+    if (engine.status === 'unconfigured') {
+      throw new Error(
+        'Connect your 24/7 Torrent Engine URL in Admin Console to convert .torrent / magnet links into direct Browser & VLC public links (Vercel serverless cannot run BitTorrent P2P directly).',
+      );
+    }
+    if (engine.status === 'error') {
+      throw new Error(engine.message || 'Torrent Engine could not resolve this torrent link.');
+    }
+
+    const fileName = ((opts.overrideName || '').trim() || engine.fileName || parsed.videoFileName || `${parsed.name}.mkv`)
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .slice(0, 140);
+    const mimeType = inferMimeFromFileName(fileName, 'video/x-matroska');
+    const rec = addPermanentLinkRecord({
+      fileName,
+      mimeType,
+      sizeBytes: engine.sizeBytes || parsed.sizeBytes || 0,
+      sourceKind: 'torrent',
+      ...(engine.streamUrl ? { torrentStreamUrl: engine.streamUrl } : {}),
+      ...(engine.downloadUrl ? { torrentDownloadUrl: engine.downloadUrl } : {}),
+      sourceMagnet: parsed.magnetUri,
+      torrentInfoHash: engine.infoHash || parsed.infoHash,
+      ...(typeof engine.fileIdx === 'number' ? { torrentFileIdx: engine.fileIdx } : {}),
+      torrentStatus: engine.status === 'ready' ? 'ready' : 'downloading',
+      torrentProgress: typeof engine.progress === 'number' ? engine.progress : engine.status === 'ready' ? 1 : 0,
+      ...(opts.originalSource ? { originalSource: opts.originalSource } : {}),
+      ...(opts.user ? { createdByUid: opts.user.uid } : {}),
+    });
+    await pushPermLinksToTelegram();
+    return rec;
+  }
 
   app.post('/api/files/create', verifyCsrfOrigin, async (req: Request, res: Response) => {
     const user = await getRequestUser(req);
@@ -6080,6 +6315,24 @@ export async function createStreamVaultApp(): Promise<Express> {
         }
         fs.rmSync(dir, { recursive: true, force: true });
 
+        // Detect uploaded .torrent file and convert via Torrent Engine into streamable/downloadable link
+        if (rawName.toLowerCase().endsWith('.torrent') || (totalBytes > 10 && totalBytes < 10 * 1024 * 1024)) {
+          const headProbe = fs.readFileSync(assembledTmp).subarray(0, 64).toString('latin1');
+          const looksBencode = /^d\d+:/i.test(headProbe);
+          if (rawName.toLowerCase().endsWith('.torrent') || looksBencode) {
+            const torrentBuf = fs.readFileSync(assembledTmp);
+            fs.rmSync(assembledTmp, { force: true });
+            const rec = await createTorrentPermanentLink({
+              req,
+              user,
+              torrentBuffer: torrentBuf,
+              overrideName: rawName.toLowerCase().endsWith('.torrent') ? undefined : rawName,
+            });
+            res.status(201).json({ ok: true, neverExpires: true, link: rec });
+            return;
+          }
+        }
+
         if (telegramStorage.isReady()) {
           try {
             const uploaded = await telegramStorage.uploadFileToVault(assembledTmp, rawName, mimeType);
@@ -6126,9 +6379,20 @@ export async function createStreamVaultApp(): Promise<Express> {
         return;
       }
 
-      // Mode 3: Public/Private Telegram Copy Link (t.me/c/... or t.me/...) OR active temporary 24h URL
+      // Mode 3: Magnet link, .torrent URL, Telegram Copy Link (t.me/c/... or t.me/...), OR active URL
       if (body.sourceUrl && typeof body.sourceUrl === 'string') {
         let cleanUrl = body.sourceUrl.trim();
+        if (isMagnetUri(cleanUrl)) {
+          const rec = await createTorrentPermanentLink({
+            req,
+            user,
+            magnetUri: cleanUrl,
+            originalSource: cleanUrl,
+            overrideName: body.fileName,
+          });
+          res.status(201).json({ ok: true, neverExpires: true, link: rec });
+          return;
+        }
         if (/^(?:t\.me|telegram\.me)\//i.test(cleanUrl)) {
           cleanUrl = `https://${cleanUrl}`;
         }
@@ -6162,7 +6426,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         });
         if (!upstream.ok || !upstream.body) {
           res.status(400).json({
-            error: `Source URL returned HTTP ${upstream.status}. If it is a 24h link, it may already be expired.`,
+            error: `Source URL returned HTTP ${upstream.status}. If it is a .torrent or 24h link, it may require uploading the .torrent file directly or may have expired.`,
           });
           return;
         }
@@ -6173,10 +6437,8 @@ export async function createStreamVaultApp(): Promise<Express> {
         const fileName = ((body.fileName || '').trim() || dispMatch?.[1] || pathTail || `streamvault_${Date.now()}.bin`)
           .replace(/[\\/:*?"<>|]+/g, '_')
           .slice(0, 140);
-        const mimeType = inferMimeFromFileName(
-          fileName,
-          (upstream.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim(),
-        );
+        const upstreamCt = (upstream.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const mimeType = inferMimeFromFileName(fileName, upstreamCt);
 
         const mirrorTmp = path.join(os.tmpdir(), `sv_mirror_${crypto.randomBytes(5).toString('hex')}_${fileName}`);
         const fd = fs.openSync(mirrorTmp, 'w');
@@ -6200,6 +6462,25 @@ export async function createStreamVaultApp(): Promise<Express> {
           throw err;
         }
         fs.closeSync(fd);
+
+        // If fetched attachment is a .torrent file (e.g. 1TamilMV attachment URL), resolve via Torrent Engine!
+        const isTorrentPayload =
+          upstreamCt.includes('bittorrent') ||
+          fileName.toLowerCase().endsWith('.torrent') ||
+          (totalBytes < 10 * 1024 * 1024 && /^d\d+:/i.test(fs.readFileSync(mirrorTmp).subarray(0, 32).toString('latin1')));
+        if (isTorrentPayload) {
+          const torrentBuf = fs.readFileSync(mirrorTmp);
+          fs.rmSync(mirrorTmp, { force: true });
+          const rec = await createTorrentPermanentLink({
+            req,
+            user,
+            torrentBuffer: torrentBuf,
+            originalSource: cleanUrl,
+            overrideName: body.fileName,
+          });
+          res.status(201).json({ ok: true, neverExpires: true, link: rec });
+          return;
+        }
 
         if (telegramStorage.isReady()) {
           const uploaded = await telegramStorage.uploadFileToVault(mirrorTmp, fileName, mimeType);
@@ -6493,6 +6774,76 @@ export async function createStreamVaultApp(): Promise<Express> {
           });
         } else if (!res.writableEnded) {
           res.end();
+        }
+        return;
+      }
+    }
+
+    // Path C: Resolved Torrent Engine stream (with auto-progress check & HTTP 206 Range forwarding)
+    if (link.sourceKind === 'torrent') {
+      if (!link.torrentStreamUrl && (link.torrentInfoHash || link.sourceMagnet)) {
+        const st = await torrentEngine
+          .checkTorrentProgress({
+            infoHash: link.torrentInfoHash,
+            fileIdx: link.torrentFileIdx,
+            magnetUri: link.sourceMagnet,
+            targetName: link.fileName,
+          })
+          .catch(() => null);
+        if (st?.status === 'ready' && st.streamUrl) {
+          link.torrentStatus = 'ready';
+          link.torrentStreamUrl = st.streamUrl;
+          link.torrentDownloadUrl = st.downloadUrl || st.streamUrl;
+          if (st.sizeBytes) link.sizeBytes = st.sizeBytes;
+          await pushPermLinksToTelegram();
+        }
+      }
+
+      const upstreamTarget = wantsDownload
+        ? link.torrentDownloadUrl || link.torrentStreamUrl
+        : link.torrentStreamUrl || link.torrentDownloadUrl;
+      if (!upstreamTarget) {
+        res.status(202).json({
+          error: 'Torrent is still buffering in Torrent Engine. Please retry shortly.',
+        });
+        return;
+      }
+
+      try {
+        const forwardHeaders: Record<string, string> = {};
+        if (req.headers.range) forwardHeaders.Range = String(req.headers.range);
+        const controller = new AbortController();
+        req.on('close', () => controller.abort());
+        const up = await fetch(upstreamTarget, {
+          method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+          headers: forwardHeaders,
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        if (!up.ok && up.status !== 206) {
+          res.status(502).json({ error: `Torrent Engine upstream returned HTTP ${up.status}` });
+          return;
+        }
+        res.status(up.status);
+        const len = up.headers.get('content-length');
+        if (len) res.setHeader('Content-Length', len);
+        const rng = up.headers.get('content-range');
+        if (rng) res.setHeader('Content-Range', rng);
+        if (req.method === 'HEAD' || !up.body) {
+          res.end();
+          return;
+        }
+        const nodeStream = Readable.fromWeb(up.body as unknown as import('node:stream/web').ReadableStream);
+        nodeStream.on('error', () => {
+          if (!res.writableEnded) res.destroy();
+        });
+        nodeStream.pipe(res);
+        return;
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(502).json({
+            error: err instanceof Error ? err.message : 'Unable to stream from Torrent Engine.',
+          });
         }
         return;
       }

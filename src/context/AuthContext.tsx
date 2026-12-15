@@ -55,10 +55,44 @@ interface AuthMePayload {
   privateStorageItems?: ContentItem[];
 }
 
+const AUTH_CACHE_KEY = 'sv_auth_display_cache';
+
+function readCachedAuthSnapshot(): AuthMePayload | null {
+  try {
+    const raw = window.localStorage.getItem(AUTH_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AuthMePayload;
+    if (parsed && parsed.user && parsed.user.uid) return parsed;
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+function writeCachedAuthSnapshot(payload: AuthMePayload | null): void {
+  try {
+    if (!payload || !payload.user) {
+      window.localStorage.removeItem(AUTH_CACHE_KEY);
+      return;
+    }
+    window.localStorage.setItem(
+      AUTH_CACHE_KEY,
+      JSON.stringify({
+        user: payload.user,
+        profile: payload.profile,
+        watchHistory: [],
+      }),
+    );
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<AuthUser | null>(null);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const initialCached = typeof window !== 'undefined' ? readCachedAuthSnapshot() : null;
+  const [authReady, setAuthReady] = useState(Boolean(initialCached?.user));
+  const [user, setUser] = useState<AuthUser | null>(initialCached?.user ?? null);
+  const [profile, setProfile] = useState<UserProfile | null>(initialCached?.profile ?? null);
   const [watchHistory, setWatchHistory] = useState<WatchProgress[]>([]);
   const [privateStorageItems, setPrivateStorageItems] = useState<ContentItem[]>([]);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -78,19 +112,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } else if (!data.user) {
       setPrivateStorageItems([]);
     }
+    writeCachedAuthSnapshot(data.user ? data : null);
   }, []);
 
   useEffect(() => {
     let active = true;
     const loadSession = async () => {
       try {
-        const res = await fetch('/api/auth/me', { credentials: 'include' });
+        const res = await fetch('/api/auth/me', {
+          credentials: 'include',
+          cache: 'no-store',
+        });
         if (res.ok && active) {
           const data = (await res.json()) as AuthMePayload;
           applyAuthPayload(data);
         }
       } catch {
-        // Non-fatal; user remains guest
+        // Non-fatal; keep existing session state on transient network blips
       } finally {
         if (active) setAuthReady(true);
       }
@@ -151,6 +189,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       credentials: 'include',
       headers: { 'X-Requested-With': 'StreamVault' },
     }).catch(() => undefined);
+    writeCachedAuthSnapshot(null);
     setUser(null);
     setProfile(null);
     setWatchHistory([]);

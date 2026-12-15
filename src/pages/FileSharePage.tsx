@@ -27,6 +27,8 @@ export interface PermanentFileRecord {
   mimeType: string;
   sizeBytes: number;
   sourceKind: string;
+  torrentStatus?: 'ready' | 'downloading' | 'unconfigured';
+  torrentProgress?: number;
   downloadsCount: number;
   createdAtMs: number;
   tgChatId?: string;
@@ -344,7 +346,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
               }`}
             >
               <Link2 className="w-4 h-4" />
-              Paste Telegram Copy Link / Expiring URL
+              Magnet / .torrent / Telegram / URL
             </button>
           </div>
 
@@ -434,15 +436,14 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
             <form onSubmit={handleImportUrl} className="mt-6 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-zinc-400 mb-1.5">
-                  Telegram &ldquo;Copy Link&rdquo; (Private <code className="text-zinc-200">t.me/c/...</code> or Public{' '}
-                  <code className="text-zinc-200">t.me/...</code>) or 24-Hour Temp Bot Link
+                  Paste <code className="text-zinc-200">magnet:?</code> link, <code className="text-zinc-200">.torrent</code> URL, Telegram <code className="text-zinc-200">t.me/c/...</code> Copy Link, or 24h Temp Link
                 </label>
                 <input
                   type="text"
                   required
                   value={sourceUrl}
                   onChange={(e) => setSourceUrl(e.target.value)}
-                  placeholder="https://t.me/c/2480226145/123 or https://t.me/channel_name/1234 or temp URL"
+                  placeholder="magnet:?xt=urn:btih:... or https://...torrent or https://t.me/c/2480226145/123"
                   className="w-full rounded-lg border border-white/10 bg-zinc-900 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-red-500 focus:outline-none"
                 />
               </div>
@@ -473,11 +474,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
               </div>
 
               <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-3.5 text-xs text-zinc-400 leading-relaxed min-w-0 overflow-hidden wrap-break-word">
-                Tip: Long-press any file in Telegram → <span className="text-zinc-200 font-medium">Copy Link</span> (e.g.{' '}
-                <code className="text-zinc-200 break-all">https://t.me/c/2480226145/123</code>) and paste it here to
-                get a lifetime public <code className="text-zinc-200">/f/&lt;code&gt;</code> player &amp; VLC link. For
-                private <code className="text-zinc-200">t.me/c/</code> channels or files &gt;20 MB, ensure your
-                connected Telegram account (MTProto in Admin Console) is a member of that channel.
+                Tip: Paste any <code className="text-zinc-200">magnet:?xt=...</code> link, <code className="text-zinc-200">.torrent</code> URL, or upload a <code className="text-zinc-200">.torrent</code> file in Tab 1 (uses your connected Torrent Engine), OR paste a Telegram <code className="text-zinc-200 break-all">https://t.me/c/2480226145/123</code> Copy Link to get a lifetime public <code className="text-zinc-200">/f/&lt;code&gt;</code> Browser/VLC stream &amp; download URL.
               </div>
             </form>
           )}

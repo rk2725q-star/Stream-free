@@ -77,14 +77,30 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
     }
     if (code) {
       void load();
-    } else {
-      setErrorMsg('Missing file code');
-      setLoading(false);
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [code]);
+      } else {
+        setErrorMsg('Missing file code');
+        setLoading(false);
+      }
+      return () => {
+        cancelled = true;
+      };
+    }, [code]);
+
+  useEffect(() => {
+    if (!record || record.torrentStatus !== 'downloading') return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/files/meta/${encodeURIComponent(code)}`, { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.ok && data.link) {
+          setRecord(data.link);
+        }
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [code, record]);
 
   const copyText = async (text: string, key: string, label: string) => {
     try {
@@ -179,15 +195,27 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
 
           {/* Media / File Preview Surface */}
           <div className="bg-black">
-            {previewKind === 'video' && (
-              <UniversalMediaPlayer
-                fileCode={record.code}
-                fileName={record.fileName}
-                fallbackStreamPath={streamPath}
-                isBrowserFriendlyDirect={browserVideoOk}
-                vlcUri={vlcUri}
-                playlistUrl={playlistUrl}
-              />
+            {record.torrentStatus === 'downloading' ? (
+              <div className="p-8 text-center space-y-3 bg-zinc-950">
+                <p className="text-sm font-semibold text-amber-300">
+                  Buffering Torrent Stream in Cloud Engine...{' '}
+                  {typeof record.torrentProgress === 'number' ? `${Math.round(record.torrentProgress * 100)}%` : ''}
+                </p>
+                <p className="text-xs text-zinc-400">
+                  This page automatically starts playback &amp; enables direct download as soon as the initial video pieces are ready.
+                </p>
+              </div>
+            ) : (
+              previewKind === 'video' && (
+                <UniversalMediaPlayer
+                  fileCode={record.code}
+                  fileName={record.fileName}
+                  fallbackStreamPath={streamPath}
+                  isBrowserFriendlyDirect={browserVideoOk}
+                  vlcUri={vlcUri}
+                  playlistUrl={playlistUrl}
+                />
+              )
             )}
 
             {previewKind === 'audio' && (
