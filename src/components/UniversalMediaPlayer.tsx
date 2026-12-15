@@ -961,43 +961,6 @@ export function UniversalMediaPlayer({
         </div>
       )}
 
-      {mode === 'direct' && !isBrowserFriendlyDirect && (
-        <div className="mx-4 mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
-          <span>
-            {hlsAvailable ? (
-              <>
-                Playing raw file directly. Switch to <span className="font-semibold text-white">Universal HLS</span>{' '}
-                above for multi-audio switching and AC3/DTS/HEVC browser &amp; mobile sound.
-              </>
-            ) : (
-              <>
-                Connect an FFmpeg Transcoder URL in Admin Console (or deploy via included Docker image) for in-browser
-                Dolby/DTS/MKV audio on mobile 5G — or open directly in VLC.
-              </>
-            )}
-          </span>
-          {(vlcUri || playlistUrl) && (
-            <div className="flex items-center gap-2 shrink-0">
-              {vlcUri && (
-                <a
-                  href={vlcUri}
-                  className="rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 px-2.5 py-1 text-[11px] font-semibold text-white"
-                >
-                  Open in VLC
-                </a>
-              )}
-              {playlistUrl && (
-                <a
-                  href={playlistUrl}
-                  className="rounded bg-zinc-800 hover:bg-zinc-700 border border-white/15 px-2.5 py-1 text-[11px] font-medium text-zinc-100"
-                >
-                  .m3u
-                </a>
-              )}
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }

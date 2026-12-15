@@ -414,7 +414,7 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
     return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
   }
   const trimmed = rawUrl.replace(/[\r\n\t]+/g, '').trim();
-  if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?|\/api\/torrent\/native\/stream\/[a-f0-9]{40}\/\d+(?:\?.*)?)$/i.test(trimmed)) {
+  if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/api\/(?:tg|files|torrent\/native)\/stream\/.+)$/i.test(trimmed)) {
     return { valid: true };
   }
   if (/^magnet:/i.test(trimmed)) {
@@ -4497,6 +4497,31 @@ export async function createStreamVaultApp(): Promise<Express> {
       return { url: `/api/tg/stream/${tgId}` };
     }
 
+    // Unwrap StreamVault /f/:code permanent share links directly to their media stream (never iframe index.html!)
+    const shareMatch = rawUrl.trim().match(/^(?:https?:\/\/[^/]+)?\/f\/([a-zA-Z0-9]{4,16})(?:[/?#].*)?$/i);
+    if (shareMatch) {
+      const shareCode = shareMatch[1];
+      if (!permSyncLoaded && telegramStorage.isReady()) {
+        await syncPermLinksFromTelegram();
+      }
+      let permLink = permanentLinks.find((l) => l.code === shareCode);
+      if (!permLink && telegramStorage.isReady()) {
+        await syncPermLinksFromTelegram();
+        permLink = permanentLinks.find((l) => l.code === shareCode);
+      }
+      if (permLink) {
+        const extMatch = (permLink.fileName || '').match(/\.[a-zA-Z0-9]{1,8}$/);
+        const ext = extMatch ? extMatch[0].toLowerCase() : '.bin';
+        const cleanBase =
+          (permLink.fileName || 'file')
+            .replace(/\.[a-zA-Z0-9]{1,8}$/, '')
+            .replace(/[^a-zA-Z0-9._-]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 64) || 'file';
+        return { url: `/api/files/stream/${encodeURIComponent(permLink.code)}/${cleanBase}${ext}` };
+      }
+    }
+
     const isMagnet = isMagnetUri(rawUrl);
     let needsRefreshFromMagnet = false;
     if (!isMagnet && sourceMagnet && /\/stream\/[a-f0-9]{40}\/\d+/i.test(rawUrl)) {
@@ -5315,7 +5340,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       });
       return;
     }
-    if (/^\/api\/(?:tg|torrent\/native)\/stream\//i.test(resolvedUrl)) {
+    if (/^\/api\/(?:tg|files|torrent\/native)\/stream\//i.test(resolvedUrl)) {
       const joinChar = resolvedUrl.includes('?') ? '&' : '?';
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       res.redirect(302, `${resolvedUrl}${joinChar}download=1`);
@@ -5399,7 +5424,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
     const streamUrl = resolvedState.url;
 
-    if (/^\/api\/(?:tg|torrent\/native)\/stream\//i.test(streamUrl)) {
+    if (/^\/api\/(?:tg|files|torrent\/native)\/stream\//i.test(streamUrl)) {
       res.json({
         kind: 'video',
         directUrl: streamUrl,
@@ -5570,12 +5595,25 @@ export async function createStreamVaultApp(): Promise<Express> {
           return;
         }
 
+        const remotePermShareMatch = finalUrl.match(/^(https?:\/\/[^/]+)\/f\/([a-zA-Z0-9]{4,16})(?:[/?#].*)?$/i);
+        if (remotePermShareMatch) {
+          const directStream = `${remotePermShareMatch[1]}/api/files/stream/${remotePermShareMatch[2]}`;
+          sendProbeResult({
+            kind: 'video',
+            directUrl: directStream,
+            proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
+          });
+          return;
+        }
+
         const blocksIframe =
           xFrame.includes('deny') ||
           xFrame.includes('sameorigin') ||
           /frame-ancestors\s+'none'|frame-ancestors\s+'self'/i.test(csp);
+        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+        const isSelfStreamVaultPage = Boolean(reqHost && finalUrl.toLowerCase().includes(`://${reqHost}`));
 
-        if (!blocksIframe && finalUrl.startsWith('https://')) {
+        if (!blocksIframe && !isSelfStreamVaultPage && finalUrl.startsWith('https://')) {
           sendProbeResult({ kind: 'embed', embedUrl: finalUrl, directUrl: finalUrl }, 60_000);
           return;
         }
@@ -5862,7 +5900,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
 
-    if (/^\/api\/(?:tg|torrent\/native)\/stream\//i.test(targetUrl)) {
+    if (/^\/api\/(?:tg|files|torrent\/native)\/stream\//i.test(targetUrl)) {
       res.redirect(307, targetUrl);
       return;
     }

@@ -189,16 +189,16 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
 
         {/* File Info & Preview Card */}
         <div className="rounded-2xl border border-white/10 bg-zinc-950 overflow-hidden shadow-2xl w-full min-w-0">
-          <div className="p-4 sm:p-6 border-b border-white/10 flex flex-wrap items-start justify-between gap-4 min-w-0">
+          <div className="p-4 sm:p-6 border-b border-white/10 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 min-w-0">
             <div className="space-y-1.5 min-w-0 flex-1">
-              <h1 className="text-xl sm:text-2xl font-bold text-white wrap-anywhere">{record.fileName}</h1>
+              <h1 className="text-lg sm:text-2xl font-bold text-white wrap-anywhere">{record.fileName}</h1>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
                 <span>{formatBytes(record.sizeBytes)}</span>
                 <span>{record.mimeType || 'application/octet-stream'}</span>
                 <span>Code: {record.code}</span>
               </div>
             </div>
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300">
+            <div className="inline-flex items-center gap-1.5 self-start rounded-lg border border-white/10 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 shrink-0">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
               Permanent Public URL
             </div>
