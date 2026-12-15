@@ -433,9 +433,9 @@ export class HlsTranscodeManager {
     const probe = await probeMediaUrl(opts.inputUrl, opts.sourceKey);
     const allowHevc = Boolean(opts.allowHevc);
 
-    // Copy 8-bit H.264 natively; transcode Hi10P 10-bit H.264 so TVs/browsers never show artifacts
-    const canCopyH264 = probe.videoCodec === 'h264' && !/10/i.test(probe.pixFmt || '');
-    const canCopyHevc = probe.videoCodec === 'hevc' && allowHevc;
+    // Copy 8-bit H.264 / 8-bit HEVC cleanly; transcode 10/12-bit & legacy codecs to universal 8-bit H.264 yuv420p
+    const canCopyH264 = probe.videoCodec === 'h264' && !/10|12/i.test(probe.pixFmt || '');
+    const canCopyHevc = probe.videoCodec === 'hevc' && allowHevc && !/10|12/i.test(probe.pixFmt || '');
     const copyVideo = canCopyH264 || canCopyHevc;
     const useFmp4 = canCopyHevc;
 
@@ -628,7 +628,16 @@ export class HlsTranscodeManager {
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (fs.existsSync(videoPlaylist) && fs.existsSync(firstSeg)) {
+      let audioPlaylistsReady = true;
+      if (audioCount > 1) {
+        for (let a = 0; a < audioCount; a += 1) {
+          if (!fs.existsSync(path.join(sess.dir, `stream_${a}.m3u8`))) {
+            audioPlaylistsReady = false;
+            break;
+          }
+        }
+      }
+      if (audioPlaylistsReady && fs.existsSync(videoPlaylist) && fs.existsSync(firstSeg)) {
         // Ensure at least a partial chunk has hit disk
         const st = fs.statSync(firstSeg);
         if (st.size > 0) return;
@@ -660,7 +669,7 @@ export class HlsTranscodeManager {
       audioList.forEach((aud, idx) => {
         const def = idx === 0 ? 'YES' : 'NO';
         lines.push(
-          `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${escapePlaylistAttr(aud.label)}",LANGUAGE="${escapePlaylistAttr(aud.language)}",DEFAULT=${def},AUTOSELECT=YES,URI="${base}/stream_${idx}.m3u8"`,
+          `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${escapePlaylistAttr(aud.label)}",LANGUAGE="${escapePlaylistAttr(aud.language)}",CHANNELS="2",DEFAULT=${def},AUTOSELECT=YES,URI="${base}/stream_${idx}.m3u8"`,
         );
       });
     }

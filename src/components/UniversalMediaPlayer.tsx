@@ -132,8 +132,10 @@ export function UniversalMediaPlayer({
     }
   }, []);
 
+  const hevcRetryRef = useRef(false);
+
   const startSession = useCallback(
-    async (seekTargetSec: number, forceDirect = false) => {
+    async (seekTargetSec: number, forceDirect = false, allowHevcOverride?: boolean) => {
       cleanupHls();
       setStatusError('');
       setBuffering(true);
@@ -155,7 +157,8 @@ export function UniversalMediaPlayer({
 
       setMode('loading');
       try {
-        const hevcSupported = detectBrowserHevcSupport() ? '1' : '0';
+        const allowHevc = allowHevcOverride ?? detectBrowserHevcSupport();
+        const hevcSupported = allowHevc ? '1' : '0';
         const qs = new URLSearchParams({
           fileCode,
           hevc: hevcSupported,
@@ -282,6 +285,12 @@ export function UniversalMediaPlayer({
             hls.on(Hls.Events.ERROR, (_evt, errData) => {
               if (!errData.fatal) return;
               if (errData.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                if (!hevcRetryRef.current && allowHevc) {
+                  hevcRetryRef.current = true;
+                  const resumeAt = seekOffset + (videoRef.current?.currentTime || 0);
+                  void startSession(resumeAt, false, false);
+                  return;
+                }
                 hls.recoverMediaError();
               } else {
                 setBuffering(false);

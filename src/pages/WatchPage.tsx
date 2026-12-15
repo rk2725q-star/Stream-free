@@ -80,6 +80,22 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   const [repairBusy, setRepairBusy] = useState(false);
   const [reportNotice, setReportNotice] = useState<string | null>(null);
   const [downloadingTorrentBusy, setDownloadingTorrentBusy] = useState(false);
+  const [hlsTranscodeReady, setHlsTranscodeReady] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/transcode/capabilities', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d: { available?: boolean }) => {
+        if (!cancelled) setHlsTranscodeReady(Boolean(d?.available));
+      })
+      .catch(() => {
+        if (!cancelled) setHlsTranscodeReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const content = useMemo(
     () =>
@@ -758,14 +774,25 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
             </div>
 
             {isMultiAudio ? (
-              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 leading-relaxed space-y-0.5">
-                <p className="font-semibold text-amber-300">
-                  Multi-Language Audio ({audioSummary.languagesSummary})
-                </p>
-                <p>
-                  Please watch in <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
-                </p>
-              </div>
+              hlsTranscodeReady ? (
+                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 leading-relaxed space-y-0.5">
+                  <p className="font-semibold text-emerald-300">
+                    Multi-Language Audio ({audioSummary.languagesSummary})
+                  </p>
+                  <p>
+                    Universal Browser &amp; VLC Ready — Switch audio tracks, subtitles, and play MKV / HEVC / AC3 / DTS directly in Browser or VLC.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 leading-relaxed space-y-0.5">
+                  <p className="font-semibold text-amber-300">
+                    Multi-Language Audio ({audioSummary.languagesSummary})
+                  </p>
+                  <p>
+                    Switch compatible MKV/MP4 languages in Browser; for AC3/DTS/10-bit HEVC in Browser, host via Dockerfile / FFmpeg Transcoder or open in <span className="font-semibold text-white">VLC Player</span>.
+                  </p>
+                </div>
+              )
             ) : (
               <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-xs text-zinc-300 flex items-center justify-between gap-2">
                 <span>

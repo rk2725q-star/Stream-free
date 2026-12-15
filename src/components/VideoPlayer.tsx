@@ -203,6 +203,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const [probe, setProbe] = useState<StreamProbeResult | null>(preloadedProbe ?? null);
   const [probing, setProbing] = useState(preloadedProbe ? false : true);
   const [useProxySource, setUseProxySource] = useState(false);
+  const [serverTrackOverride, setServerTrackOverride] = useState<number | null>(null);
+  const [hlsAvailable, setHlsAvailable] = useState<boolean | null>(null);
+  const [forceH264Fallback, setForceH264Fallback] = useState(false);
+  const pendingSeekRef = useRef<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
   const [playing, setPlaying] = useState(false);
@@ -439,11 +443,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   }, [isExpanded]);
 
   const upgradeProbeIfNeeded = useCallback(
-    async (baseProbe: StreamProbeResult): Promise<StreamProbeResult> => {
+    async (baseProbe: StreamProbeResult, forceH264 = forceH264Fallback): Promise<StreamProbeResult> => {
       if (baseProbe.kind !== 'video') return baseProbe;
 
       try {
         const hevcSupported =
+          !forceH264 &&
           typeof MediaSource !== 'undefined' &&
           typeof MediaSource.isTypeSupported === 'function' &&
           (MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L93.B0"') ||
@@ -462,7 +467,19 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           available?: boolean;
           needsTransmux?: boolean;
           masterUrl?: string;
+          probe?: {
+            audioTracks?: Array<{
+              audioPos: number;
+              language: string;
+              label: string;
+              codec?: string;
+              isDefault?: boolean;
+            }>;
+          };
         } | null;
+        if (typeof hlsData?.available === 'boolean') {
+          setHlsAvailable(hlsData.available);
+        }
         if (
           hlsRes.ok &&
           hlsData?.ok &&
@@ -470,11 +487,19 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           hlsData.needsTransmux !== false &&
           hlsData.masterUrl
         ) {
+          const mappedTracks = hlsData.probe?.audioTracks?.map((a, idx) => ({
+            trackNumber: typeof a.audioPos === 'number' ? a.audioPos : idx,
+            language: a.language || 'und',
+            label: a.label || `Audio ${idx + 1}`,
+            codec: a.codec,
+            isDefault: Boolean(a.isDefault) || idx === 0,
+          }));
           return {
             ...baseProbe,
             kind: 'hls',
             directUrl: hlsData.masterUrl,
             proxyUrl: hlsData.masterUrl,
+            ...(mappedTracks && mappedTracks.length > 0 ? { audioTracks: mappedTracks } : {}),
           };
         }
       } catch {
@@ -482,7 +507,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       }
       return baseProbe;
     },
-    [content.id, episode?.id],
+    [content.id, episode?.id, forceH264Fallback],
   );
 
   useEffect(() => {
@@ -523,6 +548,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setProbe(null);
     setProbing(true);
     setUseProxySource(false);
+    setServerTrackOverride(null);
     setStreamError(null);
     setResumedFrom(null);
     setCurrentTime(0);
@@ -676,8 +702,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     }
 
     const directSrc = (probe.directUrl || effectiveStreamUrl).trim();
-    const proxyBase = probe.proxyUrl || `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
-    const activeSrc = useProxySource ? proxyBase : directSrc;
+    const rawProxyBase = probe.proxyUrl || `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
+    const proxyBase =
+      serverTrackOverride !== null && !/\.m3u8(\?|$)/i.test(rawProxyBase) && !/^\/api\/hls\//i.test(rawProxyBase)
+        ? `${rawProxyBase}${rawProxyBase.includes('?') ? '&' : '?'}track=${serverTrackOverride}`
+        : rawProxyBase;
+    const activeSrc = useProxySource || serverTrackOverride !== null ? proxyBase : directSrc;
     const isHls = probe.kind === 'hls' || /\.m3u8(\?.*)?$/i.test(activeSrc);
 
     const syncServerProbeTracks = () => {
@@ -738,10 +768,16 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       setBuffering(false);
       syncNativeTracks();
 
-      const saved = getLocalProgress(progressStorageId);
-      if (saved > 5 && video.duration && saved < video.duration - 10) {
-        video.currentTime = saved;
-        setResumedFrom(saved);
+      const pendingSeek = pendingSeekRef.current;
+      pendingSeekRef.current = null;
+      if (typeof pendingSeek === 'number' && pendingSeek > 0 && (!video.duration || pendingSeek < video.duration - 2)) {
+        video.currentTime = pendingSeek;
+      } else {
+        const saved = getLocalProgress(progressStorageId);
+        if (saved > 5 && video.duration && saved < video.duration - 10) {
+          video.currentTime = saved;
+          setResumedFrom(saved);
+        }
       }
       if (autoPlay) {
         void video.play().catch(() => {
@@ -754,9 +790,13 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 90,
+        maxBufferLength: 60,
+        maxMaxBufferLength: 180,
+        maxBufferSize: 200 * 1000 * 1000,
         backBufferLength: 30,
+        fragLoadingTimeOut: 45_000,
+        fragLoadingMaxRetry: 6,
+        manifestLoadingTimeOut: 30_000,
         startLevel: -1,
       });
       hlsRef.current = hls;
@@ -812,16 +852,22 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, syncHlsTracks);
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
-        if (!useProxySource) {
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          if (!forceH264Fallback) {
+            pendingSeekRef.current = video.currentTime || 0;
+            setForceH264Fallback(true);
+            setRetryNonce((n) => n + 1);
+            return;
+          }
+          hls.recoverMediaError();
+          return;
+        }
+        if (!useProxySource && !activeSrc.startsWith('/api/hls/')) {
           setUseProxySource(true);
           return;
         }
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
-        } else {
-          setBuffering(false);
-          setStreamError('Stream connection interrupted. Retry playback or open the direct stream in VLC.');
-        }
+        setBuffering(false);
+        setStreamError('Stream connection interrupted. Retry playback or open the direct stream in VLC.');
       });
     } else {
       syncServerProbeTracks();
@@ -859,6 +905,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     probing,
     progressStorageId,
     retryNonce,
+    serverTrackOverride,
     useProxySource,
   ]);
 
@@ -1092,6 +1139,14 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         }
       }
       setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
+      setActivePopover('none');
+      showStatusHud(`Audio: ${opt.label}`);
+      revealControls();
+    } else if (opt.source === 'server' && video) {
+      pendingSeekRef.current = video.currentTime || 0;
+      setAudioTracks((prev) => prev.map((t) => ({ ...t, active: t.id === opt.id })));
+      setServerTrackOverride(opt.id);
+      setUseProxySource(true);
       setActivePopover('none');
       showStatusHud(`Audio: ${opt.label}`);
       revealControls();
@@ -1905,6 +1960,8 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               type="button"
               onClick={() => {
                 setUseProxySource(false);
+                setServerTrackOverride(null);
+                pendingSeekRef.current = videoRef.current?.currentTime || null;
                 setStreamError(null);
                 setRetryNonce((n) => n + 1);
               }}
@@ -2055,7 +2112,10 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 subtitleTracks.length > 0 ||
                 Boolean(content.language.trim())) && (() => {
                 const isBrowserSwitchable = audioTracks.some(
-                  (t) => t.source === 'hls' || t.source === 'native',
+                  (t) =>
+                    t.source === 'hls' ||
+                    t.source === 'native' ||
+                    (t.source === 'server' && audioTracks.length > 1),
                 );
                 return (
                   <div className="relative">
@@ -2113,8 +2173,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                                   </div>
                                 )}
                                 <p className="text-[11px] leading-relaxed text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2">
-                                  Browser playback cannot switch multi-language tracks ({audioSummary.languagesSummary}). Please watch in{' '}
-                                  <span className="font-semibold text-white">VLC Player</span> to change audio &amp; subtitles.
+                                  {hlsAvailable === false
+                                    ? `Running on FFmpeg-free serverless host — switch tracks in VLC or host via Dockerfile / FFmpeg Transcoder for full AC3/DTS/HEVC browser decoding.`
+                                    : `Multi-audio tracks (${audioSummary.languagesSummary}) detected. Switch above or open in VLC Player.`}
                                 </p>
                                 {onOpenVlc && (
                                   <button

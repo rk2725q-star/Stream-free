@@ -54,6 +54,23 @@ export function PlayerChoiceModal() {
   const [showQr, setShowQr] = useState(false);
   const [showPhoneQr, setShowPhoneQr] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [hlsTranscodeReady, setHlsTranscodeReady] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (!choiceRequest) return;
+    let cancelled = false;
+    fetch('/api/transcode/capabilities', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d: { available?: boolean }) => {
+        if (!cancelled) setHlsTranscodeReady(Boolean(d?.available));
+      })
+      .catch(() => {
+        if (!cancelled) setHlsTranscodeReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [choiceRequest]);
 
   const seasons = useMemo(() => {
     if (!choiceRequest || choiceRequest.content.type !== 'series') return [];
@@ -331,14 +348,25 @@ export function PlayerChoiceModal() {
 
               {audioSummary && (
                 isMultiAudio ? (
-                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed space-y-0.5">
-                    <p className="font-semibold text-amber-300">
-                      Multi-Language Audio · {audioSummary.languagesSummary}
-                    </p>
-                    <p>
-                      Please watch in <span className="font-semibold text-white">VLC Player</span> to switch audio languages &amp; subtitles.
-                    </p>
-                  </div>
+                  hlsTranscodeReady ? (
+                    <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 leading-relaxed space-y-0.5">
+                      <p className="font-semibold text-emerald-300">
+                        Multi-Language Audio · {audioSummary.languagesSummary}
+                      </p>
+                      <p>
+                        Universal Browser &amp; VLC Ready — Switch audio languages, subtitles &amp; play all formats (MKV / HEVC / AC3 / DTS) directly in Browser or VLC.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed space-y-0.5">
+                      <p className="font-semibold text-amber-300">
+                        Multi-Language Audio · {audioSummary.languagesSummary}
+                      </p>
+                      <p>
+                        Switch compatible MKV/MP4 tracks directly in Browser. For AC3/DTS/10-bit HEVC audio in Browser, run via <span className="font-semibold text-white">Dockerfile / FFmpeg Transcoder</span> or use <span className="font-semibold text-white">VLC</span>.
+                      </p>
+                    </div>
+                  )
                 ) : (
                   <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2 text-xs text-zinc-300 flex items-center justify-between gap-2">
                     <span>
@@ -390,9 +418,11 @@ export function PlayerChoiceModal() {
                     <span className="block text-xs text-zinc-400 truncate">
                       {preparingVlc
                         ? 'Resolving direct stream...'
-                        : isMultiAudio
-                          ? 'Recommended for multi-audio'
-                          : 'Direct stream in VLC app'}
+                        : hlsTranscodeReady
+                          ? 'Direct hardware decode in VLC'
+                          : isMultiAudio
+                            ? 'Hardware AC3/DTS decode in VLC'
+                            : 'Direct stream in VLC app'}
                     </span>
                   </div>
                 </button>
