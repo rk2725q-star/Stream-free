@@ -340,7 +340,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           status: 'unconfigured',
           message:
             eng.message ||
-            'Torrent metadata parsed! For $0 Telegram streaming without any server: leech/forward the video to your Telegram Vault channel & pick it below — or connect your own Custom Torrent Engine in Admin.',
+            'Torrent metadata parsed! Pick the video from Telegram Vault ($0) OR run StreamVault on a Node/Docker host for Built-in P2P torrent streaming.',
           magnetUri: p.magnetUri,
         });
       } else {

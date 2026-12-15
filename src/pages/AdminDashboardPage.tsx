@@ -134,7 +134,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     configured: boolean;
     healthy: boolean;
     url: string;
-    source: 'env' | 'kv' | 'none';
+    source: 'built-in' | 'env' | 'kv' | 'none';
     activeTorrents?: number;
     diskUsedBytes?: number;
     maxCacheBytes?: number;
@@ -152,7 +152,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     remoteConfigured: boolean;
     remoteHealthy: boolean;
     remoteUrl: string;
-    source: 'env' | 'kv' | 'none';
+    source: 'built-in' | 'env' | 'kv' | 'none';
     error?: string;
   } | null>(null);
   const [transcoderSetupOpen, setTranscoderSetupOpen] = useState(false);
@@ -266,7 +266,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
           configured: boolean;
           healthy: boolean;
           url: string;
-          source: 'env' | 'kv' | 'none';
+          source: 'built-in' | 'env' | 'kv' | 'none';
           activeTorrents?: number;
           diskUsedBytes?: number;
           maxCacheBytes?: number;
@@ -2048,26 +2048,34 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                           : 'text-zinc-400'
                     }
                   >
-                    ({engineStatus?.healthy ? 'Online · Unlimited' : engineStatus?.configured ? 'Saved (Offline)' : 'Optional · Not Needed for Telegram Vault'})
+                    ({engineStatus?.source === 'built-in'
+                      ? 'Built-In Active · Zero Setup'
+                      : engineStatus?.healthy
+                        ? 'Online · Unlimited'
+                        : engineStatus?.configured
+                          ? 'Saved (Offline)'
+                          : 'Optional · Not Needed on Docker/Node'})
                   </span>
                 </p>
                 <p className="text-xs text-zinc-400">
-                  {engineStatus?.configured
-                    ? `Endpoint: ${engineStatus.url}${
-                        typeof engineStatus.activeTorrents === 'number'
-                          ? ` · ${engineStatus.activeTorrents} active torrent(s)`
-                          : ''
-                      }${
-                        engineStatus.telegramBridgeReady
-                          ? ` · Telegram Bridge Active (${engineStatus.archivedCount ?? 0} archived)`
-                          : ''
-                      }`
-                    : 'Not required if using Telegram Vault ($0 serverless). Only needed if you run torrent-engine/ on your own VM for >2 GB raw magnet links.'}
+                  {engineStatus?.source === 'built-in'
+                    ? `Built-in BitTorrent Engine running natively inside StreamVault (${engineStatus.activeTorrents ?? 0} active torrent(s)) — no Admin setup needed.`
+                    : engineStatus?.configured
+                      ? `Endpoint: ${engineStatus.url}${
+                          typeof engineStatus.activeTorrents === 'number'
+                            ? ` · ${engineStatus.activeTorrents} active torrent(s)`
+                            : ''
+                        }${
+                          engineStatus.telegramBridgeReady
+                            ? ` · Telegram Bridge Active (${engineStatus.archivedCount ?? 0} archived)`
+                            : ''
+                        }`
+                      : 'Built-in automatically on Docker/Node hosts. On Vercel Serverless, either set TORRENT_ENGINE_URL or use Telegram Vault.'}
                 </p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {engineStatus?.healthy && !engineStatus.telegramBridgeReady && telegramStatus?.connected && (
+              {engineStatus?.healthy && !engineStatus.telegramBridgeReady && telegramStatus?.connected && engineStatus.source !== 'built-in' && (
                 <button
                   type="button"
                   disabled={engineBusy}
@@ -2077,7 +2085,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   Sync Telegram Bridge
                 </button>
               )}
-              {engineStatus?.configured && engineStatus.source !== 'env' && (
+              {engineStatus?.configured && engineStatus.source !== 'env' && engineStatus.source !== 'built-in' && (
                 <button
                   type="button"
                   disabled={engineBusy}

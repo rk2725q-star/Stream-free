@@ -474,7 +474,7 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
               </div>
 
               <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-3.5 text-xs text-zinc-400 leading-relaxed min-w-0 overflow-hidden wrap-break-word">
-                Tip: Paste any <code className="text-zinc-200">magnet:?xt=...</code> link, <code className="text-zinc-200">.torrent</code> URL, or upload a <code className="text-zinc-200">.torrent</code> file in Tab 1 (uses your connected Torrent Engine), OR paste a Telegram <code className="text-zinc-200 break-all">https://t.me/c/2480226145/123</code> Copy Link to get a lifetime public <code className="text-zinc-200">/f/&lt;code&gt;</code> Browser/VLC stream &amp; download URL.
+                Tip: Paste any <code className="text-zinc-200">magnet:?xt=...</code> link, <code className="text-zinc-200">.torrent</code> URL, or upload a <code className="text-zinc-200">.torrent</code> file in Tab 1 (uses StreamVault&apos;s built-in BitTorrent engine with zero Admin setup), OR paste a Telegram <code className="text-zinc-200 break-all">https://t.me/c/2480226145/123</code> Copy Link to get a lifetime public <code className="text-zinc-200">/f/&lt;code&gt;</code> Browser/VLC stream &amp; download URL.
               </div>
             </form>
           )}

@@ -32,6 +32,7 @@ import {
   extractInfoHashFromMagnet,
   type TorrentResolveResult,
 } from './lib/torrentEngine.js';
+import { nativeTorrentEngine } from './lib/nativeTorrentEngine.js';
 import {
   addContentToPrivateFiles,
   autoOrganizeMxFolders,
@@ -412,7 +413,7 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
     return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
   }
   const trimmed = rawUrl.replace(/[\r\n\t]+/g, '').trim();
-  if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?)$/i.test(trimmed)) {
+  if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?|\/api\/torrent\/native\/stream\/[a-f0-9]{40}\/\d+(?:\?.*)?)$/i.test(trimmed)) {
     return { valid: true };
   }
   if (/^magnet:/i.test(trimmed)) {
@@ -2253,6 +2254,41 @@ export async function createStreamVaultApp(): Promise<Express> {
       // Non-fatal
     }
   };
+
+  const MAX_AUTO_TELEGRAM_ARCHIVE_BYTES = 1.95 * 1000 * 1000 * 1000;
+  let nativeTgArchiveQueue: Promise<void> = Promise.resolve();
+  nativeTorrentEngine.onCompletedFile((evt) => {
+    if (!telegramStorage.isReady() || evt.sizeBytes <= 0 || evt.sizeBytes > MAX_AUTO_TELEGRAM_ARCHIVE_BYTES) {
+      return;
+    }
+    nativeTgArchiveQueue = nativeTgArchiveQueue.then(async () => {
+      try {
+        const mimeType = inferMimeFromFileName(evt.fileName, 'video/x-matroska');
+        const uploaded = await telegramStorage.uploadFileToVault(evt.localPath, evt.fileName, mimeType);
+        const msgId = Number(uploaded.messageId || 0);
+        if (!Number.isInteger(msgId) || msgId <= 0) return;
+
+        let linkChanged = false;
+        for (const rec of permanentLinks) {
+          if (rec.torrentInfoHash?.toLowerCase() === evt.infoHash && !rec.tgMessageId) {
+            rec.tgChatId = uploaded.chatId;
+            rec.tgMessageId = msgId;
+            if (uploaded.fileId) rec.tgFileId = uploaded.fileId;
+            rec.sizeBytes = uploaded.sizeBytes || rec.sizeBytes;
+            rec.torrentStatus = 'ready';
+            rec.torrentProgress = 100;
+            linkChanged = true;
+          }
+        }
+        if (linkChanged) {
+          await pushPermLinksToTelegram();
+        }
+        await catalogStore.archiveByInfoHash(evt.infoHash, msgId, uploaded.sizeBytes || evt.sizeBytes);
+      } catch (err) {
+        console.warn('[NativeTorrentEngine] Auto Telegram archive skipped:', err instanceof Error ? err.message : err);
+      }
+    });
+  });
 
   const addPermanentLinkRecord = (
     input: Omit<PermanentFileRecord, 'id' | 'code' | 'downloadsCount' | 'createdAtMs'> & { code?: string },
@@ -5274,7 +5310,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       });
       return;
     }
-    if (/^\/api\/tg\/stream\/\d+/i.test(resolvedUrl)) {
+    if (/^\/api\/(?:tg|torrent\/native)\/stream\//i.test(resolvedUrl)) {
       const joinChar = resolvedUrl.includes('?') ? '&' : '?';
       res.setHeader('Cache-Control', 'private, no-store, max-age=0');
       res.redirect(302, `${resolvedUrl}${joinChar}download=1`);
@@ -5358,7 +5394,7 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
     const streamUrl = resolvedState.url;
 
-    if (/^\/api\/tg\/stream\/\d+/i.test(streamUrl)) {
+    if (/^\/api\/(?:tg|torrent\/native)\/stream\//i.test(streamUrl)) {
       res.json({
         kind: 'video',
         directUrl: streamUrl,
@@ -5388,7 +5424,7 @@ export async function createStreamVaultApp(): Promise<Express> {
         infoHash: resolvedState.engineResult?.infoHash,
         message:
           resolvedState.engineResult?.message ||
-          '24/7 Torrent Engine URL is not linked yet. Connect your Torrent Engine in Admin Console or pick this title via Telegram Vault.',
+          'Vercel Serverless terminates P2P sockets after each request. Deploy StreamVault via the included Dockerfile (Built-in BitTorrent Engine, zero setup) or set TORRENT_ENGINE_URL.',
         directUrl: streamUrl,
       });
       return;
@@ -5821,7 +5857,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       return;
     }
 
-    if (/^\/api\/tg\/stream\/\d+/i.test(targetUrl)) {
+    if (/^\/api\/(?:tg|torrent\/native)\/stream\//i.test(targetUrl)) {
       res.redirect(307, targetUrl);
       return;
     }
@@ -6225,7 +6261,8 @@ export async function createStreamVaultApp(): Promise<Express> {
 
     if (engine.status === 'unconfigured') {
       throw new Error(
-        'Connect your 24/7 Torrent Engine URL in Admin Console to convert .torrent / magnet links into direct Browser & VLC public links (Vercel serverless cannot run BitTorrent P2P directly).',
+        engine.message ||
+          'Vercel Serverless cannot keep BitTorrent P2P sockets open. Run StreamVault via the included Dockerfile / Node runtime (Built-in BitTorrent, zero setup) or set TORRENT_ENGINE_URL.',
       );
     }
     if (engine.status === 'error') {
@@ -6779,9 +6816,20 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
     }
 
-    // Path C: Resolved Torrent Engine stream (with auto-progress check & HTTP 206 Range forwarding)
+    // Path C: Resolved Torrent Engine stream (Built-in WebTorrent or remote engine, HTTP 206 Range + download)
     if (link.sourceKind === 'torrent') {
-      if (!link.torrentStreamUrl && (link.torrentInfoHash || link.sourceMagnet)) {
+      const parseNativePath = (candidate?: string): { infoHash: string; fileIdx: number } | null => {
+        if (!candidate) return null;
+        const m = candidate.match(/^\/api\/torrent\/native\/stream\/([a-f0-9]{40})\/(\d+)/i);
+        return m ? { infoHash: m[1].toLowerCase(), fileIdx: Number(m[2]) } : null;
+      };
+
+      const checkNativeCandidate = parseNativePath(link.torrentStreamUrl);
+      const needsRefresh =
+        (!link.torrentStreamUrl || (checkNativeCandidate && !nativeTorrentEngine.hasReadyFile(checkNativeCandidate.infoHash, checkNativeCandidate.fileIdx))) &&
+        Boolean(link.torrentInfoHash || link.sourceMagnet);
+
+      if (needsRefresh) {
         const st = await torrentEngine
           .checkTorrentProgress({
             infoHash: link.torrentInfoHash,
@@ -6794,17 +6842,30 @@ export async function createStreamVaultApp(): Promise<Express> {
           link.torrentStatus = 'ready';
           link.torrentStreamUrl = st.streamUrl;
           link.torrentDownloadUrl = st.downloadUrl || st.streamUrl;
+          if (typeof st.fileIdx === 'number') link.torrentFileIdx = st.fileIdx;
           if (st.sizeBytes) link.sizeBytes = st.sizeBytes;
           await pushPermLinksToTelegram();
         }
       }
 
+      const nativeTarget = parseNativePath(link.torrentStreamUrl);
+      if (nativeTarget) {
+        const served = nativeTorrentEngine.streamTorrentRange(
+          nativeTarget.infoHash,
+          nativeTarget.fileIdx,
+          req,
+          res,
+          wantsDownload,
+        );
+        if (served) return;
+      }
+
       const upstreamTarget = wantsDownload
         ? link.torrentDownloadUrl || link.torrentStreamUrl
         : link.torrentStreamUrl || link.torrentDownloadUrl;
-      if (!upstreamTarget) {
+      if (!upstreamTarget || upstreamTarget.startsWith('/api/torrent/native/')) {
         res.status(202).json({
-          error: 'Torrent is still buffering in Torrent Engine. Please retry shortly.',
+          error: 'Built-in BitTorrent engine is buffering peers & metadata. Please retry in a few seconds.',
         });
         return;
       }
@@ -6851,6 +6912,21 @@ export async function createStreamVaultApp(): Promise<Express> {
 
     res.status(404).json({ error: 'Stream payload not found.' });
   };
+  const handleNativeTorrentStream = (req: Request, res: Response) => {
+    const infoHash = String(req.params.infoHash || '').trim().toLowerCase();
+    const fileIdx = Number(req.params.fileIdx || 0);
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    if (!/^[a-f0-9]{40}$/.test(infoHash) || !Number.isInteger(fileIdx) || fileIdx < 0) {
+      res.status(400).json({ error: 'Valid torrent infoHash and file index required.' });
+      return;
+    }
+    const served = nativeTorrentEngine.streamTorrentRange(infoHash, fileIdx, req, res, wantsDownload);
+    if (!served && !res.headersSent) {
+      res.status(404).json({ error: 'Torrent file is not active yet or buffering metadata.' });
+    }
+  };
+  app.get('/api/torrent/native/stream/:infoHash/:fileIdx', handleNativeTorrentStream);
+  app.head('/api/torrent/native/stream/:infoHash/:fileIdx', handleNativeTorrentStream);
   app.get('/api/files/stream/:code', handlePermanentFileStream);
   app.head('/api/files/stream/:code', handlePermanentFileStream);
   app.get('/api/files/stream/:code/:fileName', handlePermanentFileStream);

@@ -1451,11 +1451,11 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         )}
         <div className="relative z-10 w-full max-w-md space-y-3 bg-black/75 backdrop-blur-md border border-zinc-800 rounded-xl p-5">
           <p className="text-sm sm:text-base font-semibold text-white">
-            Custom Torrent Engine Not Connected Yet
+            P2P Torrent Runtime Required on Serverless
           </p>
           <p className="text-xs text-zinc-300 leading-relaxed">
             {probe.message ||
-              'Connect your own unlimited Torrent Engine URL in Admin Console, OR forward this video into your Telegram Vault channel (100% free) and repair/import it without any 2 GB cap.'}
+              'Vercel Serverless closes P2P sockets after each request. Deploy StreamVault via the included Dockerfile / Node runtime for Built-in BitTorrent streaming, or forward this video to Telegram Vault.'}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
             <button

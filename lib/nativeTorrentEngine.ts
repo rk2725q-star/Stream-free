@@ -1,0 +1,540 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { Request, Response } from 'express';
+
+export interface NativeTorrentResolveResult {
+  status: 'ready' | 'downloading' | 'unconfigured' | 'error';
+  streamUrl?: string;
+  downloadUrl?: string;
+  fileName?: string;
+  sizeBytes?: number;
+  infoHash?: string;
+  fileIdx?: number;
+  progress?: number;
+  downloadSpeed?: number;
+  numPeers?: number;
+  message?: string;
+}
+
+export interface NativeCompletedFileEvent {
+  infoHash: string;
+  fileName: string;
+  localPath: string;
+  sizeBytes: number;
+}
+
+interface TrackedTorrentEntry {
+  torrent: any;
+  infoHash: string;
+  targetName: string;
+  createdAt: number;
+  lastAccessAt: number;
+  notifiedDone: boolean;
+}
+
+const MAX_CACHE_BYTES = Math.max(2, Number(process.env.MAX_TORRENT_CACHE_GB || process.env.MAX_CACHE_GB || 15)) * 1024 * 1024 * 1024;
+const IDLE_EVICT_MS = Math.max(10, Number(process.env.TORRENT_IDLE_EVICT_MINUTES || 180)) * 60_000;
+const DATA_DIR = path.resolve(
+  process.env.TORRENT_DATA_DIR || path.join(os.tmpdir(), 'streamvault-torrents'),
+);
+
+function extractBtihHex(magnetUri: string): string | null {
+  const m = String(magnetUri || '').match(/xt=urn:btih:([a-fA-F0-9]{40}|[A-Z2-7]{32})/i);
+  if (!m) return null;
+  const raw = m[1];
+  if (/^[a-fA-F0-9]{40}$/.test(raw)) return raw.toLowerCase();
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of raw.toUpperCase()) {
+    const idx = alphabet.indexOf(ch);
+    if (idx < 0) return null;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes).toString('hex').toLowerCase();
+}
+
+function inferMimeType(fileName: string): string {
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return 'video/mp4';
+  if (lower.endsWith('.mkv')) return 'video/x-matroska';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.avi')) return 'video/x-msvideo';
+  if (lower.endsWith('.ts') || lower.endsWith('.m2ts')) return 'video/mp2t';
+  if (lower.endsWith('.flv')) return 'video/x-flv';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a') || lower.endsWith('.aac')) return 'audio/mp4';
+  if (lower.endsWith('.flac')) return 'audio/flac';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  return 'application/octet-stream';
+}
+
+function pickPrimaryFile(torrent: any): { file: any; idx: number } | null {
+  const files: any[] = Array.isArray(torrent?.files) ? torrent.files : [];
+  if (files.length === 0) return null;
+  const videoRegex = /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|flv)$/i;
+  const videoCandidates = files
+    .map((file, idx) => ({ file, idx }))
+    .filter(({ file }) => videoRegex.test(String(file?.name || '')) && !/sample/i.test(String(file?.name || '')));
+  const pool =
+    videoCandidates.length > 0
+      ? videoCandidates
+      : files.map((file, idx) => ({ file, idx }));
+  pool.sort((a, b) => Number(b.file?.length || 0) - Number(a.file?.length || 0));
+  return pool[0] || null;
+}
+
+function focusTorrentOnFile(torrent: any, fileIdx: number): void {
+  try {
+    const files: any[] = Array.isArray(torrent?.files) ? torrent.files : [];
+    files.forEach((f, idx) => {
+      if (idx === fileIdx) {
+        f.select(1);
+      } else if (!/\.(srt|vtt|ass)$/i.test(String(f?.name || ''))) {
+        f.deselect();
+      }
+    });
+  } catch {
+    // Ignore file priority timing errors
+  }
+}
+
+class NativeTorrentEngine {
+  private client: any = null;
+  private clientInitPromise: Promise<any | null> | null = null;
+  private trackedTorrents = new Map<string, TrackedTorrentEntry>();
+  private completionListeners = new Set<(event: NativeCompletedFileEvent) => void>();
+
+  public isServerlessBlocked(): boolean {
+    if (process.env.STREAMVAULT_ENABLE_NATIVE_TORRENT === '1') return false;
+    return process.env.VERCEL === '1' || process.env.VERCEL === 'true';
+  }
+
+  private async loadWebTorrentCtor(): Promise<any | null> {
+    if (this.isServerlessBlocked()) return null;
+    try {
+      const mod = await import('webtorrent');
+      return mod.default || mod;
+    } catch {
+      try {
+        const siblingPath = path.resolve(process.cwd(), 'torrent-engine/node_modules/webtorrent/index.js');
+        if (fs.existsSync(siblingPath)) {
+          const mod = await import(pathToFileURL(siblingPath).href);
+          return mod.default || mod;
+        }
+      } catch {
+        // Unable to load fallback webtorrent module
+      }
+      return null;
+    }
+  }
+
+  private async ensureClient(): Promise<any | null> {
+    if (this.client) return this.client;
+    if (this.clientInitPromise) return this.clientInitPromise;
+    this.clientInitPromise = (async () => {
+      const WebTorrentCtor = await this.loadWebTorrentCtor();
+      if (!WebTorrentCtor) return null;
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const instance = new WebTorrentCtor();
+      instance.on('error', (err: any) => {
+        console.warn('[NativeTorrentEngine] Client warning:', err?.message || err);
+      });
+      this.client = instance;
+      return instance;
+    })();
+    return this.clientInitPromise;
+  }
+
+  public onCompletedFile(listener: (event: NativeCompletedFileEvent) => void): () => void {
+    this.completionListeners.add(listener);
+    return () => {
+      this.completionListeners.delete(listener);
+    };
+  }
+
+  private notifyDoneIfNeeded(entry: TrackedTorrentEntry): void {
+    if (entry.notifiedDone) return;
+    const picked = pickPrimaryFile(entry.torrent);
+    if (!picked) return;
+    const localPath = path.join(entry.torrent.path || DATA_DIR, String(picked.file.path || picked.file.name || ''));
+    if (!localPath || !fs.existsSync(localPath)) return;
+    entry.notifiedDone = true;
+    const payload: NativeCompletedFileEvent = {
+      infoHash: entry.infoHash,
+      fileName: String(picked.file.name || entry.targetName || `${entry.infoHash}.bin`),
+      localPath,
+      sizeBytes: Number(picked.file.length || 0),
+    };
+    for (const listener of this.completionListeners) {
+      try {
+        listener(payload);
+      } catch {
+        // Non-fatal listener failure
+      }
+    }
+  }
+
+  private async evictIfNeeded(keepInfoHash: string): Promise<void> {
+    const entries = Array.from(this.trackedTorrents.values());
+    let totalBytes = 0;
+    for (const item of entries) {
+      totalBytes += Number(item.torrent?.downloaded || item.torrent?.length || 0);
+    }
+    const now = Date.now();
+    entries.sort((a, b) => a.lastAccessAt - b.lastAccessAt);
+
+    for (const item of entries) {
+      if (item.infoHash === keepInfoHash) continue;
+      const isIdle = now - item.lastAccessAt > IDLE_EVICT_MS;
+      const overLimit = totalBytes > MAX_CACHE_BYTES;
+      if (!isIdle && !overLimit) break;
+
+      const itemBytes = Number(item.torrent?.downloaded || item.torrent?.length || 0);
+      this.trackedTorrents.delete(item.infoHash);
+      await new Promise<void>((resolve) => {
+        try {
+          item.torrent.destroy({ destroyStore: true }, () => resolve());
+        } catch {
+          resolve();
+        }
+      });
+      totalBytes = Math.max(0, totalBytes - itemBytes);
+    }
+  }
+
+  private buildReadyPayload(entry: TrackedTorrentEntry, explicitFileIdx?: number): NativeTorrentResolveResult {
+    const picked =
+      typeof explicitFileIdx === 'number' && entry.torrent.files?.[explicitFileIdx]
+        ? { file: entry.torrent.files[explicitFileIdx], idx: explicitFileIdx }
+        : pickPrimaryFile(entry.torrent);
+
+    if (!picked || !entry.torrent.ready) {
+      return {
+        status: 'downloading',
+        infoHash: entry.infoHash,
+        progress: Math.round((entry.torrent.progress || 0) * 100),
+        downloadSpeed: Math.round(entry.torrent.downloadSpeed || 0),
+        numPeers: entry.torrent.numPeers || 0,
+        fileName: entry.targetName || entry.torrent.name || entry.infoHash,
+        message: `Built-in BitTorrent engine connecting to peers (${entry.torrent.numPeers || 0} peers)...`,
+      };
+    }
+
+    focusTorrentOnFile(entry.torrent, picked.idx);
+    const streamPath = `/api/torrent/native/stream/${entry.infoHash}/${picked.idx}`;
+    return {
+      status: 'ready',
+      infoHash: entry.infoHash,
+      fileIdx: picked.idx,
+      fileName: String(picked.file.name || entry.targetName || `${entry.infoHash}.bin`),
+      sizeBytes: Number(picked.file.length || 0),
+      progress: Math.round((entry.torrent.progress || 0) * 100),
+      downloadSpeed: Math.round(entry.torrent.downloadSpeed || 0),
+      numPeers: entry.torrent.numPeers || 0,
+      streamUrl: streamPath,
+      downloadUrl: `${streamPath}?download=1`,
+    };
+  }
+
+  public async isAvailable(): Promise<boolean> {
+    if (this.isServerlessBlocked()) return false;
+    const client = await this.ensureClient();
+    return Boolean(client);
+  }
+
+  public getHealthStats(): {
+    available: boolean;
+    activeTorrents: number;
+    diskUsedBytes: number;
+    maxCacheBytes: number;
+  } {
+    let diskUsedBytes = 0;
+    for (const entry of this.trackedTorrents.values()) {
+      diskUsedBytes += Number(entry.torrent?.downloaded || 0);
+    }
+    return {
+      available: !this.isServerlessBlocked() && Boolean(this.client),
+      activeTorrents: this.trackedTorrents.size,
+      diskUsedBytes,
+      maxCacheBytes: MAX_CACHE_BYTES,
+    };
+  }
+
+  public hasReadyFile(infoHash: string, fileIdx = 0): boolean {
+    const cleanHash = String(infoHash || '').trim().toLowerCase();
+    const entry = this.trackedTorrents.get(cleanHash);
+    return Boolean(entry && entry.torrent?.ready && entry.torrent.files?.[fileIdx]);
+  }
+
+  public async resolveTorrentToStream(params: {
+    magnetUri: string;
+    torrentBuffer?: Buffer;
+    targetName?: string;
+    waitMs?: number;
+  }): Promise<NativeTorrentResolveResult> {
+    const client = await this.ensureClient();
+    if (!client) {
+      return {
+        status: 'unconfigured',
+        infoHash: extractBtihHex(params.magnetUri) || undefined,
+        message:
+          'Built-in BitTorrent P2P requires a persistent Node/Docker server (Vercel Serverless terminates P2P sockets). Deploy StreamVault via the included Dockerfile or set TORRENT_ENGINE_URL.',
+      };
+    }
+
+    const hasBuffer = Buffer.isBuffer(params.torrentBuffer) && params.torrentBuffer.length > 0;
+    const cleanMagnet = (params.magnetUri || '').trim();
+    const source: string | Buffer = hasBuffer ? (params.torrentBuffer as Buffer) : cleanMagnet;
+    if (!source || (!hasBuffer && !/^magnet:\?.*xt=urn:(?:btih|btmh):/i.test(cleanMagnet))) {
+      return { status: 'error', message: 'Provide a valid magnet:? URI or .torrent file.' };
+    }
+
+    const knownHash = !hasBuffer ? extractBtihHex(cleanMagnet) : null;
+    const waitLimitMs = Math.min(12_000, Math.max(1000, Number(params.waitMs ?? 6500)));
+
+    try {
+      let entry = knownHash ? this.trackedTorrents.get(knownHash) : undefined;
+      if (!entry && knownHash) {
+        const existingInClient = client.get(knownHash);
+        if (existingInClient) {
+          entry = {
+            torrent: existingInClient,
+            infoHash: knownHash,
+            targetName: String(params.targetName || existingInClient.name || knownHash),
+            createdAt: Date.now(),
+            lastAccessAt: Date.now(),
+            notifiedDone: false,
+          };
+          this.trackedTorrents.set(knownHash, entry);
+        }
+      }
+
+      if (!entry) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        const torrent = await new Promise<any>((resolve, reject) => {
+          const added = client.add(source, {
+            path: DATA_DIR,
+            destroyStoreOnDestroy: true,
+          });
+          const onErr = (err: any) => {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          };
+          added.once('error', onErr);
+          if (added.infoHash) {
+            added.removeListener('error', onErr);
+            resolve(added);
+          } else {
+            added.once('infoHash', () => {
+              added.removeListener('error', onErr);
+              resolve(added);
+            });
+          }
+        });
+
+        const infoHash = String(torrent.infoHash || knownHash || '').toLowerCase();
+        entry = this.trackedTorrents.get(infoHash) || {
+          torrent,
+          infoHash,
+          targetName: String(params.targetName || torrent.name || infoHash),
+          createdAt: Date.now(),
+          lastAccessAt: Date.now(),
+          notifiedDone: false,
+        };
+        this.trackedTorrents.set(infoHash, entry);
+
+        const activeEntry = entry;
+        torrent.once('done', () => this.notifyDoneIfNeeded(activeEntry));
+        if (torrent.done) {
+          this.notifyDoneIfNeeded(activeEntry);
+        }
+        void this.evictIfNeeded(infoHash);
+      }
+
+      entry.lastAccessAt = Date.now();
+      if (!entry.torrent.ready) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, waitLimitMs);
+          entry!.torrent.once('ready', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+
+      return this.buildReadyPayload(entry);
+    } catch (err) {
+      return {
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Built-in BitTorrent engine could not load torrent.',
+      };
+    }
+  }
+
+  public async checkTorrentProgress(params: {
+    infoHash?: string;
+    fileIdx?: number;
+    magnetUri?: string;
+    targetName?: string;
+  }): Promise<NativeTorrentResolveResult> {
+    if (this.isServerlessBlocked()) {
+      return {
+        status: 'unconfigured',
+        message:
+          'Built-in BitTorrent P2P requires a persistent Node/Docker server (Vercel Serverless terminates P2P sockets).',
+      };
+    }
+
+    const hash =
+      (params.infoHash || '').trim().toLowerCase() ||
+      (params.magnetUri ? extractBtihHex(params.magnetUri) || '' : '');
+
+    if (!hash) {
+      if (params.magnetUri) {
+        return this.resolveTorrentToStream({
+          magnetUri: params.magnetUri,
+          targetName: params.targetName,
+          waitMs: 5500,
+        });
+      }
+      return { status: 'error', message: 'Missing torrent infoHash.' };
+    }
+
+    const entry = this.trackedTorrents.get(hash);
+    if (!entry) {
+      if (params.magnetUri) {
+        return this.resolveTorrentToStream({
+          magnetUri: params.magnetUri,
+          targetName: params.targetName,
+          waitMs: 6000,
+        });
+      }
+      return { status: 'error', message: 'Torrent session expired before completion.' };
+    }
+
+    entry.lastAccessAt = Date.now();
+    return this.buildReadyPayload(entry, params.fileIdx);
+  }
+
+  public streamTorrentRange(
+    infoHash: string,
+    fileIdx: number,
+    req: Request,
+    res: Response,
+    wantsDownload = false,
+  ): boolean {
+    const cleanHash = String(infoHash || '').trim().toLowerCase();
+    const entry = this.trackedTorrents.get(cleanHash);
+    if (!entry || !entry.torrent?.ready) {
+      return false;
+    }
+
+    const file = entry.torrent.files?.[fileIdx];
+    if (!file) {
+      return false;
+    }
+
+    entry.lastAccessAt = Date.now();
+    focusTorrentOnFile(entry.torrent, fileIdx);
+
+    const total = Number(file.length || 0);
+    if (total <= 0) {
+      res.status(404).json({ error: 'Empty torrent file.' });
+      return true;
+    }
+
+    const mimeType = inferMimeType(String(file.name || 'streamvault.mp4'));
+    const safeName = path.basename(String(file.name || 'streamvault.mp4')).replace(/["\r\n]/g, '_');
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader(
+      'Content-Disposition',
+      wantsDownload ? `attachment; filename="${safeName}"` : `inline; filename="${safeName}"`,
+    );
+
+    const rangeHeader = req.headers.range;
+    let start = 0;
+    let end = total - 1;
+    let statusCode = 200;
+
+    if (rangeHeader) {
+      const m = String(rangeHeader).match(/^bytes=(\d*)-(\d*)$/i);
+      if (!m) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return true;
+      }
+      start = m[1] ? Number(m[1]) : 0;
+      end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return true;
+      }
+      statusCode = 206;
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    }
+
+    const contentLength = end - start + 1;
+    res.status(statusCode);
+    res.setHeader('Content-Length', String(contentLength));
+
+    if (req.method === 'HEAD') {
+      res.end();
+      return true;
+    }
+
+    const readStream = file.createReadStream({ start, end });
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        readStream.destroy();
+      } catch {
+        // Ignore stream cleanup failure
+      }
+    };
+
+    req.on('close', cleanup);
+    readStream.on('error', (err: any) => {
+      console.warn('[NativeTorrentEngine] Stream error:', err?.message || err);
+      cleanup();
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+    readStream.pipe(res);
+    return true;
+  }
+
+  public async destroyAll(): Promise<void> {
+    this.trackedTorrents.clear();
+    if (!this.client) return;
+    const oldClient = this.client;
+    this.client = null;
+    this.clientInitPromise = null;
+    await new Promise<void>((resolve) => {
+      try {
+        oldClient.destroy(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+}
+
+export const nativeTorrentEngine = new NativeTorrentEngine();

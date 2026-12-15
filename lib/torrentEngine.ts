@@ -1,3 +1,5 @@
+import { nativeTorrentEngine } from './nativeTorrentEngine.js';
+
 export interface TorrentEngineConfig {
   url: string;
   secret?: string;
@@ -6,8 +8,9 @@ export interface TorrentEngineConfig {
 export interface TorrentEngineStatusSummary {
   configured: boolean;
   healthy: boolean;
+  isBuiltIn?: boolean;
   url: string;
-  source: 'env' | 'kv' | 'none';
+  source: 'built-in' | 'env' | 'kv' | 'none';
   activeTorrents?: number;
   diskUsedBytes?: number;
   maxCacheBytes?: number;
@@ -193,6 +196,19 @@ class CustomTorrentEngineClient {
   public async getStatus(): Promise<TorrentEngineStatusSummary> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {
+      if (await nativeTorrentEngine.isAvailable()) {
+        const stats = nativeTorrentEngine.getHealthStats();
+        return {
+          configured: true,
+          healthy: true,
+          isBuiltIn: true,
+          url: 'built-in://streamvault-webtorrent',
+          source: 'built-in',
+          activeTorrents: stats.activeTorrents,
+          diskUsedBytes: stats.diskUsedBytes,
+          maxCacheBytes: stats.maxCacheBytes,
+        };
+      }
       return {
         configured: false,
         healthy: false,
@@ -260,11 +276,19 @@ class CustomTorrentEngineClient {
   }): Promise<TorrentResolveResult> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {
+      if (!nativeTorrentEngine.isServerlessBlocked()) {
+        return nativeTorrentEngine.resolveTorrentToStream({
+          magnetUri: params.magnetUri,
+          torrentBuffer: params.torrentBuffer,
+          targetName: params.targetName,
+          waitMs: params.waitMs,
+        });
+      }
       return {
         status: 'unconfigured',
         infoHash: extractInfoHashFromMagnet(params.magnetUri) || undefined,
         message:
-          'Custom Torrent Engine URL is not linked yet. Upload/forward the video to your Telegram Vault (0 setup, free) OR connect your self-hosted torrent-engine URL in Admin Console.',
+          'Vercel Serverless cannot hold BitTorrent P2P sockets open. Deploy StreamVault using the included Dockerfile / Node runtime (Built-in BitTorrent Engine, zero setup) or set TORRENT_ENGINE_URL.',
       };
     }
 
@@ -351,9 +375,13 @@ class CustomTorrentEngineClient {
   }): Promise<TorrentResolveResult> {
     const cfg = await this.resolveConfig();
     if (!cfg.url) {
+      if (!nativeTorrentEngine.isServerlessBlocked()) {
+        return nativeTorrentEngine.checkTorrentProgress(params);
+      }
       return {
         status: 'unconfigured',
-        message: 'Custom Torrent Engine is not configured yet.',
+        message:
+          'Vercel Serverless cannot hold BitTorrent P2P sockets open. Deploy via the included Dockerfile / Node runtime or set TORRENT_ENGINE_URL.',
       };
     }
 
