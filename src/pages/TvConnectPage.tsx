@@ -18,6 +18,7 @@ import {
   buildVlcLaunchUri,
   detectVlcPlatform,
   downloadVlcPlaylistFile,
+  usePlayback,
 } from '../context/PlaybackContext';
 import {
   buildUniqueTvCodeMap,
@@ -60,6 +61,7 @@ const KEYPAD_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.split('');
 
 export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPageProps) {
   const { items } = useCatalog();
+  const { openExternalPlayerUrl } = usePlayback();
   const initialCode = useMemo(() => {
     const p = new URLSearchParams(queryString);
     return normalizeTvCodeInput(p.get('code') || '');
@@ -315,43 +317,27 @@ export function TvConnectPage({ queryString = '', onNavigate }: TvConnectPagePro
                 Play Fullscreen in Browser
               </button>
 
-              {platform === 'desktop' ? (
-                <div className="flex flex-col gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      downloadVlcPlaylistFile(
-                        resolved.directUrl,
-                        resolved.item.title,
-                        resolved.item.id,
-                        resolved.episode?.id,
-                        false,
-                        'xspf',
-                      );
-                      toast.success('VLC (.xspf) playlist ready — open with VLC Player!');
-                    }}
-                    className="min-h-13 px-4 py-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                  >
-                    <ExternalLink className="w-4 h-4 text-amber-400" />
-                    Open in Laptop VLC (.xspf)
-                  </button>
-                  <a
-                    href={`intent://${resolved.directUrl.replace(/^https?:\/\//i, '')}#Intent;scheme=${resolved.directUrl.startsWith('http://') ? 'http' : 'https'};action=android.intent.action.VIEW;type=video/*;package=org.videolan.vlc;end`}
-                    className="px-3 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-amber-300 text-center font-medium"
-                  >
-                    On Android TV? Launch TV VLC directly
-                  </a>
-                </div>
-              ) : (
-                resolvedVlcInfo && (
-                  <a
-                    href={resolvedVlcInfo.uri}
-                    className="min-h-13 px-4 py-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                  >
-                    <ExternalLink className="w-4 h-4 text-amber-400" />
-                    Open in TV / Phone VLC
-                  </a>
-                )
+              {resolvedVlcInfo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const titleLabel = resolved.episode
+                      ? `${resolved.item.title} · Ep ${resolved.episode.episodeNumber}`
+                      : resolved.item.title;
+                    openExternalPlayerUrl(resolved.directUrl, titleLabel, {
+                      contentId: resolved.item.id,
+                      episodeId: resolved.episode?.id,
+                      rawTitle: resolved.item.title,
+                      tvCode: resolved.code,
+                      shortUrl: resolved.shortStreamUrl,
+                      proxyUrl: resolved.proxyUrl,
+                    });
+                  }}
+                  className="min-h-13 px-4 py-3 rounded-xl bg-zinc-950 hover:bg-zinc-800 border border-zinc-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  <ExternalLink className="w-4 h-4 text-amber-400" />
+                  {platform === 'desktop' ? 'Play in PC Video Player' : 'Play in TV / Video Player'}
+                </button>
               )}
 
               <button

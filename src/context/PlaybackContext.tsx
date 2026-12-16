@@ -166,6 +166,13 @@ function resolveVlcMimeType(cleanUrl: string): string {
   return 'video/*';
 }
 
+export interface ExternalPlayerOption {
+  id: string;
+  label: string;
+  subtitle: string;
+  href: string;
+}
+
 export function buildVlcLaunchUri(
   targetUrl: string,
   title = 'StreamVault',
@@ -189,10 +196,10 @@ export function buildVlcLaunchUri(
     // Omit S.browser_fallback_url so Android/Android TV browsers never hijack the tab to Play Store
     return {
       uri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mimeType};package=org.videolan.vlc;S.title=${safeTitle};end`,
-      chooserUri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mimeType};S.title=${safeTitle};end`,
+      chooserUri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=video/*;S.title=${safeTitle};end`,
       altUri: `vlc://${cleanUrl}`,
       platform,
-      platformLabel: platform === 'android_tv' ? 'VLC for Android TV' : 'VLC for Android',
+      platformLabel: platform === 'android_tv' ? 'TV Video Players' : 'Mobile Video Players',
       cleanUrl,
     };
   }
@@ -202,7 +209,7 @@ export function buildVlcLaunchUri(
       uri: `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(cleanUrl)}`,
       altUri: `vlc://${cleanUrl}`,
       platform: 'ios',
-      platformLabel: 'VLC for iOS',
+      platformLabel: 'iOS Video Players',
       cleanUrl,
     };
   }
@@ -211,9 +218,54 @@ export function buildVlcLaunchUri(
     uri: `vlc://${cleanUrl}`,
     altUri: cleanUrl,
     platform: 'desktop',
-    platformLabel: 'VLC Media Player (Laptop / Desktop)',
+    platformLabel: 'PC Video Players',
     cleanUrl,
   };
+}
+
+export function buildExternalPlayerOptions(
+  targetUrl: string,
+  title = 'StreamVault',
+): ExternalPlayerOption[] {
+  const cleanUrl = normalizeAbsoluteStreamUrl(targetUrl);
+  const platform = detectVlcPlatform();
+  const safeTitle = encodeURIComponent(title.replace(/[\r\n]+/g, ' ').trim() || 'StreamVault');
+  const encodedUrl = encodeURIComponent(cleanUrl);
+
+  if (platform === 'android' || platform === 'android_tv') {
+    const parsed = new URL(cleanUrl);
+    const scheme = parsed.protocol.replace(':', '');
+    const withoutScheme = cleanUrl.replace(/^https?:\/\//i, '');
+    const mimeType = resolveVlcMimeType(cleanUrl);
+    const makePkgIntent = (pkg: string, mime = mimeType) =>
+      `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mime};package=${pkg};S.title=${safeTitle};end`;
+
+    return [
+      { id: 'vlc', label: 'VLC', subtitle: 'Hardware & multi-audio', href: makePkgIntent('org.videolan.vlc') },
+      { id: 'mx', label: 'MX Player', subtitle: 'HW+ / SW decoder', href: makePkgIntent('com.mxtech.videoplayer.ad', 'video/*') },
+      { id: 'mx_pro', label: 'MX Pro', subtitle: 'MX Player Pro', href: makePkgIntent('com.mxtech.videoplayer.pro', 'video/*') },
+      { id: 'nova', label: 'Nova Player', subtitle: 'TV & Android player', href: makePkgIntent('org.courville.nova', 'video/*') },
+      { id: 'just', label: 'Just Player', subtitle: 'ExoPlayer HDR/4K', href: makePkgIntent('com.brouken.player', 'video/*') },
+      { id: 'mpv', label: 'mpv', subtitle: 'Lightweight FFmpeg', href: makePkgIntent('is.xyz.mpv', 'video/*') },
+      { id: 'kodi', label: 'Kodi', subtitle: 'Home theater player', href: makePkgIntent('org.xbmc.kodi', 'video/*') },
+    ];
+  }
+
+  if (platform === 'ios') {
+    return [
+      { id: 'vlc', label: 'VLC', subtitle: 'Open in VLC for iOS', href: `vlc-x-callback://x-callback-url/stream?url=${encodedUrl}` },
+      { id: 'infuse', label: 'Infuse', subtitle: 'Dolby & HDR player', href: `infuse://x-callback-url/play?url=${encodedUrl}` },
+      { id: 'outplayer', label: 'Outplayer', subtitle: 'Hardware video player', href: `outplayer://${cleanUrl}` },
+      { id: 'nplayer', label: 'nPlayer', subtitle: 'Direct network play', href: `nplayer-${cleanUrl}` },
+    ];
+  }
+
+  return [
+    { id: 'potplayer', label: 'PotPlayer', subtitle: 'Windows GPU player', href: `potplayer://${cleanUrl}` },
+    { id: 'iina', label: 'IINA', subtitle: 'macOS native player', href: `iina://weblink?url=${encodedUrl}` },
+    { id: 'mpv', label: 'MPV', subtitle: 'mpv:// protocol', href: `mpv://${cleanUrl}` },
+    { id: 'vlc', label: 'VLC Direct', subtitle: 'vlc:// protocol', href: `vlc://${cleanUrl}` },
+  ];
 }
 
 export function downloadVlcPlaylistFile(
@@ -344,6 +396,19 @@ interface PlaybackContextValue {
   prefetchProbe: (content: ContentItem, episode?: SeriesEpisode) => Promise<StreamProbeResult>;
   clearProbeCacheForContent: (contentId: string) => void;
   launchVlc: (content: ContentItem, episode?: SeriesEpisode) => Promise<void>;
+  openExternalPlayerUrl: (
+    targetUrl: string,
+    title?: string,
+    options?: {
+      contentId?: string;
+      episodeId?: string;
+      rawTitle?: string;
+      tvCode?: string;
+      shortUrl?: string;
+      proxyUrl?: string;
+      preferDirectChooser?: boolean;
+    },
+  ) => void;
   downloadContent: (
     content: ContentItem,
     options?: { episode?: SeriesEpisode; mirrorId?: string | null },
@@ -384,7 +449,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
     if (notify) {
       const label =
         mode === 'vlc'
-          ? 'Default player set to Always VLC'
+          ? 'Default player set to Always Video Player'
           : mode === 'browser'
             ? 'Default player set to Always Browser'
             : 'Default player set to Always Ask';
@@ -464,17 +529,65 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  const triggerVlcUri = useCallback((targetUrl: string, title?: string) => {
-    const resolved = normalizeAbsoluteStreamUrl(targetUrl);
-    if (!/^https?:\/\//i.test(resolved)) {
-      toast.error('Invalid stream URL.');
-      return;
-    }
-    const { uri, platformLabel, cleanUrl } = buildVlcLaunchUri(resolved, title);
-    toast.info(`Opening${title ? ` ${title}` : ''} in ${platformLabel}...`);
-    window.location.href = uri;
-    return cleanUrl;
-  }, []);
+  const openExternalPlayerUrl = useCallback(
+    (
+      targetUrl: string,
+      title = 'StreamVault',
+      options?: {
+        contentId?: string;
+        episodeId?: string;
+        rawTitle?: string;
+        tvCode?: string;
+        shortUrl?: string;
+        proxyUrl?: string;
+        preferDirectChooser?: boolean;
+      },
+    ) => {
+      const resolved = normalizeAbsoluteStreamUrl(targetUrl);
+      if (!/^https?:\/\//i.test(resolved)) {
+        toast.error('This link format cannot open in an external video player yet.');
+        return;
+      }
+      const { chooserUri, platform, cleanUrl } = buildVlcLaunchUri(resolved, title);
+      const promptPayload: PendingVlcPrompt = {
+        contentId: options?.contentId,
+        episodeId: options?.episodeId,
+        title,
+        rawTitle: options?.rawTitle || title,
+        tvCode: options?.tvCode,
+        shortUrl: options?.shortUrl,
+        directUrl: cleanUrl,
+        proxyUrl: options?.proxyUrl ? normalizeAbsoluteStreamUrl(options.proxyUrl) : undefined,
+      };
+
+      if ((platform === 'android' || platform === 'android_tv') && chooserUri) {
+        if (options?.preferDirectChooser !== false) {
+          toast.info(`Opening video player chooser for ${title}...`);
+          if (platform === 'android_tv') {
+            setPendingVlcPrompt(promptPayload);
+          } else {
+            window.setTimeout(() => {
+              if (document.visibilityState === 'visible') {
+                setPendingVlcPrompt(promptPayload);
+              }
+            }, 650);
+          }
+          window.location.href = chooserUri;
+          return;
+        }
+      }
+
+      setPendingVlcPrompt(promptPayload);
+    },
+    [],
+  );
+
+  const triggerVlcUri = useCallback(
+    (targetUrl: string, title?: string) => {
+      openExternalPlayerUrl(targetUrl, title);
+    },
+    [openExternalPlayerUrl],
+  );
 
   const launchVlc = useCallback(
     async (content: ContentItem, episode?: SeriesEpisode) => {
@@ -484,52 +597,23 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
 
       void recordPlayView(content);
 
-      const triggerImmediateVlc = (rawUrl: string, resolvedProxyUrl?: string) => {
+      const triggerImmediateExternal = (rawUrl: string, resolvedProxyUrl?: string) => {
         if (/^magnet:/i.test(rawUrl.trim())) {
           void navigator.clipboard?.writeText(rawUrl.trim()).catch(() => undefined);
           toast.info(
-            '24/7 Torrent Engine not linked in Admin Console yet — Magnet copied! Connect your 24/7 Torrent Engine or pick this title via Telegram Vault to stream in VLC.',
+            '24/7 Torrent Engine not linked in Admin Console yet — Magnet copied! Connect your 24/7 Torrent Engine or pick this title via Telegram Vault.',
           );
           return;
         }
-        const direct = normalizeAbsoluteStreamUrl(rawUrl);
-        if (!/^https?:\/\//i.test(direct)) {
-          toast.error('This link format cannot open directly in VLC. Open Title Info or use Browser player.');
-          return;
-        }
-        const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
         const tvInfo = buildShortTvStreamUrl(content.id, content.title, ep?.id, catalogItems);
-        const promptPayload: PendingVlcPrompt = {
+        openExternalPlayerUrl(rawUrl, displayTitle, {
           contentId: content.id,
           episodeId: ep?.id,
-          title: displayTitle,
           rawTitle: content.title,
           tvCode: tvInfo?.code,
           shortUrl: tvInfo?.shortUrl,
-          directUrl: cleanUrl,
-          proxyUrl: resolvedProxyUrl ? normalizeAbsoluteStreamUrl(resolvedProxyUrl) : undefined,
-        };
-
-        if (platform === 'desktop') {
-          downloadVlcPlaylistFile(cleanUrl, displayTitle, content.id, ep?.id, false, 'xspf');
-          setPendingVlcPrompt(promptPayload);
-          toast.success('VLC playlist (.xspf) ready — open it with VLC or copy link for Ctrl+N!');
-          return;
-        }
-
-        toast.info(`Opening ${displayTitle} in ${platformLabel}...`);
-        // On Android TV, always also keep launcher prompt open with D-Pad alternatives & raw stream
-        if (platform === 'android_tv') {
-          setPendingVlcPrompt(promptPayload);
-        } else {
-          window.setTimeout(() => {
-            if (document.visibilityState === 'visible') {
-              setPendingVlcPrompt(promptPayload);
-            }
-          }, 700);
-        }
-        // Navigate synchronously while user click activation is still active
-        window.location.href = uri;
+          proxyUrl: resolvedProxyUrl,
+        });
       };
 
       const mirrorId = readStoredUserMirror(content.id);
@@ -540,7 +624,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       const defaultProxy = `/api/stream-proxy/${encodeURIComponent(content.id)}${epQuery}`;
       const cached = probeCacheRef.current.get(cacheKeyFor(content, ep));
       if (cached) {
-        triggerImmediateVlc(
+        triggerImmediateExternal(
           ('directUrl' in cached && cached.directUrl) || fallbackUrl,
           ('proxyUrl' in cached && cached.proxyUrl) || defaultProxy,
         );
@@ -548,7 +632,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (!mirrorId && isLikelyDirectMediaUrl(fallbackUrl)) {
-        triggerImmediateVlc(fallbackUrl, defaultProxy);
+        triggerImmediateExternal(fallbackUrl, defaultProxy);
         return;
       }
 
@@ -557,19 +641,19 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         try {
           await navigator.clipboard.writeText(data.magnetUri || fallbackUrl);
           toast.info(
-            '24/7 Torrent Engine not connected in Admin yet — Magnet link copied! Connect a 24/7 Torrent Engine or pick this movie via Telegram Vault to stream in VLC.',
+            '24/7 Torrent Engine not connected in Admin yet — Magnet link copied! Connect a 24/7 Torrent Engine or pick this movie via Telegram Vault.',
           );
         } catch {
           toast.error(
             data.message ||
-              'Torrent Engine is not linked yet. Connect your 24/7 Torrent Engine in Admin Console or upload via Telegram Vault to stream in VLC.',
+              'Torrent Engine is not linked yet. Connect your 24/7 Torrent Engine in Admin Console or upload via Telegram Vault.',
           );
         }
         return;
       }
       if (data.kind === 'torrent_buffering') {
         const toastId = toast.loading(
-          `Buffering torrent (${data.progress}%) — opening VLC when ready...`,
+          `Buffering torrent (${data.progress}%) — opening player when ready...`,
         );
         for (let attempt = 0; attempt < 20; attempt += 1) {
           await new Promise((r) => setTimeout(r, 2500));
@@ -590,12 +674,12 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
             if (st.status === 'ready' && st.streamUrl) {
               toast.dismiss(toastId);
               clearProbeCacheForContent(content.id);
-              triggerImmediateVlc(st.streamUrl, defaultProxy);
+              triggerImmediateExternal(st.streamUrl, defaultProxy);
               return;
             }
             if (typeof st.progress === 'number') {
               toast.loading(
-                `Buffering torrent (${st.progress}%) — opening VLC when ready...`,
+                `Buffering torrent (${st.progress}%) — opening player when ready...`,
                 { id: toastId },
               );
             }
@@ -604,7 +688,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           }
         }
         toast.dismiss(toastId);
-        toast.info('Torrent is still connecting to peers — retry Open in VLC in a few seconds.');
+        toast.info('Torrent is still connecting to peers — retry Play in Video Player in a few seconds.');
         return;
       }
 
@@ -616,34 +700,10 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         );
         return;
       }
-      const direct = normalizeAbsoluteStreamUrl(rawCandidate);
       const resolvedProxy = ('proxyUrl' in data && data.proxyUrl) || defaultProxy;
-      if (!/^https?:\/\//i.test(direct)) {
-        toast.error('This link cannot open directly in VLC.');
-        return;
-      }
-
-      const { uri, platform, platformLabel, cleanUrl } = buildVlcLaunchUri(direct, displayTitle);
-      const promptPayload: PendingVlcPrompt = {
-        contentId: content.id,
-        episodeId: ep?.id,
-        title: displayTitle,
-        directUrl: cleanUrl,
-        proxyUrl: normalizeAbsoluteStreamUrl(resolvedProxy),
-      };
-
-      if (platform === 'desktop') {
-        downloadVlcPlaylistFile(cleanUrl, displayTitle, content.id, ep?.id);
-        setPendingVlcPrompt(promptPayload);
-        toast.success('VLC playlist (.m3u) ready — click to open in VLC!');
-        return;
-      }
-
-      toast.info(`Opening ${displayTitle} in ${platformLabel}...`);
-      setPendingVlcPrompt(promptPayload);
-      window.location.href = uri;
+      triggerImmediateExternal(rawCandidate, resolvedProxy);
     },
-    [clearProbeCacheForContent, prefetchProbe, recordPlayView],
+    [catalogItems, clearProbeCacheForContent, openExternalPlayerUrl, prefetchProbe, recordPlayView],
   );
 
   const requestPlay = useCallback(
@@ -814,6 +874,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         prefetchProbe,
         clearProbeCacheForContent,
         launchVlc,
+        openExternalPlayerUrl,
         downloadContent,
         triggerVlcUri,
         requestPlay,

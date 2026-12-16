@@ -75,6 +75,7 @@ interface UniversalMediaPlayerProps {
   vlcUri?: string;
   playlistUrl?: string;
   tvIntentUri?: string;
+  onOpenExternalPlayer?: () => void;
   onHlsAvailabilityChange?: (available: boolean) => void;
 }
 
@@ -111,6 +112,7 @@ export function UniversalMediaPlayer({
   vlcUri,
   playlistUrl,
   tvIntentUri,
+  onOpenExternalPlayer,
   onHlsAvailabilityChange,
 }: UniversalMediaPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -654,14 +656,22 @@ export function UniversalMediaPlayer({
           >
             <p className="text-xs sm:text-sm font-medium text-white truncate max-w-[60vw]">{fileName}</p>
             <div className="flex items-center gap-2 shrink-0">
-              {vlcUri && (
+              {onOpenExternalPlayer ? (
+                <button
+                  type="button"
+                  onClick={onOpenExternalPlayer}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-white/15 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+                >
+                  Video Player
+                </button>
+              ) : vlcUri ? (
                 <a
                   href={vlcUri}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-white/15 px-3 py-1.5 text-xs font-medium text-white"
                 >
                   Open in VLC
                 </a>
-              )}
+              ) : null}
               <button
                 type="button"
                 onClick={() => void exitCinemaFullscreen()}
@@ -789,14 +799,22 @@ export function UniversalMediaPlayer({
                 <Play className="w-4 h-4 fill-current" />
                 Play in TV Browser
               </button>
-              {tvIntentUri && (
+              {onOpenExternalPlayer ? (
+                <button
+                  type="button"
+                  onClick={onOpenExternalPlayer}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 px-3.5 py-2 text-xs font-semibold text-amber-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-white"
+                >
+                  Open in Video Player
+                </button>
+              ) : tvIntentUri ? (
                 <a
                   href={tvIntentUri}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-zinc-900 hover:bg-zinc-800 px-3.5 py-2 text-xs font-medium text-sky-300 focus-visible:ring-2 focus-visible:ring-white"
                 >
                   Open in TV Player
                 </a>
-              )}
+              ) : null}
               {vlcUri && (
                 <a
                   href={vlcUri}
@@ -1118,14 +1136,22 @@ export function UniversalMediaPlayer({
         <div className="mx-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200 flex flex-wrap items-center justify-between gap-2">
           <span>{statusError}</span>
           <div className="flex flex-wrap items-center gap-2">
-            {vlcUri && (
+            {onOpenExternalPlayer ? (
+              <button
+                type="button"
+                onClick={onOpenExternalPlayer}
+                className="inline-flex items-center gap-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-white/15 px-2.5 py-1 text-xs font-semibold text-white cursor-pointer"
+              >
+                Open in Video Player
+              </button>
+            ) : vlcUri ? (
               <a
                 href={vlcUri}
                 className="inline-flex items-center gap-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-white/15 px-2.5 py-1 text-xs font-semibold text-white"
               >
                 Open in VLC
               </a>
-            )}
+            ) : null}
             <button
               type="button"
               onClick={() => void startSession(requestedSeek)}

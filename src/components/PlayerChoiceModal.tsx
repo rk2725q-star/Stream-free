@@ -18,6 +18,7 @@ import QRCode from 'qrcode';
 import { toast } from 'sonner';
 import { useCatalog } from '../context/CatalogContext';
 import {
+  buildExternalPlayerOptions,
   buildServerPlaylistUrl,
   buildShortTvStreamUrl,
   buildVlcLaunchUri,
@@ -164,7 +165,7 @@ export function PlayerChoiceModal() {
   const modeOptions: Array<{ value: PlaybackMode; label: string }> = [
     { value: 'ask', label: 'Always Ask' },
     { value: 'browser', label: 'Always Browser' },
-    { value: 'vlc', label: 'Always VLC' },
+    { value: 'vlc', label: 'Always Player' },
   ];
 
   const audioSummary = useMemo(() => {
@@ -413,16 +414,14 @@ export function PlayerChoiceModal() {
                   </div>
                   <div className="min-w-0">
                     <span className="block text-sm font-semibold whitespace-nowrap">
-                      {selectedEpisode ? `Play Ep ${selectedEpisode.episodeNumber} in VLC` : 'Play in VLC'}
+                      {selectedEpisode ? `Play Ep ${selectedEpisode.episodeNumber} in Video Player` : 'Play in Video Player'}
                     </span>
                     <span className="block text-xs text-zinc-400 truncate">
                       {preparingVlc
                         ? 'Resolving direct stream...'
-                        : hlsTranscodeReady
-                          ? 'Direct hardware decode in VLC'
-                          : isMultiAudio
-                            ? 'Hardware AC3/DTS decode in VLC'
-                            : 'Direct stream in VLC app'}
+                        : isMultiAudio
+                          ? 'Choose VLC, MX, TV or PC Player (5.1/Multi)'
+                          : 'Choose VLC, MX, PotPlayer, TV Player'}
                     </span>
                   </div>
                 </button>
@@ -512,10 +511,11 @@ export function PlayerChoiceModal() {
         )}
       </AnimatePresence>
 
-      {/* Reliable Mobile, Laptop & Android TV VLC Launcher Card */}
+      {/* Universal Mobile, PC & Smart TV External Video Player Chooser */}
       <AnimatePresence>
         {pendingVlcPrompt && (() => {
           const vlcInfo = buildVlcLaunchUri(pendingVlcPrompt.directUrl, pendingVlcPrompt.title);
+          const playerOptions = buildExternalPlayerOptions(pendingVlcPrompt.directUrl, pendingVlcPrompt.title);
           const isDesktop = vlcInfo.platform === 'desktop';
           const isTv = vlcInfo.platform === 'android_tv';
           const computedTv =
@@ -527,15 +527,12 @@ export function PlayerChoiceModal() {
                   pendingVlcPrompt.episodeId,
                   catalogItems,
                 );
-          const desktopDirectVlcHref = computedTv
-            ? `vlc://${computedTv.shortUrl}`
-            : vlcInfo.uri;
           return (
             <motion.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 20 }}
-              className="fixed bottom-4 inset-x-4 sm:left-auto sm:right-6 sm:w-md z-50 rounded-2xl border border-zinc-700 bg-zinc-950/95 backdrop-blur-xl p-4 shadow-2xl space-y-3"
+              className="fixed bottom-4 inset-x-4 sm:left-auto sm:right-6 sm:w-md z-50 rounded-2xl border border-zinc-700 bg-zinc-950/95 backdrop-blur-xl p-4 shadow-2xl space-y-3 max-h-[85dvh] overflow-y-auto"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
@@ -548,7 +545,7 @@ export function PlayerChoiceModal() {
                       ) : (
                         <ExternalLink className="w-3.5 h-3.5" />
                       )}
-                      {vlcInfo.platformLabel} Ready
+                      Choose Video Player · {vlcInfo.platformLabel}
                     </p>
                     {computedTv && (
                       <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 font-mono text-[11px] font-bold text-amber-300">
@@ -563,7 +560,7 @@ export function PlayerChoiceModal() {
                 <button
                   type="button"
                   onClick={dismissVlcPrompt}
-                  aria-label="Dismiss VLC launch prompt"
+                  aria-label="Dismiss video player chooser"
                   className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-900 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
                   <X className="w-4 h-4" />
@@ -573,29 +570,25 @@ export function PlayerChoiceModal() {
               <div className="flex flex-wrap items-center gap-2">
                 {!isDesktop ? (
                   <>
-                    <a
-                      href={vlcInfo.uri}
-                      onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
-                      className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                    >
-                      <Play className="w-4 h-4 fill-white" />
-                      {isTv ? 'Open VLC (Android TV)' : 'Open VLC'}
-                    </a>
-                    {vlcInfo.chooserUri && (
+                    {vlcInfo.chooserUri ? (
                       <a
                         href={vlcInfo.chooserUri}
-                        className="min-h-11 px-3 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                        onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                        className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                       >
-                        {isTv ? 'TV Player Chooser' : 'Other App'}
+                        <Play className="w-4 h-4 fill-white" />
+                        {isTv ? 'All TV Video Players (Popup)' : 'All Video Players (Popup)'}
+                      </a>
+                    ) : (
+                      <a
+                        href={vlcInfo.uri}
+                        onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                        className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                      >
+                        <Play className="w-4 h-4 fill-white" />
+                        Open Video Player
                       </a>
                     )}
-                    <a
-                      href={vlcInfo.altUri}
-                      onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
-                      className="min-h-11 px-3 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                    >
-                      vlc://
-                    </a>
                     <button
                       type="button"
                       onClick={() => {
@@ -605,14 +598,14 @@ export function PlayerChoiceModal() {
                           pendingVlcPrompt.contentId,
                           pendingVlcPrompt.episodeId,
                           false,
-                          'xspf',
+                          'm3u',
                         );
-                        toast.success('.xspf playlist downloaded — open with VLC');
+                        toast.success('.m3u playlist downloaded — open with any player');
                       }}
                       className="min-h-11 px-3 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      .xspf
+                      .m3u
                     </button>
                   </>
                 ) : (
@@ -626,21 +619,33 @@ export function PlayerChoiceModal() {
                           pendingVlcPrompt.contentId,
                           pendingVlcPrompt.episodeId,
                           false,
-                          'xspf',
+                          'm3u',
                         );
-                        toast.success('VLC (.xspf) playlist downloaded — open with VLC Player!');
+                        toast.success('.m3u ready — opens your PC default or "Open with" video player!');
                       }}
                       className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
-                      <Download className="w-4 h-4" />
-                      Open .xspf in VLC
+                      <Play className="w-4 h-4 fill-white" />
+                      System / Any PC Player (.m3u)
                     </button>
-                    <a
-                      href={desktopDirectVlcHref}
-                      className="min-h-11 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-medium inline-flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        downloadVlcPlaylistFile(
+                          pendingVlcPrompt.directUrl,
+                          pendingVlcPrompt.title,
+                          pendingVlcPrompt.contentId,
+                          pendingVlcPrompt.episodeId,
+                          false,
+                          'xspf',
+                        );
+                        toast.success('VLC (.xspf) playlist ready — open with VLC Player!');
+                      }}
+                      className="min-h-11 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-100 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
-                      vlc:// Direct
-                    </a>
+                      <Download className="w-3.5 h-3.5 text-amber-400" />
+                      VLC (.xspf)
+                    </button>
                   </>
                 )}
 
@@ -652,8 +657,8 @@ export function PlayerChoiceModal() {
                       await navigator.clipboard.writeText(copyTarget);
                       toast.success(
                         computedTv
-                          ? `Short URL copied (${computedTv.shortUrl}) — press Ctrl+N in VLC & paste!`
-                          : 'Stream URL copied — press Ctrl+N in VLC & paste!',
+                          ? `Short URL copied (${computedTv.shortUrl}) — paste in any player!`
+                          : 'Stream URL copied — paste in any player!',
                       );
                     } catch {
                       toast.error('Unable to copy link');
@@ -678,6 +683,26 @@ export function PlayerChoiceModal() {
                   <Tv className="w-3.5 h-3.5" />
                   TV Code
                 </button>
+              </div>
+
+              {/* Direct 1-Tap Installed App Launchers Grid */}
+              <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Or Launch Installed Player Directly
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                  {playerOptions.map((pl) => (
+                    <a
+                      key={pl.id}
+                      href={pl.href}
+                      onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                      className="rounded-lg border border-zinc-800 bg-zinc-900/90 hover:bg-zinc-800 px-2.5 py-2 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                    >
+                      <span className="block text-xs font-semibold text-white truncate">{pl.label}</span>
+                      <span className="block text-[10px] text-zinc-400 truncate">{pl.subtitle}</span>
+                    </a>
+                  ))}
+                </div>
               </div>
 
               {isDesktop ? (

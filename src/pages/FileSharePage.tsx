@@ -19,6 +19,7 @@ import {
   Tv,
   Upload,
 } from 'lucide-react';
+import { usePlayback } from '../context/PlaybackContext';
 
 import type { StreamAudioTrack } from '../types/streamvault';
 
@@ -95,6 +96,7 @@ function isMediaFile(mimeType: string, fileName: string): boolean {
 }
 
 export function FileSharePage({ onNavigate }: FileSharePageProps) {
+  const { openExternalPlayerUrl } = usePlayback();
   const [activeTab, setActiveTab] = useState<'upload' | 'url'>('upload');
   const [links, setLinks] = useState<PermanentFileRecord[]>([]);
   const [loadingList, setLoadingList] = useState(true);
@@ -597,6 +599,21 @@ export function FileSharePage({ onNavigate }: FileSharePageProps) {
                         <Play className="w-3.5 h-3.5" />
                         {media ? 'Open Player' : 'Open File'}
                       </button>
+
+                      {media && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openExternalPlayerUrl(urls.streamUrl, item.fileName, {
+                              proxyUrl: urls.playlistUrl,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/15 hover:bg-amber-500/25 px-3 py-1.5 text-xs font-semibold text-amber-200 transition cursor-pointer"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                          Video Player
+                        </button>
+                      )}
 
                       <button
                         type="button"

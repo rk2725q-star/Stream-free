@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { PermanentFileRecord } from './FileSharePage';
 import { UniversalMediaPlayer } from '../components/UniversalMediaPlayer';
-import { buildVlcLaunchUri } from '../context/PlaybackContext';
+import { buildVlcLaunchUri, usePlayback } from '../context/PlaybackContext';
 
 interface PublicFileViewerPageProps {
   code: string;
@@ -51,6 +51,7 @@ function isBrowserFriendlyVideo(mimeType: string, fileName: string): boolean {
 }
 
 export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageProps) {
+  const { openExternalPlayerUrl } = usePlayback();
   const [record, setRecord] = useState<PermanentFileRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
@@ -229,6 +230,11 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
                   vlcUri={vlcUri}
                   playlistUrl={playlistUrl}
                   tvIntentUri={androidIntentUri}
+                  onOpenExternalPlayer={() =>
+                    openExternalPlayerUrl(streamUrl, record.fileName, {
+                      proxyUrl: playlistUrl,
+                    })
+                  }
                 />
               )
             )}
@@ -279,20 +285,25 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
                 Download File ({formatBytes(record.sizeBytes)})
               </a>
 
+              <button
+                type="button"
+                onClick={() =>
+                  openExternalPlayerUrl(streamUrl, record.fileName, {
+                    proxyUrl: playlistUrl,
+                  })
+                }
+                className="inline-flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 px-4 py-2.5 text-sm font-semibold text-amber-200 transition cursor-pointer"
+              >
+                <Tv className="w-4 h-4 text-amber-400" />
+                Play in Video Player
+              </button>
+
               <a
                 href={vlcUri}
                 className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-zinc-900 hover:bg-zinc-800 px-4 py-2.5 text-sm font-medium text-white transition"
               >
-                <Tv className="w-4 h-4 text-amber-400" />
+                <ExternalLink className="w-4 h-4 text-zinc-300" />
                 Open in VLC
-              </a>
-
-              <a
-                href={androidIntentUri}
-                className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-zinc-900 hover:bg-zinc-800 px-4 py-2.5 text-sm font-medium text-white transition"
-              >
-                <Tv className="w-4 h-4 text-sky-400" />
-                TV / System Player (JioBox)
               </a>
 
               <a

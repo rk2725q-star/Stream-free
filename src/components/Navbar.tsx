@@ -432,7 +432,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                             [
                               { value: 'ask', label: 'Ask' },
                               { value: 'browser', label: 'Browser' },
-                              { value: 'vlc', label: 'VLC' },
+                              { value: 'vlc', label: 'Player' },
                             ] as Array<{ value: PlaybackMode; label: string }>
                           ).map((mode) => (
                             <button
@@ -555,7 +555,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                   [
                     { value: 'ask', label: 'Always Ask' },
                     { value: 'browser', label: 'Browser' },
-                    { value: 'vlc', label: 'VLC' },
+                    { value: 'vlc', label: 'Player' },
                   ] as Array<{ value: PlaybackMode; label: string }>
                 ).map((mode) => (
                   <button

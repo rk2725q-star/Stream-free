@@ -404,7 +404,7 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
   const playerModes: Array<{ value: PlaybackMode; label: string }> = [
     { value: 'ask', label: 'Always Ask' },
     { value: 'browser', label: 'Browser' },
-    { value: 'vlc', label: 'VLC' },
+    { value: 'vlc', label: 'Video Player' },
   ];
 
   const displayedSeason = seasons[browseSeasonIdx] ?? seasons[0];
@@ -563,10 +563,10 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               >
                 <ExternalLink className="w-4 h-4" />
                 {probingStream && !effectiveProbe
-                  ? 'Preparing VLC...'
+                  ? 'Preparing Player...'
                   : activeEpisode
-                    ? `Ep ${activeEpisode.episodeNumber} in VLC`
-                    : 'Open in VLC'}
+                    ? `Ep ${activeEpisode.episodeNumber} in Video Player`
+                    : 'Play in Video Player'}
               </button>
               <button
                 type="button"

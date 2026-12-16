@@ -1610,7 +1610,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
-                        Play in VLC
+                        Play in Video Player
                       </button>
                       <a
                         href={torrentNotice.streamUrl}
