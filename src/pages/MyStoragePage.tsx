@@ -15,6 +15,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Radio,
   ShieldCheck,
   Sparkles,
   Star,
@@ -255,7 +256,38 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     error?: string;
     needsTorrentFileOrMagnet?: boolean;
     fallbackTitle?: string;
+    isLive?: boolean;
+    type?: 'movie' | 'series' | 'live';
+    language?: string;
+    industry?: string;
+    genre?: string[];
+    duration?: string;
+    description?: string;
   }) => {
+    if (data.kind === 'live_channel') {
+      setType('live');
+      if (data.title && !title.trim()) setTitle(data.title);
+      if (data.year) setYear(data.year);
+      if (data.language && !customLanguage.trim()) setCustomLanguage(data.language);
+      if (data.industry && !customIndustry.trim()) setCustomIndustry(data.industry);
+      if (Array.isArray(data.genre) && data.genre.length > 0 && customGenres.length === 0) {
+        setCustomGenres(data.genre);
+      }
+      if (data.duration && !customDuration.trim()) setCustomDuration(data.duration);
+      if (data.description && !customDescription.trim()) setCustomDescription(data.description);
+      if (data.quality) setQualityChoice(data.quality);
+      setUrlDetectedPrint('HD');
+      setPrintChoice('auto');
+      setTorrentNotice({
+        status: 'ready',
+        message: `Live TV channel ready (${data.title || 'Live Channel'}) — extracted HLS .m3u8 stream for Browser Fullscreen, VLC & TV Players!`,
+        fileName: data.title,
+        streamUrl: data.streamUrl,
+      });
+      toast.success(`Live channel detected: ${data.title || 'Live TV'}`);
+      return;
+    }
+
     if (data.kind === 'telegram_vault') {
       if (data.found && data.streamUrl) {
         setStreamUrl(data.streamUrl);
@@ -369,13 +401,15 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     [effectiveStreamUrl],
   );
   const autoDetectedPrint: 'HD' | 'HQ' | 'unknown' =
-    localUrlPrint !== 'unknown'
-      ? localUrlPrint
-      : urlDetectedPrint !== 'unknown'
-        ? urlDetectedPrint
-        : isAutoPreviewFresh && autoPreview?.printType && autoPreview.printType !== 'unknown'
-          ? autoPreview.printType
-          : 'unknown';
+    type === 'live' || /(?:famelack\.com\/tv\/|\.m3u8(\?|$))/i.test(effectiveStreamUrl)
+      ? 'HD'
+      : localUrlPrint !== 'unknown'
+        ? localUrlPrint
+        : urlDetectedPrint !== 'unknown'
+          ? urlDetectedPrint
+          : isAutoPreviewFresh && autoPreview?.printType && autoPreview.printType !== 'unknown'
+            ? autoPreview.printType
+            : 'unknown';
   const effectivePrintType: 'HD' | 'HQ' | 'unknown' =
     printChoice !== 'auto' ? printChoice : autoDetectedPrint;
   const displaySizeLabel = formatBytesCompact(
@@ -395,21 +429,24 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const inspectOrResolveInput = async (rawValue: string) => {
     const val = rawValue.trim();
     if (!user || !val) return;
+    const isLiveLink = /https?:\/\/(?:www\.)?famelack\.com\/tv\//i.test(val);
     const isTelegramLink =
       /^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)\d+/i.test(val) ||
       /^https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/\d+|[A-Za-z0-9_]{3,64})\/\d+/i.test(val);
     const isTorrentOrMagnet =
       /^magnet:\?xt=urn:btih:/i.test(val) || /\.torrent(\?|$)|attachment\.php/i.test(val);
-    if (!isTorrentOrMagnet && !isTelegramLink) {
+    if (!isTorrentOrMagnet && !isTelegramLink && !isLiveLink) {
       setTorrentNotice(null);
       return;
     }
 
     setTorrentNotice({
       status: 'resolving',
-      message: isTelegramLink
-        ? 'Checking Telegram Vault channel file metadata...'
-        : 'Parsing torrent metadata & checking Custom Torrent Engine...',
+      message: isLiveLink
+        ? 'Resolving Live TV channel metadata & HLS stream...'
+        : isTelegramLink
+          ? 'Checking Telegram Vault channel file metadata...'
+          : 'Parsing torrent metadata & checking Custom Torrent Engine...',
     });
     try {
       const res = await fetch('/api/torrent/resolve', {
@@ -1321,6 +1358,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
               [
                 { value: 'movie', label: 'Movie', icon: Film },
                 { value: 'series', label: 'Series', icon: Tv },
+                { value: 'live', label: 'Live TV', icon: Radio },
               ] as const
             ).map((opt) => {
               const Icon = opt.icon;
@@ -1346,7 +1384,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
             <div className="md:col-span-5">
               <label htmlFor="user-title-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                1. Movie / Series Name
+                {type === 'live' ? '1. Live Channel Name' : '1. Movie / Series Name'}
               </label>
               <input
                 id="user-title-input"
@@ -1354,7 +1392,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                 required
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Vikram, Interstellar, Breaking Bad"
+                placeholder={
+                  type === 'live'
+                    ? 'e.g. Star Vijay UK, BBC One, Sun TV'
+                    : 'e.g. Vikram, Interstellar, Breaking Bad'
+                }
                 className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-600"
               />
             </div>
@@ -1375,10 +1417,12 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
               />
             </div>
 
-            {type === 'movie' && (
+            {type !== 'series' && (
               <div className="md:col-span-5">
                 <label htmlFor="user-stream-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  3. Stream URL, Magnet Link, or .torrent
+                  {type === 'live'
+                    ? '3. Live Channel / .m3u8 URL (e.g. famelack.com)'
+                    : '3. Stream URL, Magnet Link, or .torrent'}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -2345,6 +2389,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
             {displayedItems.map((item) => {
               const isSeries = item.type === 'series';
+              const isLive = item.type === 'live';
               const isOwner = item.uploadedByUid === user.uid;
               const runtimeLabel = isSeries ? summarizeSeriesDuration(item.seasons) : item.duration;
               return (
@@ -2393,18 +2438,32 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <div className="space-y-1">
                       <h3 className="text-sm font-semibold text-white truncate">{item.title}</h3>
                       <p className="text-xs text-zinc-400 flex items-center gap-1.5 truncate">
-                        <span className={isSeries ? 'text-amber-400 font-semibold' : 'text-zinc-300'}>
-                          {isSeries ? 'Series' : 'Movie'}
+                        <span
+                          className={
+                            isLive
+                              ? 'text-red-400 font-semibold'
+                              : isSeries
+                                ? 'text-amber-400 font-semibold'
+                                : 'text-zinc-300'
+                          }
+                        >
+                          {isLive ? 'Live TV' : isSeries ? 'Series' : 'Movie'}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono-tabular">{item.year}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono-tabular">
-                          <Star className="w-3 h-3 fill-amber-400" />
-                          {item.imdb.toFixed(1)}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate">{runtimeLabel}</span>
+                        {isLive ? (
+                          <span className="truncate text-red-300 font-medium">{runtimeLabel || 'LIVE 24/7'}</span>
+                        ) : (
+                          <>
+                            <span className="font-mono-tabular">{item.year}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono-tabular">
+                              <Star className="w-3 h-3 fill-amber-400" />
+                              {item.imdb.toFixed(1)}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="truncate">{runtimeLabel}</span>
+                          </>
+                        )}
                       </p>
                       <p className="text-[11px] text-zinc-500 truncate">{item.language}</p>
                     </div>

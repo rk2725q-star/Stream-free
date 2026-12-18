@@ -23,6 +23,11 @@ import {
   type StreamQuality,
 } from './lib/communityMetadata.js';
 import {
+  isFamelackUrl,
+  isLiveChannelUrlHint,
+  resolveFamelackChannel,
+} from './lib/liveChannels.js';
+import {
   extractReleaseDetailsFromName,
   parseMagnetUri,
   parseTorrentBuffer,
@@ -557,7 +562,7 @@ export interface ServerBackupStreamSource {
 interface ServerContentItem {
   id: string;
   title: string;
-  type: 'movie' | 'series';
+  type: 'movie' | 'series' | 'live';
   year: number;
   imdb: number;
   duration: string;
@@ -617,9 +622,10 @@ function validateServerContentPayload(
   if (title.length < 1 || title.length > 160) {
     return { error: 'Title must be between 1 and 160 characters.' };
   }
-  const type = b.type === 'series' ? 'series' : b.type === 'movie' ? 'movie' : null;
+  const type =
+    b.type === 'live' ? 'live' : b.type === 'series' ? 'series' : b.type === 'movie' ? 'movie' : null;
   if (!type) {
-    return { error: 'Type must be movie or series.' };
+    return { error: 'Type must be movie, series, or live.' };
   }
   const year = Number(b.year);
   if (!Number.isInteger(year) || year < 1900 || year > 2100) {
@@ -2674,16 +2680,21 @@ export async function createStreamVaultApp(): Promise<Express> {
     };
     const cleanTitle = typeof title === 'string' ? title.trim() : '';
     const parsedYear = Number(year);
-    const parsedType = type === 'series' ? 'series' : 'movie';
+    const cleanStream = typeof streamUrl === 'string' ? streamUrl.trim() : '';
+    const parsedType =
+      type === 'live' || (type !== 'series' && isFamelackUrl(cleanStream))
+        ? 'live'
+        : type === 'series'
+          ? 'series'
+          : 'movie';
     if (!cleanTitle || cleanTitle.length > 160) {
-      res.status(400).json({ error: 'Enter a valid movie or series title.' });
+      res.status(400).json({ error: 'Enter a valid movie, series, or live channel title.' });
       return;
     }
     if (!Number.isInteger(parsedYear) || parsedYear < 1900 || parsedYear > 2100) {
       res.status(400).json({ error: 'Enter a valid release year (1900–2100).' });
       return;
     }
-    const cleanStream = typeof streamUrl === 'string' ? streamUrl.trim() : '';
     const [metadata, probedQuality] = await Promise.all([
       fetchAutoMetadata({
         title: cleanTitle,
@@ -2726,12 +2737,17 @@ export async function createStreamVaultApp(): Promise<Express> {
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
-    const rawType = body.type === 'series' ? 'series' : 'movie';
-    const rawYear = Number(body.year);
     let rawStreamUrl = typeof body.streamUrl === 'string' ? body.streamUrl.trim() : '';
+    const rawType =
+      body.type === 'live' || (body.type !== 'series' && isFamelackUrl(rawStreamUrl))
+        ? 'live'
+        : body.type === 'series'
+          ? 'series'
+          : 'movie';
+    const rawYear = Number(body.year);
 
     if (!rawTitle || rawTitle.length > 160) {
-      res.status(400).json({ error: 'Movie or Series name is required (max 160 characters).' });
+      res.status(400).json({ error: 'Title is required (max 160 characters).' });
       return;
     }
     if (!Number.isInteger(rawYear) || rawYear < 1900 || rawYear > 2100) {
@@ -2823,7 +2839,10 @@ export async function createStreamVaultApp(): Promise<Express> {
       bodyPrint ||
       (probedQuality.printType === 'HQ' || autoMeta?.printType === 'HQ'
         ? 'HQ'
-        : probedQuality.printType === 'HD' || autoMeta?.printType === 'HD'
+        : probedQuality.printType === 'HD' ||
+            autoMeta?.printType === 'HD' ||
+            rawType === 'live' ||
+            isLiveChannelUrlHint(rawStreamUrl)
           ? 'HD'
           : undefined);
     const hasExplicitEmptyThumbnail =
@@ -2891,17 +2910,19 @@ export async function createStreamVaultApp(): Promise<Express> {
         imdb:
           typeof body.imdb === 'number' && !Number.isNaN(body.imdb)
             ? body.imdb
-            : autoMeta?.imdb ?? 7.2,
+            : autoMeta?.imdb ?? (rawType === 'live' ? 8.0 : 7.2),
         duration:
           typeof body.duration === 'string' && body.duration.trim()
             ? body.duration.trim()
-            : rawType === 'series'
-              ? seriesDurationSummary || '1 Season · 1 Ep'
-              : autoMeta?.duration || '2h 05m',
+            : rawType === 'live'
+              ? autoMeta?.duration || 'LIVE 24/7'
+              : rawType === 'series'
+                ? seriesDurationSummary || '1 Season · 1 Ep'
+                : autoMeta?.duration || '2h 05m',
         genre:
           Array.isArray(body.genre) && body.genre.length > 0
             ? body.genre
-            : autoMeta?.genre || ['Drama'],
+            : autoMeta?.genre || (rawType === 'live' ? ['Live TV', 'Entertainment'] : ['Drama']),
         language: finalLanguage,
         industry: finalIndustry,
         ...(finalCollections && finalCollections.length > 0 ? { collections: finalCollections } : {}),
@@ -3113,7 +3134,14 @@ export async function createStreamVaultApp(): Promise<Express> {
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const rawTitle = typeof body.title === 'string' ? body.title.trim() : existing.title;
-    const rawType = body.type === 'series' ? 'series' : body.type === 'movie' ? 'movie' : existing.type;
+    const rawType =
+      body.type === 'live'
+        ? 'live'
+        : body.type === 'series'
+          ? 'series'
+          : body.type === 'movie'
+            ? 'movie'
+            : existing.type;
     const rawYear = body.year !== undefined ? Number(body.year) : existing.year;
     let rawStreamUrl =
       typeof body.streamUrl === 'string' && body.streamUrl.trim()
@@ -3890,6 +3918,30 @@ export async function createStreamVaultApp(): Promise<Express> {
           return;
         }
       } else {
+        if (isFamelackUrl(input)) {
+          const liveInfo = await resolveFamelackChannel(input).catch(() => null);
+          if (liveInfo) {
+            res.json({
+              kind: 'live_channel',
+              isLive: true,
+              streamUrl: liveInfo.streamUrl,
+              pageUrl: input,
+              title: liveInfo.title,
+              type: 'live',
+              year: new Date().getFullYear(),
+              language: liveInfo.languageLabel,
+              industry: liveInfo.industry,
+              genre: liveInfo.genre,
+              duration: 'LIVE 24/7',
+              quality: '1080p',
+              printType: 'HD',
+              description: liveInfo.description,
+              youtubeUrl: liveInfo.youtubeUrl || undefined,
+              channelKind: liveInfo.kind,
+            });
+            return;
+          }
+        }
         // Inspect HTTP/HTTPS link: could be a .torrent download URL OR direct video/HLS stream
         try {
           const { response, finalUrl } = await fetchWithSafeRedirects(input, {
@@ -5135,6 +5187,13 @@ export async function createStreamVaultApp(): Promise<Express> {
       return { url, kind, extractedFromHtml };
     };
 
+    if (isFamelackUrl(trimmed)) {
+      const liveInfo = await resolveFamelackChannel(trimmed).catch(() => null);
+      if (liveInfo && liveInfo.kind !== 'embed' && liveInfo.streamUrl) {
+        return storeAndReturn(liveInfo.streamUrl, 'hls', true);
+      }
+    }
+
     try {
       const { response, finalUrl } = await fetchWithSafeRedirects(trimmed, {
         method: 'GET',
@@ -5686,6 +5745,27 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (knownEmbed) {
       sendProbeResult({ kind: 'embed', embedUrl: knownEmbed, directUrl: streamUrl });
       return;
+    }
+
+    if (isFamelackUrl(streamUrl)) {
+      const liveInfo = await resolveFamelackChannel(streamUrl).catch(() => null);
+      if (liveInfo) {
+        if (liveInfo.kind === 'embed' && liveInfo.youtubeUrl) {
+          const ytEmbed = detectKnownEmbedUrl(liveInfo.youtubeUrl);
+          if (ytEmbed) {
+            sendProbeResult({ kind: 'embed', embedUrl: ytEmbed, directUrl: liveInfo.youtubeUrl });
+            return;
+          }
+        } else if (liveInfo.streamUrl) {
+          sendProbeResult({
+            kind: 'hls',
+            directUrl: liveInfo.streamUrl,
+            proxyUrl: `/api/stream-proxy/${encodeURIComponent(id)}${epSuffix}`,
+            extractedFromHtml: true,
+          });
+          return;
+        }
+      }
     }
 
     const lower = streamUrl.toLowerCase();

@@ -87,7 +87,7 @@ export function buildUniqueTvCodeMap(
     id: string;
     title: string;
     createdAtMs?: number;
-    type?: 'movie' | 'series';
+    type?: 'movie' | 'series' | 'live';
     seasons?: ReadonlyArray<{ episodes: ReadonlyArray<{ id: string }> }>;
   }>,
 ): Map<string, string> {
@@ -131,7 +131,7 @@ export function getUniqueTvCodeForContent(
     id: string;
     title: string;
     createdAtMs?: number;
-    type?: 'movie' | 'series';
+    type?: 'movie' | 'series' | 'live';
     seasons?: ReadonlyArray<{ episodes: ReadonlyArray<{ id: string }> }>;
   }>,
   contentId: string,

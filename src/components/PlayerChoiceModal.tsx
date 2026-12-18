@@ -240,7 +240,13 @@ export function PlayerChoiceModal() {
                   </div>
                   <div className="min-w-0">
                     <p className="text-xs font-medium text-zinc-400">
-                      {choiceRequest.content.type === 'series' ? (
+                      {choiceRequest.content.type === 'live' ? (
+                        <>
+                          <span className="text-red-400 font-semibold">Live TV</span>
+                          {' · '}
+                          {choiceRequest.content.duration || 'LIVE 24/7'}
+                        </>
+                      ) : choiceRequest.content.type === 'series' ? (
                         <>
                           <span className="text-amber-400 font-semibold">Series</span>
                           {' · '}
@@ -392,7 +398,11 @@ export function PlayerChoiceModal() {
                   </div>
                   <div className="min-w-0">
                     <span className="block text-sm font-semibold whitespace-nowrap">
-                      {selectedEpisode ? `Play Ep ${selectedEpisode.episodeNumber} in Browser` : 'Play in Browser'}
+                      {choiceRequest.content.type === 'live'
+                        ? 'Watch Live Fullscreen'
+                        : selectedEpisode
+                          ? `Play Ep ${selectedEpisode.episodeNumber} in Browser`
+                          : 'Play in Browser'}
                     </span>
                     <span className="block text-xs text-red-100/90 truncate">
                       Landscape full-screen cover
@@ -433,9 +443,10 @@ export function PlayerChoiceModal() {
                     Default Player Setting
                   </span>
                   <div className="flex items-center gap-3">
-                    {!/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(
-                      selectedEpisode?.streamUrl || choiceRequest.content.streamUrl,
-                    ) && (
+                    {choiceRequest.content.type !== 'live' &&
+                      !/\.m3u8(\?|$)|youtube\.com|youtu\.be|vimeo\.com/i.test(
+                        selectedEpisode?.streamUrl || choiceRequest.content.streamUrl,
+                      ) && (
                       <button
                         type="button"
                         onClick={() =>
@@ -545,7 +556,7 @@ export function PlayerChoiceModal() {
                       ) : (
                         <ExternalLink className="w-3.5 h-3.5" />
                       )}
-                      Choose Video Player · {vlcInfo.platformLabel}
+                      Detected: {vlcInfo.device.browserName} · {vlcInfo.device.osName}
                     </p>
                     {computedTv && (
                       <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 font-mono text-[11px] font-bold text-amber-300">
@@ -570,23 +581,35 @@ export function PlayerChoiceModal() {
               <div className="flex flex-wrap items-center gap-2">
                 {!isDesktop ? (
                   <>
-                    {vlcInfo.chooserUri ? (
+                    {vlcInfo.chooserUri && vlcInfo.device.supportsAndroidIntent ? (
                       <a
                         href={vlcInfo.chooserUri}
-                        onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                        onClick={() => window.setTimeout(dismissVlcPrompt, 450)}
                         className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                       >
                         <Play className="w-4 h-4 fill-white" />
-                        {isTv ? 'All TV Video Players (Popup)' : 'All Video Players (Popup)'}
+                        {isTv ? 'System Video Players (TV Popup)' : 'System Video Players (Popup)'}
                       </a>
                     ) : (
                       <a
-                        href={vlcInfo.uri}
-                        onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                        href={vlcInfo.device.isTizen || vlcInfo.device.isWebOs ? vlcInfo.cleanUrl : vlcInfo.uri}
+                        onClick={() => window.setTimeout(dismissVlcPrompt, 450)}
                         className="flex-1 min-h-11 px-4 py-2.5 rounded-xl bg-[#E50914] hover:bg-[#c80812] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                       >
                         <Play className="w-4 h-4 fill-white" />
-                        Open Video Player
+                        {vlcInfo.device.isTizen || vlcInfo.device.isWebOs
+                          ? 'Launch TV System Player'
+                          : 'Open Video Player'}
+                      </a>
+                    )}
+                    {vlcInfo.systemPlayerUri && vlcInfo.device.supportsAndroidIntent && (
+                      <a
+                        href={vlcInfo.systemPlayerUri}
+                        onClick={() => window.setTimeout(dismissVlcPrompt, 450)}
+                        className="min-h-11 px-3 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-amber-300 text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Tv className="w-3.5 h-3.5" />
+                        {vlcInfo.device.isJioBox ? 'JioPhotos / System' : 'System / Gallery'}
                       </a>
                     )}
                     <button
@@ -688,14 +711,16 @@ export function PlayerChoiceModal() {
               {/* Direct 1-Tap Installed App Launchers Grid */}
               <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Or Launch Installed Player Directly
+                  {isTv
+                    ? 'TV & System Players (Use "System Popup" above for JioPhotos / native TV apps)'
+                    : 'Or Launch Player / System Chooser'}
                 </p>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                   {playerOptions.map((pl) => (
                     <a
                       key={pl.id}
                       href={pl.href}
-                      onClick={() => window.setTimeout(dismissVlcPrompt, 350)}
+                      onClick={() => window.setTimeout(dismissVlcPrompt, 450)}
                       className="rounded-lg border border-zinc-800 bg-zinc-900/90 hover:bg-zinc-800 px-2.5 py-2 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
                       <span className="block text-xs font-semibold text-white truncate">{pl.label}</span>

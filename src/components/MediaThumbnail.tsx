@@ -49,6 +49,7 @@ export function MediaThumbnail({
 
   const palette = pickCinemaPalette(title || 'StreamVault');
   const isSeries = mediaType === 'series';
+  const isLive = mediaType === 'live';
 
   if (!src || failed) {
     if (variant === 'compact') {
@@ -57,7 +58,9 @@ export function MediaThumbnail({
           className={`w-full h-full bg-linear-to-br ${palette} flex items-center justify-center p-1.5 text-center ${className}`}
           aria-label={alt}
         >
-          {isSeries ? (
+          {isLive ? (
+            <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" />
+          ) : isSeries ? (
             <Tv className="w-4 h-4 text-amber-400/80" />
           ) : (
             <Film className="w-4 h-4 text-zinc-400" />
@@ -91,19 +94,23 @@ export function MediaThumbnail({
                 {mediaType && (
                   <span
                     className={`px-1.5 py-0.5 rounded text-[9px] font-bold tracking-wider uppercase border ${
-                      isSeries
-                        ? 'bg-amber-500/15 border-amber-400/35 text-amber-300'
-                        : 'bg-white/10 border-white/15 text-zinc-200'
+                      isLive
+                        ? 'bg-red-500/20 border-red-400/45 text-red-300'
+                        : isSeries
+                          ? 'bg-amber-500/15 border-amber-400/35 text-amber-300'
+                          : 'bg-white/10 border-white/15 text-zinc-200'
                     }`}
                   >
-                    {isSeries ? 'Series' : 'Movie'}
+                    {isLive ? 'Live TV' : isSeries ? 'Series' : 'Movie'}
                   </span>
                 )}
                 {year ? (
                   <span className="text-[10px] font-mono-tabular text-zinc-400">{year}</span>
                 ) : null}
               </div>
-              {isSeries ? (
+              {isLive ? (
+                <Tv className="w-4 h-4 text-red-400/85 shrink-0" />
+              ) : isSeries ? (
                 <Tv className="w-4 h-4 text-amber-400/70 shrink-0" />
               ) : (
                 <Film className="w-4 h-4 text-zinc-400/80 shrink-0" />

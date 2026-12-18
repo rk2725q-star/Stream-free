@@ -1,4 +1,4 @@
-export type ContentType = 'movie' | 'series';
+export type ContentType = 'movie' | 'series' | 'live';
 
 export type StreamQuality = 'SD' | 'HD' | 'FHD' | '4K';
 

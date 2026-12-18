@@ -1402,8 +1402,20 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         ? 'object-cover scale-[1.14]'
         : 'object-contain';
 
-  const playedPct = displayDuration > 0 ? Math.min(100, Math.max(0, (displayCurrentTime / displayDuration) * 100)) : 0;
-  const bufferedPct = displayDuration > 0 ? Math.min(100, Math.max(0, (displayBufferedEnd / displayDuration) * 100)) : 0;
+  const isLiveStream =
+    content.type === 'live' ||
+    (!Number.isFinite(duration) && (probe?.kind === 'hls' || /\.m3u8(\?|$)/i.test(effectiveStreamUrl)));
+  const finiteDuration = Number.isFinite(displayDuration) && displayDuration > 0 ? displayDuration : 0;
+  const playedPct = isLiveStream
+    ? 100
+    : finiteDuration > 0
+      ? Math.min(100, Math.max(0, (displayCurrentTime / finiteDuration) * 100))
+      : 0;
+  const bufferedPct = isLiveStream
+    ? 100
+    : finiteDuration > 0
+      ? Math.min(100, Math.max(0, (displayBufferedEnd / finiteDuration) * 100))
+      : 0;
   const activeQualityLabel =
     selectedQuality === -1
       ? 'Auto'
@@ -1661,14 +1673,15 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
         onPause={() => {
           setPlaying(false);
           const video = videoRef.current;
-          if (video && video.currentTime > 3) {
+          if (!isLiveStream && video && video.currentTime > 3) {
+            const safeDur = Number.isFinite(video.duration) ? video.duration : 0;
             if (episode) {
               try {
                 localStorage.setItem(
                   `sv_progress_${progressStorageId}`,
                   JSON.stringify({
                     position: Math.floor(video.currentTime),
-                    durationSec: Math.floor(video.duration || 0),
+                    durationSec: Math.floor(safeDur),
                     updatedAt: Date.now(),
                   }),
                 );
@@ -1676,7 +1689,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 // Ignore storage quota
               }
             }
-            void saveWatchProgress(content, video.currentTime, video.duration || 0);
+            void saveWatchProgress(content, video.currentTime, safeDur);
           }
         }}
         onEnded={() => {
@@ -1694,12 +1707,13 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           const video = videoRef.current;
           if (!video) return;
           if (!draggingSeek) setCurrentTime(video.currentTime);
-          setDuration(video.duration || 0);
+          const safeDur = Number.isFinite(video.duration) ? video.duration : 0;
+          setDuration(safeDur);
           if (video.buffered.length > 0) {
             setBufferedEnd(video.buffered.end(video.buffered.length - 1));
           }
           const now = Date.now();
-          if (now - lastSyncRef.current > 5000 && video.currentTime > 3) {
+          if (!isLiveStream && now - lastSyncRef.current > 5000 && video.currentTime > 3) {
             lastSyncRef.current = now;
             if (episode) {
               try {
@@ -1707,7 +1721,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                   `sv_progress_${progressStorageId}`,
                   JSON.stringify({
                     position: Math.floor(video.currentTime),
-                    durationSec: Math.floor(video.duration || 0),
+                    durationSec: Math.floor(safeDur),
                     updatedAt: Date.now(),
                   }),
                 );
@@ -1715,7 +1729,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 // Ignore storage quota
               }
             }
-            void saveWatchProgress(content, video.currentTime, video.duration || 0);
+            void saveWatchProgress(content, video.currentTime, safeDur);
           }
         }}
         onError={() => {
@@ -2054,6 +2068,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
           }`}
         >
           {/* Custom Interactive Cinema Progress Bar (Buffered + Scrubbing + Preview) */}
+          {!isLiveStream && (
           <div
             ref={progressBarRef}
             onPointerDown={(e) => {
@@ -2119,6 +2134,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               style={{ left: `${playedPct}%` }}
             />
           </div>
+          )}
 
           <div className="flex items-center justify-between gap-2 text-zinc-100">
             <div className="flex items-center gap-1 sm:gap-2 min-w-0">
@@ -2152,9 +2168,16 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
                 />
               </div>
 
-              <span className="ml-1 text-xs text-zinc-200 font-mono-tabular whitespace-nowrap">
-                {formatTimecode(displayCurrentTime)} <span className="text-zinc-500">/</span> {formatTimecode(displayDuration)}
-              </span>
+              {isLiveStream ? (
+                <span className="ml-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-red-600/25 border border-red-500/45 text-red-300 text-[11px] font-bold tracking-wide uppercase whitespace-nowrap">
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+                  LIVE
+                </span>
+              ) : (
+                <span className="ml-1 text-xs text-zinc-200 font-mono-tabular whitespace-nowrap">
+                  {formatTimecode(displayCurrentTime)} <span className="text-zinc-500">/</span> {formatTimecode(finiteDuration)}
+                </span>
+              )}
             </div>
 
             <div className="relative flex items-center gap-1.5 shrink-0">

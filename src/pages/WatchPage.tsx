@@ -474,8 +474,16 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
         <section className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start border-b border-zinc-800/80 pb-10">
           <div className="lg:col-span-2 space-y-4">
             <div className="flex flex-wrap items-center gap-2.5 text-xs sm:text-sm text-zinc-300">
-              <span className={`font-semibold ${isSeries ? 'text-amber-400' : 'text-white'}`}>
-                {isSeries ? 'Series' : 'Movie'}
+              <span
+                className={`font-semibold ${
+                  content.type === 'live'
+                    ? 'text-red-400'
+                    : isSeries
+                      ? 'text-amber-400'
+                      : 'text-white'
+                }`}
+              >
+                {content.type === 'live' ? 'Live TV' : isSeries ? 'Series' : 'Movie'}
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono-tabular">{content.year}</span>
@@ -548,11 +556,15 @@ export function WatchPage({ contentId, queryString = '', onNavigate }: WatchPage
               className="w-full min-h-11.5 py-3 px-4 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
             >
               <Play className="w-4 h-4 fill-white" />
-              {activeEpisode
-                ? `Play S${activeSeason?.seasonNumber ?? 1} E${activeEpisode.episodeNumber} in Browser`
-                : playerActive
-                  ? 'Landscape Fullscreen'
-                  : 'Play in Browser (Landscape)'}
+              {content.type === 'live'
+                ? playerActive
+                  ? 'Live Fullscreen'
+                  : 'Watch Live Fullscreen'
+                : activeEpisode
+                  ? `Play S${activeSeason?.seasonNumber ?? 1} E${activeEpisode.episodeNumber} in Browser`
+                  : playerActive
+                    ? 'Landscape Fullscreen'
+                    : 'Play in Browser (Landscape)'}
             </button>
 
             <div className="grid grid-cols-3 gap-2">

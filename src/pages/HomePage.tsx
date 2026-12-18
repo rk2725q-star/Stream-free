@@ -16,7 +16,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
   const { items, organized, loading } = useCatalog();
   const { watchHistory } = useAuth();
   const { playbackMode, setPlaybackMode, requestPlay } = usePlayback();
-  const [selectedType, setSelectedType] = useState<'all' | 'movie' | 'series'>('all');
+  const [selectedType, setSelectedType] = useState<'all' | 'movie' | 'series' | 'live'>('all');
   const [selectedIndustry, setSelectedIndustry] = useState<string>('all');
   const yearRowRef = useRef<HTMLDivElement | null>(null);
 
@@ -52,6 +52,10 @@ export function HomePage({ onNavigate }: HomePageProps) {
   );
   const latestSeries = useMemo(
     () => activeCatalog.latestUploads.filter((item) => item.type === 'series'),
+    [activeCatalog.latestUploads],
+  );
+  const latestLive = useMemo(
+    () => activeCatalog.latestUploads.filter((item) => item.type === 'live'),
     [activeCatalog.latestUploads],
   );
   const communityUploads = useMemo(
@@ -155,6 +159,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                     { value: 'all', label: 'All' },
                     { value: 'movie', label: 'Movies' },
                     { value: 'series', label: 'Series' },
+                    { value: 'live', label: 'Live TV' },
                   ] as const
                 ).map((tab) => (
                   <button
@@ -244,7 +249,15 @@ export function HomePage({ onNavigate }: HomePageProps) {
         {activeCatalog.latestUploads.length === 0 && !loading && (
           <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-10 text-center space-y-2">
             <p className="text-base font-semibold text-white">
-              No {selectedType === 'series' ? 'Series' : selectedType === 'movie' ? 'Movies' : 'Titles'} Found
+              No{' '}
+              {selectedType === 'live'
+                ? 'Live Channels'
+                : selectedType === 'series'
+                  ? 'Series'
+                  : selectedType === 'movie'
+                    ? 'Movies'
+                    : 'Titles'}{' '}
+              Found
             </p>
             <p className="text-xs sm:text-sm text-zinc-400">
               Try switching back to All or choosing another industry.
@@ -281,6 +294,14 @@ export function HomePage({ onNavigate }: HomePageProps) {
               <ContentRow
                 title={selectedIndustry === 'all' ? 'Web Series & Shows' : `${selectedIndustry} Series`}
                 items={latestSeries}
+                onSelect={handleSelect}
+              />
+            )}
+
+            {latestLive.length > 0 && (
+              <ContentRow
+                title={selectedIndustry === 'all' ? 'Live TV Channels' : `${selectedIndustry} Live TV`}
+                items={latestLive}
                 onSelect={handleSelect}
               />
             )}
@@ -329,13 +350,17 @@ export function HomePage({ onNavigate }: HomePageProps) {
         ) : (
           <ContentRow
             title={
-              selectedType === 'series'
+              selectedType === 'live'
                 ? selectedIndustry === 'all'
-                  ? 'All Series'
-                  : `${selectedIndustry} Series`
-                : selectedIndustry === 'all'
-                  ? 'All Movies'
-                  : `${selectedIndustry} Movies`
+                  ? 'Live TV Channels'
+                  : `${selectedIndustry} Live TV`
+                : selectedType === 'series'
+                  ? selectedIndustry === 'all'
+                    ? 'All Series'
+                    : `${selectedIndustry} Series`
+                  : selectedIndustry === 'all'
+                    ? 'All Movies'
+                    : `${selectedIndustry} Movies`
             }
             items={activeCatalog.latestUploads}
             loading={loading}

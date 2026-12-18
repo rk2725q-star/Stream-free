@@ -115,6 +115,11 @@ export const GENRE_OPTIONS = [
   'Animation',
   'Historical',
   'Documentary',
+  'Live TV',
+  'News',
+  'Sports',
+  'Music',
+  'Entertainment',
 ] as const;
 
 export function summarizeSeriesDuration(seasons?: SeriesSeason[]): string {
@@ -143,8 +148,8 @@ export function validateContentInput(input: {
   if (title.length < VALIDATION_RULES.TITLE_MIN || title.length > VALIDATION_RULES.TITLE_MAX) {
     return `Title must be between ${VALIDATION_RULES.TITLE_MIN} and ${VALIDATION_RULES.TITLE_MAX} characters.`;
   }
-  if (input.type !== 'movie' && input.type !== 'series') {
-    return 'Type must be either movie or series.';
+  if (input.type !== 'movie' && input.type !== 'series' && input.type !== 'live') {
+    return 'Type must be movie, series, or live.';
   }
   if (!Number.isInteger(input.year) || input.year < VALIDATION_RULES.YEAR_MIN || input.year > VALIDATION_RULES.YEAR_MAX) {
     return `Year must be an integer between ${VALIDATION_RULES.YEAR_MIN} and ${VALIDATION_RULES.YEAR_MAX}.`;
@@ -236,7 +241,7 @@ export const USER_STORAGE_MULTIPLIER = 15; // 15 PB (15,000 TB) = 15x larger tha
 export const USER_TOTAL_STORAGE_BYTES = USER_FREE_STORAGE_PB * 1000 * 1000 * 1000 * 1000 * 1000;
 
 export function estimateItemStorageBytes(item: {
-  type: 'movie' | 'series';
+  type: 'movie' | 'series' | 'live';
   quality?: StreamQuality;
   sizeBytes?: number;
   streamUrl?: string;
@@ -276,7 +281,7 @@ export function estimateItemStorageBytes(item: {
 
 export function computeVaultUsageStats(
   items: Array<{
-    type: 'movie' | 'series';
+    type: 'movie' | 'series' | 'live';
     quality?: StreamQuality;
     sizeBytes?: number;
     streamUrl?: string;
@@ -354,8 +359,8 @@ export function validateUserPublishInput(input: {
   if (title.length < VALIDATION_RULES.TITLE_MIN || title.length > VALIDATION_RULES.TITLE_MAX) {
     return `Movie / Series name must be between ${VALIDATION_RULES.TITLE_MIN} and ${VALIDATION_RULES.TITLE_MAX} characters.`;
   }
-  if (input.type !== 'movie' && input.type !== 'series') {
-    return 'Select Movie or Series.';
+  if (input.type !== 'movie' && input.type !== 'series' && input.type !== 'live') {
+    return 'Select Movie, Series, or Live Channel.';
   }
   if (!Number.isInteger(input.year) || input.year < VALIDATION_RULES.YEAR_MIN || input.year > VALIDATION_RULES.YEAR_MAX) {
     return `Release year must be between ${VALIDATION_RULES.YEAR_MIN} and ${VALIDATION_RULES.YEAR_MAX}.`;

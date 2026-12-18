@@ -17,8 +17,8 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
 
   const params = useMemo(() => new URLSearchParams(queryString), [queryString]);
   const [term, setTerm] = useState(params.get('q') ?? '');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'movie' | 'series'>(
-    (params.get('type') as 'movie' | 'series') || 'all',
+  const [typeFilter, setTypeFilter] = useState<'all' | 'movie' | 'series' | 'live'>(
+    (params.get('type') as 'movie' | 'series' | 'live') || 'all',
   );
   const [genreFilter, setGenreFilter] = useState(params.get('genre') ?? 'all');
   const [industryFilter, setIndustryFilter] = useState(params.get('industry') ?? 'all');
@@ -28,7 +28,7 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
     const p = new URLSearchParams(queryString);
     setTerm(p.get('q') ?? '');
     const t = p.get('type');
-    setTypeFilter(t === 'movie' || t === 'series' ? t : 'all');
+    setTypeFilter(t === 'movie' || t === 'series' || t === 'live' ? t : 'all');
     setGenreFilter(p.get('genre') ?? 'all');
     setIndustryFilter(p.get('industry') ?? 'all');
     setYearFilter(p.get('year') ?? 'all');
@@ -98,11 +98,13 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
               ? `${yearFilter} Releases`
               : industryFilter !== 'all'
                 ? industryFilter
-                : typeFilter === 'movie'
-                  ? 'Movies'
-                  : typeFilter === 'series'
-                    ? 'Series'
-                    : genreFilter !== 'all'
+                : typeFilter === 'live'
+                  ? 'Live TV Channels'
+                  : typeFilter === 'movie'
+                    ? 'Movies'
+                    : typeFilter === 'series'
+                      ? 'Series'
+                      : genreFilter !== 'all'
                       ? `${genreFilter} Catalog`
                       : 'Browse & Search'}
           </h1>
@@ -143,16 +145,16 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
           <div className="flex flex-wrap items-center gap-2">
             {/* Type segmented filter */}
             <div className="flex items-center gap-1 p-1 rounded-lg bg-zinc-900 border border-zinc-800">
-              {(['all', 'movie', 'series'] as const).map((t) => (
+              {(['all', 'movie', 'series', 'live'] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
                   onClick={() => setTypeFilter(t)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium capitalize transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     typeFilter === t ? 'bg-[#E50914] text-white' : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  {t === 'all' ? 'All' : t === 'movie' ? 'Movies' : 'Series'}
+                  {t === 'all' ? 'All' : t === 'movie' ? 'Movies' : t === 'series' ? 'Series' : 'Live TV'}
                 </button>
               ))}
             </div>
@@ -232,6 +234,7 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4 sm:gap-5">
           {filtered.map((item) => {
             const isSeries = item.type === 'series';
+            const isLive = item.type === 'live';
             const runtimeLabel = isSeries ? summarizeSeriesDuration(item.seasons) : item.duration;
             return (
               <motion.article
@@ -267,7 +270,7 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
                 )}
                 <div
                   className={`relative aspect-video rounded-xl overflow-hidden border bg-zinc-900 ${
-                    isSeries ? 'border-amber-500/35' : 'border-zinc-800'
+                    isLive ? 'border-red-500/45' : isSeries ? 'border-amber-500/35' : 'border-zinc-800'
                   }`}
                 >
                   <MediaThumbnail
@@ -287,18 +290,32 @@ export function SearchPage({ queryString, onNavigate }: SearchPageProps) {
                 <div className="mt-2 px-0.5 space-y-0.5">
                   <h2 className="text-sm font-semibold text-zinc-100 truncate">{item.title}</h2>
                   <p className="text-xs text-zinc-400 flex items-center gap-1.5 truncate">
-                    <span className={isSeries ? 'text-amber-400 font-semibold' : 'text-zinc-300 font-medium'}>
-                      {isSeries ? 'Series' : 'Movie'}
+                    <span
+                      className={
+                        isLive
+                          ? 'text-red-400 font-semibold'
+                          : isSeries
+                            ? 'text-amber-400 font-semibold'
+                            : 'text-zinc-300 font-medium'
+                      }
+                    >
+                      {isLive ? 'Live TV' : isSeries ? 'Series' : 'Movie'}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">{item.year}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono-tabular">
-                      <Star className="w-3 h-3 fill-amber-400" />
-                      {item.imdb.toFixed(1)}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate">{runtimeLabel}</span>
+                    {isLive ? (
+                      <span className="truncate text-red-300 font-medium">{runtimeLabel || 'LIVE 24/7'}</span>
+                    ) : (
+                      <>
+                        <span className="font-mono-tabular">{item.year}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono-tabular">
+                          <Star className="w-3 h-3 fill-amber-400" />
+                          {item.imdb.toFixed(1)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate">{runtimeLabel}</span>
+                      </>
+                    )}
                   </p>
                 </div>
               </motion.article>

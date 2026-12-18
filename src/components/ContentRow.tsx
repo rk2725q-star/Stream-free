@@ -89,6 +89,7 @@ export function ContentRow({
         {items.map((item, idx) => {
           const inList = profile?.watchlist.includes(item.id) ?? false;
           const isSeries = item.type === 'series';
+          const isLive = item.type === 'live';
           const runtimeLabel = isSeries ? summarizeSeriesDuration(item.seasons) : item.duration;
 
           return (
@@ -123,7 +124,7 @@ export function ContentRow({
                 }}
                 role="button"
                 tabIndex={0}
-                aria-label={`${isSeries ? 'Series' : 'Movie'}: ${item.title}`}
+                aria-label={`${isLive ? 'Live TV' : isSeries ? 'Series' : 'Movie'}: ${item.title}`}
                 className="relative z-10 group/card cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] rounded-xl"
               >
                 {/* Structural visual silhouette: Series cards sit on a subtle stacked-episode deck edge; Movies are single cinema frames */}
@@ -138,7 +139,7 @@ export function ContentRow({
 
                 <div
                   className={`relative aspect-video rounded-xl overflow-hidden border bg-zinc-900 ${
-                    isSeries ? 'border-amber-500/35' : 'border-zinc-800/80'
+                    isLive ? 'border-red-500/45' : isSeries ? 'border-amber-500/35' : 'border-zinc-800/80'
                   }`}
                 >
                   <MediaThumbnail
@@ -150,10 +151,17 @@ export function ContentRow({
                     language={item.language}
                   />
 
-                  {item.uploadSource === 'community' && (
-                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-emerald-500/90 text-zinc-950 text-[10px] font-bold tracking-wide uppercase">
-                      Community
+                  {isLive ? (
+                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-red-600/95 text-white text-[10px] font-bold tracking-wide uppercase inline-flex items-center gap-1">
+                      <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                      LIVE
                     </span>
+                  ) : (
+                    item.uploadSource === 'community' && (
+                      <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-emerald-500/90 text-zinc-950 text-[10px] font-bold tracking-wide uppercase">
+                        Community
+                      </span>
+                    )
                   )}
                   {item.quality && (
                     <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/75 border border-white/15 text-zinc-100 text-[10px] font-bold tracking-wide uppercase">
@@ -192,18 +200,32 @@ export function ContentRow({
                 <div className="mt-2 px-0.5 space-y-0.5">
                   <h3 className="text-sm font-semibold text-zinc-100 truncate">{item.title}</h3>
                   <p className="text-xs text-zinc-400 flex items-center gap-1.5 truncate">
-                    <span className={isSeries ? 'text-amber-400 font-semibold' : 'text-zinc-300 font-medium'}>
-                      {isSeries ? 'Series' : 'Movie'}
+                    <span
+                      className={
+                        isLive
+                          ? 'text-red-400 font-semibold'
+                          : isSeries
+                            ? 'text-amber-400 font-semibold'
+                            : 'text-zinc-300 font-medium'
+                      }
+                    >
+                      {isLive ? 'Live TV' : isSeries ? 'Series' : 'Movie'}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">{item.year}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono-tabular">
-                      <Star className="w-3 h-3 fill-amber-400" />
-                      {item.imdb.toFixed(1)}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate">{runtimeLabel}</span>
+                    {isLive ? (
+                      <span className="truncate text-red-300 font-medium">{runtimeLabel || 'LIVE 24/7'}</span>
+                    ) : (
+                      <>
+                        <span className="font-mono-tabular">{item.year}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono-tabular">
+                          <Star className="w-3 h-3 fill-amber-400" />
+                          {item.imdb.toFixed(1)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="truncate">{runtimeLabel}</span>
+                      </>
+                    )}
                   </p>
                 </div>
               </div>

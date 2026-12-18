@@ -148,6 +148,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
     { label: 'Home', path: '/' },
     { label: 'Movies', path: '/search?type=movie' },
     { label: 'Series', path: '/search?type=series' },
+    { label: 'Live TV', path: '/search?type=live' },
     { label: 'My List', path: '/my-list' },
     { label: 'My Storage', path: '/my-storage' },
     { label: 'File Links', path: '/file-links' },
@@ -282,17 +283,27 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                               <p className="text-xs text-zinc-400 truncate">
                                 <span
                                   className={
-                                    item.type === 'series'
-                                      ? 'text-amber-400 font-semibold'
-                                      : 'text-zinc-300 font-medium'
+                                    item.type === 'live'
+                                      ? 'text-red-400 font-semibold'
+                                      : item.type === 'series'
+                                        ? 'text-amber-400 font-semibold'
+                                        : 'text-zinc-300 font-medium'
                                   }
                                 >
-                                  {item.type === 'series' ? 'Series' : 'Movie'}
+                                  {item.type === 'live' ? 'Live TV' : item.type === 'series' ? 'Series' : 'Movie'}
                                 </span>
                                 {' · '}
-                                {item.type === 'series' ? summarizeSeriesDuration(item.seasons) : item.year}
-                                {' · '}
-                                IMDb {item.imdb.toFixed(1)}
+                                {item.type === 'live'
+                                  ? item.duration || 'LIVE 24/7'
+                                  : item.type === 'series'
+                                    ? summarizeSeriesDuration(item.seasons)
+                                    : item.year}
+                                {item.type !== 'live' ? (
+                                  <>
+                                    {' · '}
+                                    IMDb {item.imdb.toFixed(1)}
+                                  </>
+                                ) : null}
                               </p>
                             </div>
                           </button>

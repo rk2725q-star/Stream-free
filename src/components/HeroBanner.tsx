@@ -73,8 +73,16 @@ export function HeroBanner({ featured, onPlay, onDetails }: HeroBannerProps) {
           <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-zinc-300 font-medium">
             <span className="text-[#E50914] font-semibold">Featured</span>
             <span aria-hidden="true">·</span>
-            <span className={isSeries ? 'text-amber-400 font-semibold' : 'text-white font-semibold'}>
-              {isSeries ? 'Series' : 'Movie'}
+            <span
+              className={
+                active.type === 'live'
+                  ? 'text-red-400 font-semibold'
+                  : isSeries
+                    ? 'text-amber-400 font-semibold'
+                    : 'text-white font-semibold'
+              }
+            >
+              {active.type === 'live' ? 'Live TV' : isSeries ? 'Series' : 'Movie'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-tabular">{active.year}</span>
@@ -108,7 +116,11 @@ export function HeroBanner({ featured, onPlay, onDetails }: HeroBannerProps) {
               className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-[#E50914] hover:bg-[#c80812] text-white text-sm font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
             >
               <Play className="w-4 h-4 fill-white" />
-              {isSeries ? 'Watch S1 · E1' : 'Play Movie'}
+              {active.type === 'live'
+                ? 'Watch Live Fullscreen'
+                : isSeries
+                  ? 'Watch S1 · E1'
+                  : 'Play Movie'}
             </button>
 
             <button

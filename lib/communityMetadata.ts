@@ -1,3 +1,5 @@
+import { isFamelackUrl, isLiveChannelUrlHint, resolveFamelackChannel } from './liveChannels.js';
+
 export type StreamQuality = 'SD' | 'HD' | 'FHD' | '4K';
 
 export type PrintType = 'HD' | 'HQ';
@@ -75,7 +77,7 @@ export interface AutoMetadataCandidate {
   id: string;
   title: string;
   year: number;
-  type: 'movie' | 'series';
+  type: 'movie' | 'series' | 'live';
   imdb: number;
   duration: string;
   genre: string[];
@@ -94,7 +96,7 @@ export interface AutoMetadataCandidate {
 export interface AutoMetadataResult {
   title: string;
   year: number;
-  type: 'movie' | 'series';
+  type: 'movie' | 'series' | 'live';
   imdb: number;
   duration: string;
   genre: string[];
@@ -1087,13 +1089,68 @@ function buildLanguagePreferenceScore(
 export async function fetchAutoMetadata(input: {
   title: string;
   year: number;
-  type: 'movie' | 'series';
+  type: 'movie' | 'series' | 'live';
   streamUrlHint?: string;
   languageHint?: string;
 }): Promise<AutoMetadataResult> {
   const cleanTitle = input.title.trim();
   const year = Number.isInteger(input.year) ? input.year : new Date().getFullYear();
-  const type = input.type === 'series' ? 'series' : 'movie';
+  const type = input.type === 'series' ? 'series' : input.type === 'live' ? 'live' : 'movie';
+
+  if (type === 'live' || (input.streamUrlHint && isFamelackUrl(input.streamUrlHint))) {
+    const famelack = input.streamUrlHint ? await resolveFamelackChannel(input.streamUrlHint).catch(() => null) : null;
+    if (famelack) {
+      return {
+        title: famelack.title || cleanTitle,
+        year,
+        type: 'live',
+        imdb: 8.2,
+        duration: 'LIVE 24/7',
+        genre: famelack.genre,
+        language: (input.languageHint && input.languageHint.trim()) || famelack.languageLabel,
+        industry: famelack.industry,
+        description: famelack.description,
+        thumbnailUrl: '',
+        thumbnailAspect: 'generated',
+        quality: 'HD',
+        qualitySource: 'hls',
+        printType: 'HD',
+        printLabel: 'Official Live Channel Stream (.m3u8)',
+        matchConfidence: 'verified',
+        matchedSource: 'wikipedia',
+        country: famelack.country,
+        candidates: [],
+      };
+    }
+
+    const urlLanguage = inferLanguageFromUrl(input.streamUrlHint);
+    const liveLang = (input.languageHint && input.languageHint.trim()) || urlLanguage || 'Live Audio';
+    const inferredIndustry =
+      liveLang && liveLang !== 'Live Audio'
+        ? determineFilmIndustry({ urlLanguage, languageHint: input.languageHint, fallbackText: cleanTitle })
+        : 'Live TV';
+    const isLikelyHls = Boolean(input.streamUrlHint && (isLiveChannelUrlHint(input.streamUrlHint) || /\.m3u8(\?|$)/i.test(input.streamUrlHint)));
+    return {
+      title: cleanTitle || 'Live TV Channel',
+      year,
+      type: 'live',
+      imdb: 8.0,
+      duration: 'LIVE 24/7',
+      genre: ['Live TV', 'Entertainment'],
+      language: liveLang.slice(0, 80),
+      industry: inferredIndustry,
+      description: `${cleanTitle || 'Live Channel'} — 24/7 Live TV stream on StreamVault.`,
+      thumbnailUrl: '',
+      thumbnailAspect: 'generated',
+      quality: inferQualityFromTextOrUrl(input.streamUrlHint) || 'HD',
+      qualitySource: isLikelyHls ? 'hls' : 'url',
+      printType: 'HD',
+      printLabel: 'Live Stream Feed',
+      matchConfidence: 'none',
+      matchedSource: 'fallback',
+      candidates: [],
+    };
+  }
 
   const urlLanguage = inferLanguageFromUrl(input.streamUrlHint);
   const urlQuality = inferQualityFromTextOrUrl(input.streamUrlHint);

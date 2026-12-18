@@ -82,19 +82,135 @@ function isLikelyDirectMediaUrl(url: string): boolean {
 
 export type VlcTargetPlatform = 'android_tv' | 'android' | 'ios' | 'desktop';
 
-export function detectVlcPlatform(): VlcTargetPlatform {
-  if (typeof navigator === 'undefined') return 'desktop';
+export interface DeviceEnvironment {
+  platform: VlcTargetPlatform;
+  osName: string;
+  browserName: string;
+  platformLabel: string;
+  isSmartTv: boolean;
+  isJioBox: boolean;
+  isTizen: boolean;
+  isWebOs: boolean;
+  supportsAndroidIntent: boolean;
+}
+
+export function detectDeviceEnvironment(): DeviceEnvironment {
+  if (typeof navigator === 'undefined') {
+    return {
+      platform: 'desktop',
+      osName: 'Desktop',
+      browserName: 'Browser',
+      platformLabel: 'PC Video Players',
+      isSmartTv: false,
+      isJioBox: false,
+      isTizen: false,
+      isWebOs: false,
+      supportsAndroidIntent: false,
+    };
+  }
   const ua = navigator.userAgent || '';
-  if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
-  const isTvUa = /(Android TV|GoogleTV|BRAVIA|AFT[A-Z0-9]|MIBOX|SHIELD|TV Bro|BrowseHere|Odin|SMART-TV|SmartTV)/i.test(ua);
+  const isJioBox = /JioSphere|JioBrowser|JioSTB|JioTV|JioPages/i.test(ua);
+  const isTizen = /Tizen/i.test(ua);
+  const isWebOs = /Web0S|WebOS|NetCast/i.test(ua);
   const isAndroid = /Android/i.test(ua);
+  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const isTvUa =
+    isJioBox ||
+    isTizen ||
+    isWebOs ||
+    /(Android TV|GoogleTV|BRAVIA|AFT[A-Z0-9]|MIBOX|SHIELD|TV Bro|BrowseHere|Odin|SMART-TV|SmartTV|VIDAA|Hisense|TCL|MiTV|CrKey|Chromecast|FireTV)/i.test(
+      ua,
+    );
   const hasCoarseTouch =
     typeof window !== 'undefined' && navigator.maxTouchPoints > 0;
-  if (isTvUa || (isAndroid && (!/Mobile/i.test(ua) && !hasCoarseTouch))) {
-    return 'android_tv';
+
+  let browserName = 'Browser';
+  if (/JioSphere|JioBrowser|JioPages/i.test(ua)) browserName = 'JioSphere';
+  else if (/TV Bro/i.test(ua)) browserName = 'TV Bro';
+  else if (/BrowseHere/i.test(ua)) browserName = 'BrowseHere';
+  else if (/SamsungBrowser/i.test(ua)) browserName = 'Samsung Internet';
+  else if (/EdgA?|Edge/i.test(ua)) browserName = 'Edge';
+  else if (/Brave/i.test(ua)) browserName = 'Brave';
+  else if (/Chrome|CriOS/i.test(ua)) browserName = 'Chrome';
+  else if (/Firefox|FxiOS/i.test(ua)) browserName = 'Firefox';
+  else if (/Safari/i.test(ua)) browserName = 'Safari';
+
+  if (isIos) {
+    return {
+      platform: 'ios',
+      osName: /iPad/i.test(ua) ? 'iPadOS' : 'iOS',
+      browserName,
+      platformLabel: 'iOS Video Players',
+      isSmartTv: false,
+      isJioBox: false,
+      isTizen: false,
+      isWebOs: false,
+      supportsAndroidIntent: false,
+    };
   }
-  if (isAndroid) return 'android';
-  return 'desktop';
+
+  const isSmartTv =
+    isTvUa || (isAndroid && !/Mobile/i.test(ua) && !hasCoarseTouch);
+  if (isSmartTv) {
+    const osName = isTizen
+      ? 'Samsung Tizen TV'
+      : isWebOs
+        ? 'LG webOS TV'
+        : isJioBox
+          ? 'JioTV / Android TV'
+          : 'Smart TV / Android TV';
+    return {
+      platform: 'android_tv',
+      osName,
+      browserName,
+      platformLabel: `${osName} Players`,
+      isSmartTv: true,
+      isJioBox,
+      isTizen,
+      isWebOs,
+      supportsAndroidIntent: isAndroid || isJioBox || (!isTizen && !isWebOs),
+    };
+  }
+
+  if (isAndroid) {
+    return {
+      platform: 'android',
+      osName: 'Android Mobile',
+      browserName,
+      platformLabel: 'Mobile Video Players',
+      isSmartTv: false,
+      isJioBox: false,
+      isTizen: false,
+      isWebOs: false,
+      supportsAndroidIntent: true,
+    };
+  }
+
+  const osName = /Windows/i.test(ua)
+    ? 'Windows'
+    : /Macintosh|Mac OS/i.test(ua)
+      ? 'macOS'
+      : /Linux|X11|CrOS/i.test(ua)
+        ? /CrOS/i.test(ua)
+          ? 'ChromeOS'
+          : 'Linux'
+        : 'Desktop';
+
+  return {
+    platform: 'desktop',
+    osName,
+    browserName,
+    platformLabel: `${osName} Video Players`,
+    isSmartTv: false,
+    isJioBox: false,
+    isTizen: false,
+    isWebOs: false,
+    supportsAndroidIntent: false,
+  };
+}
+
+export function detectVlcPlatform(): VlcTargetPlatform {
+  return detectDeviceEnvironment().platform;
 }
 
 export function buildServerPlaylistUrl(
@@ -180,12 +296,16 @@ export function buildVlcLaunchUri(
   uri: string;
   altUri: string;
   chooserUri?: string;
+  systemPlayerUri?: string;
+  hlsIntentUri?: string;
   platform: VlcTargetPlatform;
   platformLabel: string;
+  device: DeviceEnvironment;
   cleanUrl: string;
 } {
   const cleanUrl = normalizeAbsoluteStreamUrl(targetUrl);
-  const platform = detectVlcPlatform();
+  const device = detectDeviceEnvironment();
+  const { platform, platformLabel } = device;
 
   if (platform === 'android' || platform === 'android_tv') {
     const parsed = new URL(cleanUrl);
@@ -193,13 +313,17 @@ export function buildVlcLaunchUri(
     const withoutScheme = cleanUrl.replace(/^https?:\/\//i, '');
     const mimeType = resolveVlcMimeType(cleanUrl);
     const safeTitle = encodeURIComponent(title.replace(/[\r\n]+/g, ' ').trim() || 'StreamVault');
-    // Omit S.browser_fallback_url so Android/Android TV browsers never hijack the tab to Play Store
+    // Omit S.browser_fallback_url so Android/TV browsers never hijack to Play Store.
+    // chooserUri omits S.title & package= so OS shows ALL installed video/system gallery apps (e.g. JioPhotos, Samsung Video, VLC, MX).
     return {
       uri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mimeType};package=org.videolan.vlc;S.title=${safeTitle};end`,
-      chooserUri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=video/*;S.title=${safeTitle};end`,
+      chooserUri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=video/*;end`,
+      systemPlayerUri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=video/mp4;end`,
+      hlsIntentUri: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=application/x-mpegURL;end`,
       altUri: `vlc://${cleanUrl}`,
       platform,
-      platformLabel: platform === 'android_tv' ? 'TV Video Players' : 'Mobile Video Players',
+      platformLabel,
+      device,
       cleanUrl,
     };
   }
@@ -209,7 +333,8 @@ export function buildVlcLaunchUri(
       uri: `vlc-x-callback://x-callback-url/stream?url=${encodeURIComponent(cleanUrl)}`,
       altUri: `vlc://${cleanUrl}`,
       platform: 'ios',
-      platformLabel: 'iOS Video Players',
+      platformLabel,
+      device,
       cleanUrl,
     };
   }
@@ -218,7 +343,8 @@ export function buildVlcLaunchUri(
     uri: `vlc://${cleanUrl}`,
     altUri: cleanUrl,
     platform: 'desktop',
-    platformLabel: 'PC Video Players',
+    platformLabel,
+    device,
     cleanUrl,
   };
 }
@@ -228,7 +354,8 @@ export function buildExternalPlayerOptions(
   title = 'StreamVault',
 ): ExternalPlayerOption[] {
   const cleanUrl = normalizeAbsoluteStreamUrl(targetUrl);
-  const platform = detectVlcPlatform();
+  const device = detectDeviceEnvironment();
+  const { platform } = device;
   const safeTitle = encodeURIComponent(title.replace(/[\r\n]+/g, ' ').trim() || 'StreamVault');
   const encodedUrl = encodeURIComponent(cleanUrl);
 
@@ -241,6 +368,18 @@ export function buildExternalPlayerOptions(
       `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=${mime};package=${pkg};S.title=${safeTitle};end`;
 
     return [
+      {
+        id: 'system_chooser',
+        label: device.isSmartTv ? 'OS TV App Popup' : 'System App Chooser',
+        subtitle: 'All installed video apps',
+        href: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=video/*;end`,
+      },
+      {
+        id: 'system_gallery',
+        label: device.isJioBox ? 'JioPhotos / System' : 'System Video / Gallery',
+        subtitle: 'Default TV / phone player',
+        href: `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=video/mp4;end`,
+      },
       { id: 'vlc', label: 'VLC', subtitle: 'Hardware & multi-audio', href: makePkgIntent('org.videolan.vlc') },
       { id: 'mx', label: 'MX Player', subtitle: 'HW+ / SW decoder', href: makePkgIntent('com.mxtech.videoplayer.ad', 'video/*') },
       { id: 'mx_pro', label: 'MX Pro', subtitle: 'MX Player Pro', href: makePkgIntent('com.mxtech.videoplayer.pro', 'video/*') },
@@ -248,6 +387,12 @@ export function buildExternalPlayerOptions(
       { id: 'just', label: 'Just Player', subtitle: 'ExoPlayer HDR/4K', href: makePkgIntent('com.brouken.player', 'video/*') },
       { id: 'mpv', label: 'mpv', subtitle: 'Lightweight FFmpeg', href: makePkgIntent('is.xyz.mpv', 'video/*') },
       { id: 'kodi', label: 'Kodi', subtitle: 'Home theater player', href: makePkgIntent('org.xbmc.kodi', 'video/*') },
+      {
+        id: 'direct_http',
+        label: 'Browser Native',
+        subtitle: 'Direct media handoff',
+        href: cleanUrl,
+      },
     ];
   }
 
@@ -260,11 +405,26 @@ export function buildExternalPlayerOptions(
     ];
   }
 
+  if (device.osName === 'macOS') {
+    return [
+      { id: 'iina', label: 'IINA', subtitle: 'macOS native player', href: `iina://weblink?url=${encodedUrl}` },
+      { id: 'vlc', label: 'VLC Direct', subtitle: 'vlc:// protocol', href: `vlc://${cleanUrl}` },
+      { id: 'mpv', label: 'MPV', subtitle: 'mpv:// protocol', href: `mpv://${cleanUrl}` },
+      { id: 'infuse', label: 'Infuse', subtitle: 'macOS Dolby player', href: `infuse://x-callback-url/play?url=${encodedUrl}` },
+    ];
+  }
+
+  if (device.osName === 'Linux' || device.osName === 'ChromeOS') {
+    return [
+      { id: 'vlc', label: 'VLC Direct', subtitle: 'vlc:// protocol', href: `vlc://${cleanUrl}` },
+      { id: 'mpv', label: 'MPV', subtitle: 'mpv:// protocol', href: `mpv://${cleanUrl}` },
+    ];
+  }
+
   return [
     { id: 'potplayer', label: 'PotPlayer', subtitle: 'Windows GPU player', href: `potplayer://${cleanUrl}` },
-    { id: 'iina', label: 'IINA', subtitle: 'macOS native player', href: `iina://weblink?url=${encodedUrl}` },
-    { id: 'mpv', label: 'MPV', subtitle: 'mpv:// protocol', href: `mpv://${cleanUrl}` },
     { id: 'vlc', label: 'VLC Direct', subtitle: 'vlc:// protocol', href: `vlc://${cleanUrl}` },
+    { id: 'mpv', label: 'MPV', subtitle: 'mpv:// protocol', href: `mpv://${cleanUrl}` },
   ];
 }
 
@@ -548,7 +708,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         toast.error('This link format cannot open in an external video player yet.');
         return;
       }
-      const { chooserUri, platform, cleanUrl } = buildVlcLaunchUri(resolved, title);
+      const { chooserUri, platform, device, cleanUrl } = buildVlcLaunchUri(resolved, title);
       const promptPayload: PendingVlcPrompt = {
         contentId: options?.contentId,
         episodeId: options?.episodeId,
@@ -560,9 +720,13 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         proxyUrl: options?.proxyUrl ? normalizeAbsoluteStreamUrl(options.proxyUrl) : undefined,
       };
 
-      if ((platform === 'android' || platform === 'android_tv') && chooserUri) {
+      if (
+        (platform === 'android' || platform === 'android_tv') &&
+        chooserUri &&
+        device.supportsAndroidIntent
+      ) {
         if (options?.preferDirectChooser !== false) {
-          toast.info(`Opening video player chooser for ${title}...`);
+          toast.info(`Opening system video player popup for ${title}...`);
           if (platform === 'android_tv') {
             setPendingVlcPrompt(promptPayload);
           } else {

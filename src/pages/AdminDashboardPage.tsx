@@ -417,6 +417,21 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         toast.error(data.error || 'Host blocked direct download. Upload the .torrent file or paste magnet:? link.');
         return;
       }
+      if (data.kind === 'live_channel') {
+        setForm((prev) => ({
+          ...prev,
+          type: 'live',
+          title: prev.title.trim() ? prev.title : data.title || prev.title,
+          year: data.year || prev.year,
+          language: data.language || prev.language,
+          industry: data.industry || prev.industry,
+          genre: Array.isArray(data.genre) && data.genre.length > 0 ? data.genre : prev.genre,
+          duration: data.duration || 'LIVE 24/7',
+          description: prev.description.trim() ? prev.description : data.description || prev.description,
+        }));
+        toast.success(`Live channel detected: ${data.title || 'Live TV'} (.m3u8 extracted for Browser & VLC)`);
+        return;
+      }
       if (data.kind === 'torrent' && data.parsed) {
         const p = data.parsed as {
           magnetUri: string;
@@ -1234,7 +1249,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     }));
   };
 
-  const handleContentTypeChange = (nextType: 'movie' | 'series') => {
+  const handleContentTypeChange = (nextType: 'movie' | 'series' | 'live') => {
     if (nextType === form.type) return;
     if (nextType === 'series') {
       const nextSeasons =
@@ -1255,9 +1270,14 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
     const firstEpUrl = form.seasons?.[0]?.episodes?.[0]?.streamUrl || form.streamUrl;
     setForm((prev) => ({
       ...prev,
-      type: 'movie',
+      type: nextType,
       seasons: undefined,
-      duration: /season|ep/i.test(prev.duration) ? '' : prev.duration,
+      duration:
+        nextType === 'live'
+          ? 'LIVE 24/7'
+          : /season|ep|live/i.test(prev.duration)
+            ? ''
+            : prev.duration,
       streamUrl: firstEpUrl,
     }));
   };
@@ -2351,8 +2371,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
                 <div>
                   <span className="block text-xs font-medium text-zinc-300 mb-1.5">Content Type</span>
-                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-zinc-950 border border-zinc-800">
-                    {(['movie', 'series'] as const).map((t) => (
+                  <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-zinc-950 border border-zinc-800">
+                    {(['movie', 'series', 'live'] as const).map((t) => (
                       <button
                         key={t}
                         type="button"
@@ -2361,7 +2381,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                           form.type === t ? 'bg-[#E50914] text-white' : 'text-zinc-400 hover:text-zinc-200'
                         }`}
                       >
-                        {t}
+                        {t === 'live' ? 'Live TV' : t}
                       </button>
                     ))}
                   </div>
@@ -2680,10 +2700,12 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 </div>
               </div>
 
-              {form.type === 'movie' ? (
+              {form.type !== 'series' ? (
                 <div>
                   <label htmlFor="stream-url-input" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Stream URL (.m3u8, .mp4, .mkv, magnet:?, or .torrent)
+                    {form.type === 'live'
+                      ? 'Live Channel URL (.m3u8, famelack.com/tv/...)'
+                      : 'Stream URL (.m3u8, .mp4, .mkv, magnet:?, or .torrent)'}
                   </label>
                   <div className="flex items-center gap-2">
                     <input
@@ -2694,7 +2716,11 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       onChange={(e) => setForm((p) => ({ ...p, streamUrl: e.target.value }))}
                       onPaste={(e) => {
                         const pasted = e.clipboardData.getData('text').trim();
-                        if (/^magnet:\?xt=urn:btih:/i.test(pasted) || /\.torrent(\?|$)|attachment\.php/i.test(pasted)) {
+                        if (
+                          /^magnet:\?xt=urn:btih:/i.test(pasted) ||
+                          /\.torrent(\?|$)|attachment\.php/i.test(pasted) ||
+                          /https?:\/\/(?:www\.)?famelack\.com\/tv\//i.test(pasted)
+                        ) {
                           void handleAdminTorrentResolve(pasted);
                         }
                       }}

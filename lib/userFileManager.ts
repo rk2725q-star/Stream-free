@@ -397,7 +397,7 @@ export function deletePrivateNodes(
 
 export function autoOrganizeMxFolders(
   fs: UserPrivateFileSystem,
-  contentTypeLookup: (contentId: string) => 'movie' | 'series' | undefined,
+  contentTypeLookup: (contentId: string) => 'movie' | 'series' | 'live' | undefined,
 ): UserPrivateFileSystem {
   const next = ensureUserFileSystem(fs);
   const ensureRootFolder = (name: string): string => {
@@ -420,15 +420,21 @@ export function autoOrganizeMxFolders(
   const unfiled = next.files.filter((f) => f.folderId === null);
   if (unfiled.length === 0) return next;
 
-  const hasMovies = unfiled.some((f) => contentTypeLookup(f.contentId) !== 'series');
+  const hasMovies = unfiled.some((f) => {
+    const k = contentTypeLookup(f.contentId);
+    return k !== 'series' && k !== 'live';
+  });
   const hasSeries = unfiled.some((f) => contentTypeLookup(f.contentId) === 'series');
+  const hasLive = unfiled.some((f) => contentTypeLookup(f.contentId) === 'live');
   const moviesFolderId = hasMovies ? ensureRootFolder('Movies') : null;
   const seriesFolderId = hasSeries ? ensureRootFolder('Web Series') : null;
+  const liveFolderId = hasLive ? ensureRootFolder('Live TV') : null;
   const now = Date.now();
 
   for (const file of unfiled) {
     const kind = contentTypeLookup(file.contentId);
-    const dest = kind === 'series' ? seriesFolderId : moviesFolderId;
+    const dest =
+      kind === 'series' ? seriesFolderId : kind === 'live' ? liveFolderId : moviesFolderId;
     if (dest) {
       file.folderId = dest;
       file.updatedAtMs = now;
