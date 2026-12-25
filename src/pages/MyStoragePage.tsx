@@ -290,11 +290,14 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
     if (data.kind === 'permanent_file') {
       if (data.found && data.streamUrl) {
+        // Keep the user's pasted https://.../f/<code> URL intact if already entered; otherwise fill full https:// URL
         const displayUrl =
           data.streamUrl.startsWith('/') && typeof window !== 'undefined'
             ? `${window.location.origin}${data.streamUrl}`
             : data.streamUrl;
-        setStreamUrl(displayUrl);
+        if (!/^https?:\/\//i.test(streamUrl.trim())) {
+          setStreamUrl(displayUrl);
+        }
         if (data.title && !title.trim()) setTitle(data.title);
         if (data.year) setYear(data.year);
         if (data.quality) setQualityChoice(data.quality);
@@ -453,7 +456,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     setUrlDetectedPrint('unknown');
     setPrintVerifyHighlight(false);
     // Preserve torrent/Telegram/Permanent file size when converting magnet:? or picking Telegram Vault / File Link stream
-    if (!/\/stream\/[a-f0-9]{40}\/\d+|\/api\/(?:tg|files)\/stream\//i.test(effectiveStreamUrl)) {
+    if (!/\/stream\/[a-f0-9]{40}\/\d+|\/api\/(?:tg|files)\/stream\/|\/f\/[a-zA-Z0-9_-]{4,24}/i.test(effectiveStreamUrl)) {
       setDetectedSizeBytes(undefined);
     }
   }, [effectiveStreamUrl]);
@@ -1105,7 +1108,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     setType(item.type);
     setTitle(item.title);
     setYear(item.year);
-    setStreamUrl(item.streamUrl);
+    setStreamUrl(
+      item.streamUrl.startsWith('/') && typeof window !== 'undefined'
+        ? `${window.location.origin}${item.streamUrl}`
+        : item.streamUrl,
+    );
     if (item.type === 'series') {
       const clonedSeasons: SeriesSeason[] =
         item.seasons && item.seasons.length > 0
