@@ -720,25 +720,23 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         proxyUrl: options?.proxyUrl ? normalizeAbsoluteStreamUrl(options.proxyUrl) : undefined,
       };
 
+      // On Android mobile, trigger OS app chooser immediately with fallback to our chooser card;
+      // on Smart TVs (e.g. JioSphere), open our chooser card first so the user can pick
+      // "JioPhotos / System (video/mp4)", "TV Popup (video/*)", VLC, MX, or Browser Native without redirect failures.
       if (
-        (platform === 'android' || platform === 'android_tv') &&
+        platform === 'android' &&
         chooserUri &&
-        device.supportsAndroidIntent
+        device.supportsAndroidIntent &&
+        options?.preferDirectChooser !== false
       ) {
-        if (options?.preferDirectChooser !== false) {
-          toast.info(`Opening system video player popup for ${title}...`);
-          if (platform === 'android_tv') {
+        toast.info(`Opening system video player popup for ${title}...`);
+        window.setTimeout(() => {
+          if (document.visibilityState === 'visible') {
             setPendingVlcPrompt(promptPayload);
-          } else {
-            window.setTimeout(() => {
-              if (document.visibilityState === 'visible') {
-                setPendingVlcPrompt(promptPayload);
-              }
-            }, 650);
           }
-          window.location.href = chooserUri;
-          return;
-        }
+        }, 650);
+        window.location.href = chooserUri;
+        return;
       }
 
       setPendingVlcPrompt(promptPayload);

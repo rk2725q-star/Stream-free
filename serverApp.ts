@@ -6974,8 +6974,13 @@ export async function createStreamVaultApp(): Promise<Express> {
     res.socket?.setNoDelay?.(true);
     const safeName = path.basename(link.fileName || `streamvault_${link.code}.bin`).replace(/["\r\n]/g, '_');
 
+    const effectiveMime =
+      !link.mimeType || link.mimeType === 'application/octet-stream'
+        ? inferMimeFromFileName(link.fileName || '')
+        : link.mimeType;
+
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Type', link.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Type', effectiveMime || 'application/octet-stream');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -7130,8 +7135,9 @@ export async function createStreamVaultApp(): Promise<Express> {
         const MAX_SERVERLESS_SLICE = process.env.VERCEL ? 4 * 1024 * 1024 : total;
         const rangeHeader = req.headers.range;
         let start = 0;
-        let end = wantsDownload && !rangeHeader ? total - 1 : Math.min(total - 1, MAX_SERVERLESS_SLICE - 1);
-        let statusCode = rangeHeader ? 206 : !wantsDownload && total > MAX_SERVERLESS_SLICE ? 206 : 200;
+        let end = !rangeHeader ? Math.min(total - 1, MAX_SERVERLESS_SLICE - 1) : total - 1;
+        // Never send HTTP 206 when client did not send a Range header — Android MediaPlayer / JioPhotos / TV players reject unrequested 206.
+        let statusCode = rangeHeader ? 206 : 200;
 
         res.setHeader('ETag', `"sv-tg-${link.code}-${total}"`);
         if (req.method === 'HEAD' && !rangeHeader) {

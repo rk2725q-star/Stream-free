@@ -163,9 +163,12 @@ export function PublicFileViewerPage({ code, onNavigate }: PublicFileViewerPageP
   const streamScheme = streamUrl.startsWith('https://') ? 'https' : 'http';
   const vlcLaunch = streamUrl
     ? buildVlcLaunchUri(streamUrl, record.fileName)
-    : { uri: '', altUri: '' };
+    : { uri: '', altUri: '', chooserUri: '', systemPlayerUri: '' };
   const vlcUri = vlcLaunch.uri || `vlc://${streamUrl}`;
-  const androidIntentUri = `intent://${streamNoScheme}#Intent;scheme=${streamScheme};action=android.intent.action.VIEW;type=video/*;S.title=${encodeURIComponent(record.fileName)};end`;
+  const androidIntentUri =
+    vlcLaunch.systemPlayerUri ||
+    vlcLaunch.chooserUri ||
+    `intent://${streamNoScheme}#Intent;scheme=${streamScheme};action=android.intent.action.VIEW;type=video/mp4;end`;
 
   const previewKind = detectPreviewKind(record.mimeType, record.fileName);
   const browserVideoOk = isBrowserFriendlyVideo(record.mimeType, record.fileName);
