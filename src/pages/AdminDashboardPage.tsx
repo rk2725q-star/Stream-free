@@ -417,6 +417,16 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         toast.error(data.error || 'Host blocked direct download. Upload the .torrent file or paste magnet:? link.');
         return;
       }
+      if (data.kind === 'permanent_file' && data.found && data.streamUrl) {
+        setForm((prev) => ({
+          ...prev,
+          title: prev.title.trim() ? prev.title : data.title || prev.title,
+          year: data.year || prev.year,
+          streamUrl: data.streamUrl,
+        }));
+        toast.success(`Permanent File Link linked (${data.fileName || data.code})!`);
+        return;
+      }
       if (data.kind === 'live_channel') {
         setForm((prev) => ({
           ...prev,
@@ -2719,7 +2729,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                         if (
                           /^magnet:\?xt=urn:btih:/i.test(pasted) ||
                           /\.torrent(\?|$)|attachment\.php/i.test(pasted) ||
-                          /https?:\/\/(?:www\.)?famelack\.com\/tv\//i.test(pasted)
+                          /https?:\/\/(?:www\.)?famelack\.com\/tv\//i.test(pasted) ||
+                          /(?:^|\/)(?:f|api\/files\/(?:stream|playlist|meta))\/[a-zA-Z0-9_-]{4,24}/i.test(pasted)
                         ) {
                           void handleAdminTorrentResolve(pasted);
                         }

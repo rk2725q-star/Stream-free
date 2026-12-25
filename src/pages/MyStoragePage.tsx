@@ -288,6 +288,34 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       return;
     }
 
+    if (data.kind === 'permanent_file') {
+      if (data.found && data.streamUrl) {
+        setStreamUrl(data.streamUrl);
+        if (data.title && !title.trim()) setTitle(data.title);
+        if (data.year) setYear(data.year);
+        if (data.quality) setQualityChoice(data.quality);
+        if (data.printType === 'HD' || data.printType === 'HQ') {
+          setUrlDetectedPrint(data.printType);
+          setPrintChoice('auto');
+        }
+        if (data.sizeBytes) setDetectedSizeBytes(data.sizeBytes);
+        const extra = data as { sourceMagnet?: string };
+        if (extra.sourceMagnet) setSourceMagnet(extra.sourceMagnet);
+        setTorrentNotice({
+          status: 'ready',
+          message: `Permanent File Link ready (${data.fileName || 'Archived file'}) — streams 24/7 in Browser, VLC, TV & Download!`,
+          fileName: data.fileName,
+          streamUrl: data.streamUrl,
+        });
+      } else {
+        setTorrentNotice({
+          status: 'error',
+          message: data.error || 'Permanent File Link not found.',
+        });
+      }
+      return;
+    }
+
     if (data.kind === 'telegram_vault') {
       if (data.found && data.streamUrl) {
         setStreamUrl(data.streamUrl);
@@ -420,8 +448,8 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     setPrintChoice('auto');
     setUrlDetectedPrint('unknown');
     setPrintVerifyHighlight(false);
-    // Preserve torrent/Telegram file size when converting magnet:? or picking Telegram Vault stream
-    if (!/\/stream\/[a-f0-9]{40}\/\d+|\/api\/tg\/stream\//i.test(effectiveStreamUrl)) {
+    // Preserve torrent/Telegram/Permanent file size when converting magnet:? or picking Telegram Vault / File Link stream
+    if (!/\/stream\/[a-f0-9]{40}\/\d+|\/api\/(?:tg|files)\/stream\//i.test(effectiveStreamUrl)) {
       setDetectedSizeBytes(undefined);
     }
   }, [effectiveStreamUrl]);
@@ -430,23 +458,27 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     const val = rawValue.trim();
     if (!user || !val) return;
     const isLiveLink = /https?:\/\/(?:www\.)?famelack\.com\/tv\//i.test(val);
+    const isPermFileLink =
+      /(?:^|\/)(?:f|api\/files\/(?:stream|playlist|meta))\/[a-zA-Z0-9_-]{4,24}/i.test(val);
     const isTelegramLink =
       /^(?:tg:\/\/msg\/|\/api\/tg\/stream\/)\d+/i.test(val) ||
       /^https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/\d+|[A-Za-z0-9_]{3,64})\/\d+/i.test(val);
     const isTorrentOrMagnet =
       /^magnet:\?xt=urn:btih:/i.test(val) || /\.torrent(\?|$)|attachment\.php/i.test(val);
-    if (!isTorrentOrMagnet && !isTelegramLink && !isLiveLink) {
+    if (!isTorrentOrMagnet && !isTelegramLink && !isLiveLink && !isPermFileLink) {
       setTorrentNotice(null);
       return;
     }
 
     setTorrentNotice({
       status: 'resolving',
-      message: isLiveLink
-        ? 'Resolving Live TV channel metadata & HLS stream...'
-        : isTelegramLink
-          ? 'Checking Telegram Vault channel file metadata...'
-          : 'Parsing torrent metadata & checking Custom Torrent Engine...',
+      message: isPermFileLink
+        ? 'Resolving Permanent File Link stream & metadata...'
+        : isLiveLink
+          ? 'Resolving Live TV channel metadata & HLS stream...'
+          : isTelegramLink
+            ? 'Checking Telegram Vault channel file metadata...'
+            : 'Parsing torrent metadata & checking Custom Torrent Engine...',
     });
     try {
       const res = await fetch('/api/torrent/resolve', {

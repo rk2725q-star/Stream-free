@@ -419,7 +419,7 @@ function validateStreamUrlSafety(rawUrl: string): { valid: boolean; reason?: str
     return { valid: false, reason: 'Stream URL must be between 8 and 4000 characters.' };
   }
   const trimmed = rawUrl.replace(/[\r\n\t]+/g, '').trim();
-  if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/api\/(?:tg|files|torrent\/native)\/stream\/.+)$/i.test(trimmed)) {
+  if (/^(tg:\/\/msg\/\d+(?:\?.*)?|\/(?:f|api\/(?:tg|files|torrent\/native)\/stream)\/.+)$/i.test(trimmed)) {
     return { valid: true };
   }
   if (/^magnet:/i.test(trimmed)) {
@@ -2264,6 +2264,63 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
   };
 
+  const extractPermanentFileCode = (rawUrl: string): string | null => {
+    const trimmed = (rawUrl || '').trim();
+    if (!trimmed) return null;
+    const rel = trimmed.match(/^\/(?:f|api\/files\/(?:stream|playlist|meta))\/([a-zA-Z0-9_-]{4,24})(?:[/?#.]|$)/i);
+    if (rel) return rel[1];
+    try {
+      const u = new URL(trimmed);
+      const m = u.pathname.match(/^\/(?:f|api\/files\/(?:stream|playlist|meta))\/([a-zA-Z0-9_-]{4,24})(?:\/|\.m3u$|$)/i);
+      if (m) return m[1];
+    } catch {
+      // Ignore invalid URL
+    }
+    return null;
+  };
+
+  const resolvePermanentFileRecordByCode = async (code: string): Promise<PermanentFileRecord | null> => {
+    const cleanCode = (code || '').trim();
+    if (!cleanCode) return null;
+    if (!permSyncLoaded && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+    }
+    let link = permanentLinks.find((l) => l.code === cleanCode) || null;
+    if (!link && telegramStorage.isReady()) {
+      await syncPermLinksFromTelegram();
+      link = permanentLinks.find((l) => l.code === cleanCode) || null;
+    }
+    return link;
+  };
+
+  const buildPermanentFileStreamPath = (link: PermanentFileRecord): string => {
+    const extMatch = (link.fileName || '').match(/\.[a-zA-Z0-9]{1,8}$/);
+    const ext = extMatch ? extMatch[0].toLowerCase() : '.mp4';
+    const cleanSlug =
+      (link.fileName || 'stream')
+        .replace(/\.[a-zA-Z0-9]{1,8}$/, '')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 64) || 'stream';
+    return `/api/files/stream/${encodeURIComponent(link.code)}/${cleanSlug}${ext}`;
+  };
+
+  const normalizePermanentFileStreamUrl = async (rawUrl: string): Promise<{
+    matched: boolean;
+    streamUrl: string;
+    link?: PermanentFileRecord;
+  }> => {
+    const code = extractPermanentFileCode(rawUrl);
+    if (!code) return { matched: false, streamUrl: rawUrl };
+    const link = await resolvePermanentFileRecordByCode(code);
+    if (!link) return { matched: true, streamUrl: rawUrl };
+    return {
+      matched: true,
+      streamUrl: buildPermanentFileStreamPath(link),
+      link,
+    };
+  };
+
   const MAX_AUTO_TELEGRAM_ARCHIVE_BYTES = 1.95 * 1000 * 1000 * 1000;
   let nativeTgArchiveQueue: Promise<void> = Promise.resolve();
   nativeTorrentEngine.onCompletedFile((evt) => {
@@ -2496,6 +2553,11 @@ export async function createStreamVaultApp(): Promise<Express> {
   // ── User 15 PB Cloud Storage, Auto-Metadata, Quality & Deduplicated Publish ──
   async function checkStreamUrlAlive(url: string): Promise<boolean> {
     const trimmed = url.trim();
+    const permCode = extractPermanentFileCode(trimmed);
+    if (permCode) {
+      const link = await resolvePermanentFileRecordByCode(permCode);
+      return Boolean(link);
+    }
     if (isMagnetUri(trimmed)) return true;
     const tgId = extractTelegramStreamMessageId(trimmed);
     if (tgId) {
@@ -2527,6 +2589,21 @@ export async function createStreamVaultApp(): Promise<Express> {
   }> {
     const trimmed = url.trim();
     if (!trimmed) return { quality: null, source: null, printType: 'unknown', printLabel: null };
+    const permCode = extractPermanentFileCode(trimmed);
+    if (permCode) {
+      const link = await resolvePermanentFileRecordByCode(permCode);
+      if (link) {
+        const permQuality = inferQualityFromTextOrUrl(link.fileName || link.sourceMagnet || trimmed);
+        const permPrint = inferPrintTypeFromTextOrUrl(link.fileName || link.sourceMagnet || trimmed);
+        return {
+          quality: permQuality || null,
+          source: permQuality ? 'header' : null,
+          printType: permPrint.printType,
+          printLabel: permPrint.label,
+          sizeBytes: link.sizeBytes || undefined,
+        };
+      }
+    }
     if (/^magnet:/i.test(trimmed)) {
       const mag = parseMagnetUri(trimmed);
       const pr = inferPrintTypeFromTextOrUrl(trimmed);
@@ -2769,18 +2846,29 @@ export async function createStreamVaultApp(): Promise<Express> {
         const tgMeta = await telegramStorage.inspectMediaById(tgMsgId).catch(() => null);
         if (tgMeta?.totalBytes) resolvedSizeBytes = tgMeta.totalBytes;
       }
-    } else if (isMagnetUri(rawStreamUrl)) {
-      sourceMagnet = rawStreamUrl;
-      const magParsed = parseMagnetUri(rawStreamUrl);
-      if (magParsed?.sizeBytes && !resolvedSizeBytes) resolvedSizeBytes = magParsed.sizeBytes;
-      const engineAttempt = await torrentEngine.resolveTorrentToStream({
-        magnetUri: rawStreamUrl,
-        targetName: magParsed?.name || rawTitle,
-        waitMs: 5500,
-      });
-      if (engineAttempt.status === 'ready' && engineAttempt.streamUrl) {
-        rawStreamUrl = engineAttempt.streamUrl;
-        if (engineAttempt.sizeBytes) resolvedSizeBytes = engineAttempt.sizeBytes;
+    } else {
+      const permNorm = await normalizePermanentFileStreamUrl(rawStreamUrl);
+      if (permNorm.matched && permNorm.link) {
+        rawStreamUrl = permNorm.streamUrl;
+        if (!resolvedSizeBytes && permNorm.link.sizeBytes > 0) {
+          resolvedSizeBytes = permNorm.link.sizeBytes;
+        }
+        if (!sourceMagnet && permNorm.link.sourceMagnet) {
+          sourceMagnet = permNorm.link.sourceMagnet;
+        }
+      } else if (isMagnetUri(rawStreamUrl)) {
+        sourceMagnet = rawStreamUrl;
+        const magParsed = parseMagnetUri(rawStreamUrl);
+        if (magParsed?.sizeBytes && !resolvedSizeBytes) resolvedSizeBytes = magParsed.sizeBytes;
+        const engineAttempt = await torrentEngine.resolveTorrentToStream({
+          magnetUri: rawStreamUrl,
+          targetName: magParsed?.name || rawTitle,
+          waitMs: 5500,
+        });
+        if (engineAttempt.status === 'ready' && engineAttempt.streamUrl) {
+          rawStreamUrl = engineAttempt.streamUrl;
+          if (engineAttempt.sizeBytes) resolvedSizeBytes = engineAttempt.sizeBytes;
+        }
       }
     }
 
@@ -3162,7 +3250,17 @@ export async function createStreamVaultApp(): Promise<Express> {
         const tgMeta = await telegramStorage.inspectMediaById(tgMsgId).catch(() => null);
         if (tgMeta?.totalBytes) resolvedSizeBytes = tgMeta.totalBytes;
       }
-    } else if (isMagnetUri(rawStreamUrl)) {
+    } else {
+      const permNorm = await normalizePermanentFileStreamUrl(rawStreamUrl);
+      if (permNorm.matched && permNorm.link) {
+        rawStreamUrl = permNorm.streamUrl;
+        if (!resolvedSizeBytes && permNorm.link.sizeBytes > 0) {
+          resolvedSizeBytes = permNorm.link.sizeBytes;
+        }
+        if (!sourceMagnet && permNorm.link.sourceMagnet) {
+          sourceMagnet = permNorm.link.sourceMagnet;
+        }
+      } else if (isMagnetUri(rawStreamUrl)) {
       sourceMagnet = rawStreamUrl;
       const magParsed = parseMagnetUri(rawStreamUrl);
       if (magParsed?.sizeBytes && !resolvedSizeBytes) resolvedSizeBytes = magParsed.sizeBytes;
@@ -3174,6 +3272,7 @@ export async function createStreamVaultApp(): Promise<Express> {
       if (engineAttempt.status === 'ready' && engineAttempt.streamUrl) {
         rawStreamUrl = engineAttempt.streamUrl;
         if (engineAttempt.sizeBytes) resolvedSizeBytes = engineAttempt.sizeBytes;
+      }
       }
     }
 
@@ -3877,6 +3976,37 @@ export async function createStreamVaultApp(): Promise<Express> {
       }
     } else if (typeof urlOrMagnet === 'string' && urlOrMagnet.trim()) {
       const input = urlOrMagnet.trim();
+      const permCode = extractPermanentFileCode(input);
+      if (permCode) {
+        const link = await resolvePermanentFileRecordByCode(permCode);
+        if (link) {
+          const parsedMeta = extractReleaseDetailsFromName(link.fileName);
+          const permQuality = inferQualityFromTextOrUrl(link.fileName || link.sourceMagnet || '');
+          const permPrint = inferPrintTypeFromTextOrUrl(link.fileName || link.sourceMagnet || '');
+          res.json({
+            kind: 'permanent_file',
+            found: true,
+            code: link.code,
+            streamUrl: buildPermanentFileStreamPath(link),
+            fileName: link.fileName,
+            title: parsedMeta.title,
+            year: parsedMeta.year,
+            quality: permQuality,
+            printType: permPrint.printType,
+            sizeBytes: link.sizeBytes,
+            sourceMagnet: link.sourceMagnet,
+            torrentStatus: link.torrentStatus,
+          });
+          return;
+        }
+        res.json({
+          kind: 'permanent_file',
+          found: false,
+          code: permCode,
+          error: 'Permanent File Link code was not found in StreamVault.',
+        });
+        return;
+      }
       const tgMsgId = extractTelegramStreamMessageId(input);
       if (tgMsgId) {
         const canonicalUrl = `/api/tg/stream/${tgMsgId}`;
@@ -5162,6 +5292,10 @@ export async function createStreamVaultApp(): Promise<Express> {
     if (!trimmed || /^\/api\/tg\/stream\//i.test(trimmed) || isMagnetUri(trimmed)) {
       return { url: trimmed, kind: 'video', extractedFromHtml: false };
     }
+    const permNorm = await normalizePermanentFileStreamUrl(trimmed);
+    if (permNorm.matched && permNorm.link) {
+      return { url: permNorm.streamUrl, kind: 'video', extractedFromHtml: true };
+    }
     if (/\.m3u8(\?.*)?$/i.test(trimmed)) {
       return { url: trimmed, kind: 'hls', extractedFromHtml: false };
     }
@@ -5608,6 +5742,12 @@ export async function createStreamVaultApp(): Promise<Express> {
       res.redirect(302, `${resolvedUrl}${joinChar}download=1`);
       return;
     }
+    const permDownloadNorm = await normalizePermanentFileStreamUrl(resolvedUrl);
+    if (permDownloadNorm.matched && permDownloadNorm.link) {
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.redirect(302, `${permDownloadNorm.streamUrl}?download=1`);
+      return;
+    }
 
     let downloadTargetUrl = /\s/.test(resolvedUrl.trim())
       ? resolvedUrl.trim().replace(/ /g, '%20')
@@ -5686,12 +5826,20 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
     const streamUrl = resolvedState.url;
 
-    if (/^\/api\/(?:tg|files|torrent\/native)\/stream\//i.test(streamUrl)) {
-      const detectedTracks = await probeInternalStreamAudioTracks(streamUrl).catch(() => []);
+    const permProbeNorm = await normalizePermanentFileStreamUrl(streamUrl);
+    const effectiveInternalStream =
+      /^\/api\/(?:tg|files|torrent\/native)\/stream\//i.test(streamUrl)
+        ? streamUrl
+        : permProbeNorm.matched && permProbeNorm.link
+          ? permProbeNorm.streamUrl
+          : null;
+
+    if (effectiveInternalStream) {
+      const detectedTracks = await probeInternalStreamAudioTracks(effectiveInternalStream).catch(() => []);
       res.json({
         kind: 'video',
-        directUrl: streamUrl,
-        proxyUrl: streamUrl,
+        directUrl: effectiveInternalStream,
+        proxyUrl: effectiveInternalStream,
         ...(detectedTracks.length > 0 ? { audioTracks: detectedTracks } : {}),
       });
       return;
@@ -6800,6 +6948,30 @@ export async function createStreamVaultApp(): Promise<Express> {
             overrideName: body.fileName,
           });
           res.status(201).json({ ok: true, neverExpires: true, link: toPublicPermLink(rec) });
+          return;
+        }
+        const tgDirectId = extractTelegramStreamMessageId(cleanUrl);
+        if (tgDirectId) {
+          if (!telegramStorage.isReady()) {
+            res.status(400).json({ error: 'Telegram Storage is not connected yet.' });
+            return;
+          }
+          const tgMeta = await telegramStorage.inspectMediaById(tgDirectId).catch(() => null);
+          if (!tgMeta) {
+            res.status(404).json({ error: 'Message ID not found in Telegram Vault.' });
+            return;
+          }
+          const rec = addPermanentLinkRecord({
+            fileName: (body.fileName || '').trim() || tgMeta.fileName,
+            mimeType: tgMeta.mimeType,
+            sizeBytes: tgMeta.totalBytes,
+            sourceKind: 'tg_vault',
+            tgMessageId: tgDirectId,
+            originalSource: cleanUrl,
+            ...(user ? { createdByUid: user.uid } : {}),
+          });
+          await pushPermLinksToTelegram();
+          res.status(201).json({ ok: true, neverExpires: true, link: rec });
           return;
         }
         if (/^(?:t\.me|telegram\.me)\//i.test(cleanUrl)) {
