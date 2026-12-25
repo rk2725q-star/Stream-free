@@ -11,11 +11,14 @@ export const QUALITY_RANK: Record<StreamQuality, number> = {
   '4K': 4,
 };
 
+const EXPLICIT_CAM_RE =
+  /\b(hq-?cam|hq-?dvd|predvd|pre-?dvd|hdcam|hd-?cam|camrip|cam-?rip|cam|telesync|hdts|ts-?rip|telecine|dvdscr|screener|s-?print|theatre|theater|v2\s*hq)\b/i;
+
 const THEATRE_PRINT_RE =
   /\b(hq|hqrip|hq-?cam|hq-?dvd|predvd|pre-?dvd|hdcam|hd-?cam|camrip|cam-?rip|cam|telesync|hdts|ts-?rip|telecine|dvdscr|screener|line\s*audio|clean\s*audio|s-?print|theatre|theater|v2\s*hq)\b/i;
 
 const TRUE_HD_PRINT_RE =
-  /\b(web-?dl|webrip|web-?hd|hdrip|hd-?rip|bluray|blu-?ray|bdrip|brrip|hdtv|remux|truehd|amzn|netflix|\bnf\b|dsnp|hotstar|zee5|sonyliv|aha|sunnxt|jiocinema|jiohotstar|atvp)\b/i;
+  /\b(web-?dl|webrip|web-?hd|hdrip|hd-?rip|bluray|blu-?ray|bdrip|brrip|hdtv|remux|truehd|untouched|amzn|netflix|\bnf\b|dsnp|hotstar|zee5|sonyliv|aha|sunnxt|jiocinema|jiohotstar|atvp)\b/i;
 
 /** Detects whether a torrent/stream filename is a True HD release or a Theatre/HQ cam/PreDVD print. */
 export function inferPrintTypeFromTextOrUrl(input?: string): {
@@ -30,11 +33,14 @@ export function inferPrintTypeFromTextOrUrl(input?: string): {
     // Keep raw text
   }
   const normalized = decoded.replace(/[._+[\]()-]+/g, ' ');
-  if (THEATRE_PRINT_RE.test(normalized)) {
+  if (EXPLICIT_CAM_RE.test(normalized)) {
     return { printType: 'HQ', label: 'Theatre / HQ Print (CAM / PreDVD)' };
   }
   if (TRUE_HD_PRINT_RE.test(normalized)) {
     return { printType: 'HD', label: 'True HD Print (WEB-DL / HDRip / BluRay)' };
+  }
+  if (THEATRE_PRINT_RE.test(normalized)) {
+    return { printType: 'HQ', label: 'Theatre / HQ Print (CAM / PreDVD)' };
   }
   return { printType: 'unknown', label: null };
 }

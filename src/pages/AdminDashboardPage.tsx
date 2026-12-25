@@ -418,11 +418,15 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
         return;
       }
       if (data.kind === 'permanent_file' && data.found && data.streamUrl) {
+        const displayUrl =
+          data.streamUrl.startsWith('/') && typeof window !== 'undefined'
+            ? `${window.location.origin}${data.streamUrl}`
+            : data.streamUrl;
         setForm((prev) => ({
           ...prev,
           title: prev.title.trim() ? prev.title : data.title || prev.title,
           year: data.year || prev.year,
-          streamUrl: data.streamUrl,
+          streamUrl: displayUrl,
         }));
         toast.success(`Permanent File Link linked (${data.fileName || data.code})!`);
         return;

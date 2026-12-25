@@ -290,7 +290,11 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
 
     if (data.kind === 'permanent_file') {
       if (data.found && data.streamUrl) {
-        setStreamUrl(data.streamUrl);
+        const displayUrl =
+          data.streamUrl.startsWith('/') && typeof window !== 'undefined'
+            ? `${window.location.origin}${data.streamUrl}`
+            : data.streamUrl;
+        setStreamUrl(displayUrl);
         if (data.title && !title.trim()) setTitle(data.title);
         if (data.year) setYear(data.year);
         if (data.quality) setQualityChoice(data.quality);

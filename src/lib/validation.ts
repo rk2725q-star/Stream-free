@@ -24,7 +24,7 @@ export const VALIDATION_RULES = {
   IMDB_MAX: 10,
   URL_MAX: 4000,
   THUMBNAIL_MAX: 250000,
-  STREAM_URL_REGEX: /^(https?:\/\/.+|magnet:\?.*xt=urn:(?:btih|btmh):.+|tg:\/\/msg\/\d+(?:\?.*)?|\/api\/tg\/stream\/\d+(?:\?.*)?)$/i,
+  STREAM_URL_REGEX: /^(https?:\/\/.+|magnet:\?.*xt=urn:(?:btih|btmh):.+|tg:\/\/msg\/\d+(?:\?.*)?|\/(?:f|api\/(?:tg|files|torrent\/native)\/stream)\/.+)$/i,
   THUMBNAIL_URL_REGEX: /^(https?:\/\/.+|data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|\/src\/assets\/images\/.+|\/uploads\/.+|\/api\/tg\/(?:media|stream)\/\d+|\/api\/tg\/file\/[A-Za-z0-9_-]{8,220})$/,
   ID_REGEX: /^[a-zA-Z0-9_-]+$/,
 } as const;
@@ -62,11 +62,14 @@ export const INDUSTRY_OPTIONS = [
 
 export const COLLECTION_OPTIONS = ['MCU', 'DC'] as const;
 
+const CLIENT_EXPLICIT_CAM_RE =
+  /\b(hq-?cam|hq-?dvd|predvd|pre-?dvd|hdcam|hd-?cam|camrip|cam-?rip|cam|telesync|hdts|ts-?rip|telecine|dvdscr|screener|s-?print|theatre|theater|v2\s*hq)\b/i;
+
 const CLIENT_THEATRE_PRINT_RE =
   /\b(hq|hqrip|hq-?cam|hq-?dvd|predvd|pre-?dvd|hdcam|hd-?cam|camrip|cam-?rip|cam|telesync|hdts|ts-?rip|telecine|dvdscr|screener|line\s*audio|clean\s*audio|s-?print|theatre|theater|v2\s*hq)\b/i;
 
 const CLIENT_TRUE_HD_PRINT_RE =
-  /\b(web-?dl|webrip|web-?hd|hdrip|hd-?rip|bluray|blu-?ray|bdrip|brrip|hdtv|remux|truehd|amzn|netflix|\bnf\b|dsnp|hotstar|zee5|sonyliv|aha|sunnxt|jiocinema|jiohotstar|atvp)\b/i;
+  /\b(web-?dl|webrip|web-?hd|hdrip|hd-?rip|bluray|blu-?ray|bdrip|brrip|hdtv|remux|truehd|untouched|amzn|netflix|\bnf\b|dsnp|hotstar|zee5|sonyliv|aha|sunnxt|jiocinema|jiohotstar|atvp)\b/i;
 
 export function inferClientPrintType(input?: string): 'HD' | 'HQ' | 'unknown' {
   if (!input) return 'unknown';
@@ -77,8 +80,10 @@ export function inferClientPrintType(input?: string): 'HD' | 'HQ' | 'unknown' {
     // Keep raw
   }
   const normalized = decoded.replace(/[._+[\]()-]+/g, ' ');
-  if (CLIENT_THEATRE_PRINT_RE.test(normalized)) return 'HQ';
+  if (CLIENT_EXPLICIT_CAM_RE.test(normalized)) return 'HQ';
+  // "HQ HDRip", "HQ WEB-DL", "HQ Rip" are Real HD prints in Indian/Tamil release naming, not theatre prints.
   if (CLIENT_TRUE_HD_PRINT_RE.test(normalized)) return 'HD';
+  if (CLIENT_THEATRE_PRINT_RE.test(normalized)) return 'HQ';
   return 'unknown';
 }
 
@@ -184,7 +189,7 @@ export function validateContentInput(input: {
   if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
     return `Stream URL must be http(s) or a magnet link (max ${VALIDATION_RULES.URL_MAX} characters).`;
   }
-  if (!/^(magnet:|tg:\/\/|\/api\/tg\/)/i.test(stream)) {
+  if (!/^(magnet:|tg:\/\/|\/(?:f|api\/(?:tg|files|torrent\/native)\/stream)\/)/i.test(stream)) {
     try {
       const normalizedHttp = /\s/.test(stream) ? stream.replace(/ /g, '%20') : stream;
       const parsedStream = new URL(normalizedHttp);
@@ -369,7 +374,7 @@ export function validateUserPublishInput(input: {
   if (!stream || stream.length > VALIDATION_RULES.URL_MAX || !VALIDATION_RULES.STREAM_URL_REGEX.test(stream)) {
     return `Stream URL must be http(s) or a magnet link (max ${VALIDATION_RULES.URL_MAX} characters).`;
   }
-  if (!/^(magnet:|tg:\/\/|\/api\/tg\/)/i.test(stream)) {
+  if (!/^(magnet:|tg:\/\/|\/(?:f|api\/(?:tg|files|torrent\/native)\/stream)\/)/i.test(stream)) {
     try {
       const normalizedHttp = /\s/.test(stream) ? stream.replace(/ /g, '%20') : stream;
       const parsedStream = new URL(normalizedHttp);
