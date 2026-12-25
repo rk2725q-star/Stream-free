@@ -113,7 +113,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       map.set(item.id, item);
     }
     for (const [id, entry] of recentWritesRef.current.entries()) {
-      if (now - entry.at >= 20_000) {
+      if (now - entry.at >= 90_000) {
         recentWritesRef.current.delete(id);
         continue;
       }
@@ -137,7 +137,16 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
       if (!force && Date.now() - lastFetchedAt < 15_000) return;
       inFlight = true;
       try {
-        const res = await fetch('/api/catalog');
+        let needsFresh = false;
+        try {
+          const lastPub = Number(localStorage.getItem('sv_last_publish_at') || '0');
+          if (lastPub > 0 && Date.now() - lastPub < 60_000) {
+            needsFresh = true;
+          }
+        } catch {
+          // Ignore storage error
+        }
+        const res = await fetch(needsFresh ? '/api/catalog?fresh=1' : '/api/catalog');
         if (res.ok) {
           lastFetchedAt = Date.now();
           const data = (await res.json()) as { items?: ContentItem[]; synced?: boolean };
@@ -484,6 +493,11 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
 
       const published = data.item;
       if (!published.privateOnly && published.printType !== 'HQ') {
+        try {
+          localStorage.setItem('sv_last_publish_at', String(Date.now()));
+        } catch {
+          // Ignore storage error
+        }
         recentDeletesRef.current.delete(published.id);
         recentWritesRef.current.set(published.id, { item: published, at: Date.now() });
         setServerItems((prev) => {
@@ -547,6 +561,11 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
           return next;
         });
       } else {
+        try {
+          localStorage.setItem('sv_last_publish_at', String(Date.now()));
+        } catch {
+          // Ignore storage error
+        }
         recentDeletesRef.current.delete(updated.id);
         recentWritesRef.current.set(updated.id, { item: updated, at: Date.now() });
         setServerItems((prev) => {

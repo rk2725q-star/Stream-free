@@ -3440,8 +3440,8 @@ export async function createStreamVaultApp(): Promise<Express> {
     }
 
     if (!forceFresh && catalogStore.telegramSynced && snap.items.length > 0) {
-      // Cache non-empty valid catalog briefly on CDN edge so concurrent users share 1 read instead of colliding MTProto sockets
-      res.setHeader('Cache-Control', 'public, max-age=10, s-maxage=20, stale-while-revalidate=60');
+      // Keep CDN cache very short so newly published HD movies appear on Home immediately for all users
+      res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=3, stale-while-revalidate=5');
     } else {
       res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
