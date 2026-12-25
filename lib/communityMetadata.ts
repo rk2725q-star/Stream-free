@@ -1021,9 +1021,121 @@ async function queryWikipediaBatch(
       });
     }
 
+    if (verified.length > 0) return verified;
+
+    // Fallback: full-text MediaWiki search for slight spelling variants, subtitles, or regional titles
+    const searchQuery = `${title} ${year} ${type === 'series' ? 'TV series' : 'film'}`;
+    const srRes = await fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchQuery)}&srlimit=4&format=json`,
+      {
+        headers: { 'User-Agent': WIKI_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(2600),
+      },
+    ).catch(() => null);
+    if (!srRes || !srRes.ok) return [];
+    const srData = (await srRes.json()) as {
+      query?: { search?: Array<{ title?: string }> };
+    };
+    const searchTitles = (srData.query?.search || [])
+      .map((s) => s.title?.trim() || '')
+      .filter((t) => t && !/^list of /i.test(t))
+      .slice(0, 3);
+    if (searchTitles.length === 0) return [];
+
+    const detailRes = await fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(searchTitles.join('|'))}` +
+        `&prop=extracts|pageimages&exintro=1&explaintext=1&exsentences=5&piprop=original|thumbnail&pithumbsize=1280&redirects=1&format=json`,
+      {
+        headers: { 'User-Agent': WIKI_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(2600),
+      },
+    ).catch(() => null);
+    if (!detailRes || !detailRes.ok) return [];
+    const detailData = (await detailRes.json()) as typeof data;
+    for (const page of Object.values(detailData.query?.pages || {})) {
+      if (page.missing !== undefined || !page.title || !page.extract) continue;
+      const extract = page.extract.trim();
+      const lower = extract.toLowerCase();
+      if (lower.includes('may refer to:') || lower.includes('disambiguation')) continue;
+      const tMatch = scoreTitleMatch(title, page.title, 0);
+      if (!tMatch) continue;
+      const isTvExtract = /\b(television series|tv series|miniseries|web series|streaming series)\b/i.test(extract);
+      const isFilmExtract = /\b(film|motion picture|movie)\b/i.test(extract) && !isTvExtract;
+      if (type === 'movie' && !isFilmExtract) continue;
+      if (type === 'series' && !isTvExtract) continue;
+      const yearMatched =
+        extract.includes(String(year)) ||
+        page.title.includes(String(year));
+      if (!yearMatched) continue;
+      const origW = page.original?.width || page.thumbnail?.width || 0;
+      const origH = page.original?.height || page.thumbnail?.height || 0;
+      const thumbUrl = page.thumbnail?.source || page.original?.source || '';
+      const isLandscape = origW > 0 && origH > 0 && origW / origH >= MIN_LANDSCAPE_RATIO;
+      verified.push({
+        title: page.title,
+        extract: extract.slice(0, 650),
+        thumbnailUrl: thumbUrl,
+        thumbnailAspect: isLandscape ? '16:9' : 'portrait',
+        detectedLanguage: extractIndianLanguageFromText(`${page.title} ${extract}`),
+      });
+    }
+
     return verified;
   } catch {
     return [];
+  }
+}
+
+/**
+ * Fallback lookup via Wikidata aliases (catches multilingual/dubbed titles that map to a canonical IMDb tt-ID).
+ */
+async function queryWikidataAliasImdbId(
+  title: string,
+  year: number,
+  type: 'movie' | 'series',
+): Promise<string | null> {
+  try {
+    const res = await fetch(
+      `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(title.trim())}&language=en&format=json&limit=5`,
+      {
+        headers: { 'User-Agent': WIKI_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(2600),
+      },
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      search?: Array<{ id?: string; label?: string; description?: string }>;
+    };
+    const hits = (data.search || []).filter((item) => {
+      if (!item.id) return false;
+      const desc = (item.description || '').toLowerCase();
+      const matchesType =
+        type === 'series'
+          ? /\b(television|tv|web)\s+series|miniseries\b/.test(desc)
+          : /\b(film|movie|motion picture)\b/.test(desc);
+      const matchesYear = desc.includes(String(year));
+      return matchesType && matchesYear;
+    });
+    if (hits.length === 0) return null;
+    const qid = hits[0].id!;
+    const entityRes = await fetch(
+      `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${encodeURIComponent(qid)}&props=claims&format=json`,
+      {
+        headers: { 'User-Agent': WIKI_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(2600),
+      },
+    );
+    if (!entityRes.ok) return null;
+    const entityData = (await entityRes.json()) as {
+      entities?: Record<
+        string,
+        { claims?: { P345?: Array<{ mainsnak?: { datavalue?: { value?: string } } }> } }
+      >;
+    };
+    const imdbId = entityData.entities?.[qid]?.claims?.P345?.[0]?.mainsnak?.datavalue?.value;
+    return imdbId && /^tt\d+$/i.test(imdbId) ? imdbId : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1048,8 +1160,8 @@ function buildLanguagePreferenceScore(
   if (candidate.titleMatch === 'exact') score += 60;
   else if (candidate.titleMatch === 'article') score += 15;
 
-  if (candidate.yearDiff === 0) score += 55;
-  else if (typeof candidate.yearDiff === 'number' && candidate.yearDiff <= 0.5) score += 30;
+  if (candidate.yearDiff === 0) score += 85;
+  else if (typeof candidate.yearDiff === 'number' && candidate.yearDiff <= 0.5) score += 20;
 
   // Verified 16:9 artwork & rich catalog completeness
   if (candidate.thumbnailAspect === '16:9') score += 24;
@@ -1164,11 +1276,38 @@ export async function fetchAutoMetadata(input: {
   const urlSizeBytes = parseSizeBytesFromTextOrUrl(input.streamUrlHint);
   const combinedHint = [input.languageHint || '', urlLanguage || '', input.streamUrlHint || ''].join(' ');
 
-  const [cinemetaHits, tvMazeHit, initialWikiPages] = await Promise.all([
+  const [initialCinemetaHits, tvMazeHit, initialWikiPages] = await Promise.all([
     queryCinemetaCandidates(cleanTitle, year, type),
     type === 'series' ? queryTvMazeSeries(cleanTitle, year) : Promise.resolve(null),
     queryWikipediaBatch(cleanTitle, year, type),
   ]);
+
+  let cinemetaHits = initialCinemetaHits;
+  // If direct Cinemeta/IMDb lookup missed, try Wikidata alias -> IMDb ID -> Cinemeta enrichment
+  if (cinemetaHits.length === 0 && !tvMazeHit) {
+    const aliasImdbId = await queryWikidataAliasImdbId(cleanTitle, year, type);
+    if (aliasImdbId) {
+      const metaRes = await fetch(
+        `https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(aliasImdbId)}.json`,
+        { signal: AbortSignal.timeout(3000) },
+      ).catch(() => null);
+      if (metaRes && metaRes.ok) {
+        const payload = (await metaRes.json()) as { meta?: CinemetaMetaRaw };
+        const m = payload.meta;
+        if (m && m.name) {
+          cinemetaHits = [
+            {
+              meta: m,
+              titleMatch: 'exact',
+              yearDiff: evaluateYearDiff(year, m.releaseInfo || m.year, type) ?? 0,
+              verifiedBgUrl: m.background || '',
+              verifiedPosterUrl: m.poster || '',
+            },
+          ];
+        }
+      }
+    }
+  }
 
   let wikiPages = initialWikiPages;
   const canonicalPrimary = cinemetaHits[0]?.meta.name?.trim();

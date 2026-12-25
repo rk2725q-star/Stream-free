@@ -126,6 +126,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
   const [activeSeasonIdx, setActiveSeasonIdx] = useState(0);
 
   const [showCustomize, setShowCustomize] = useState(false);
+  const touchedFieldsRef = useRef<Set<string>>(new Set());
+  const lastAutoIdentityRef = useRef<string>('');
+  const lastAutoAppliedLangRef = useRef<string>('');
   const [customLanguage, setCustomLanguage] = useState('');
   const [customIndustry, setCustomIndustry] = useState('');
   const [customGenres, setCustomGenres] = useState<string[]>([]);
@@ -797,13 +800,66 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     };
   }, [torrentNotice]);
 
-  // Automatically pre-fetch verified 16:9 poster & cast preview after Title + Year stop changing
+  const applyMetadataToFields = (
+    meta: {
+      language?: string;
+      industry?: string;
+      genre?: string[];
+      description?: string;
+      imdb?: number;
+      duration?: string;
+      matchConfidence?: string;
+    },
+    forceAll = false,
+  ) => {
+    const touched = touchedFieldsRef.current;
+    if (forceAll) {
+      touched.clear();
+    }
+    const isVerified = meta.matchConfidence === 'verified';
+    if (meta.language && (forceAll || !touched.has('language'))) {
+      lastAutoAppliedLangRef.current = meta.language;
+      setCustomLanguage(meta.language);
+    }
+    if (meta.industry && (forceAll || !touched.has('industry'))) {
+      setCustomIndustry(meta.industry);
+    }
+    if (Array.isArray(meta.genre) && meta.genre.length > 0 && (forceAll || !touched.has('genre'))) {
+      setCustomGenres(meta.genre.slice(0, 6));
+    }
+    if (meta.description && (forceAll || (!touched.has('description') && (isVerified || !customDescription.trim())))) {
+      setCustomDescription(meta.description);
+    }
+    if (typeof meta.imdb === 'number' && Number.isFinite(meta.imdb) && meta.imdb > 0 && (forceAll || (!touched.has('imdb') && (isVerified || !customImdb.trim())))) {
+      setCustomImdb(String(Number(meta.imdb.toFixed(1))));
+    }
+    if (meta.duration && (forceAll || (!touched.has('duration') && (isVerified || !customDuration.trim())))) {
+      setCustomDuration(meta.duration);
+    }
+  };
+
+  // Automatically pre-fetch verified 16:9 poster & fill all metadata fields after Title + Year stop changing
   useEffect(() => {
     const cleanTitle = title.trim();
     if (!user || cleanTitle.length < 2 || !Number.isInteger(year) || year < 1900 || year > 2100) {
       return;
     }
     const queryKey = `${type}::${cleanTitle.toLowerCase()}::${year}`;
+    const identityChanged = lastAutoIdentityRef.current !== queryKey;
+    // Skip re-fetching when customLanguage was populated automatically by us
+    if (!identityChanged && customLanguage && customLanguage === lastAutoAppliedLangRef.current) {
+      return;
+    }
+    if (identityChanged && !editingUploadId) {
+      lastAutoIdentityRef.current = queryKey;
+      touchedFieldsRef.current.clear();
+      lastAutoAppliedLangRef.current = '';
+    }
+    const userLangHint =
+      touchedFieldsRef.current.has('language') && customLanguage.trim()
+        ? customLanguage.trim()
+        : undefined;
+
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       setFetchingMeta(true);
@@ -813,11 +869,14 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
           year,
           type,
           effectiveStreamUrl || undefined,
-          customLanguage.trim() || undefined,
+          userLangHint,
         );
         if (cancelled) return;
         setAutoPreview(meta);
         setAutoPreviewKey(queryKey);
+        if (!editingUploadId) {
+          applyMetadataToFields(meta, false);
+        }
         if (thumbnailChoiceMode === 'auto') {
           setCustomThumbnailUrl('');
         }
@@ -864,6 +923,7 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       director: candidate.director,
       candidates: prev?.candidates,
     }));
+    applyMetadataToFields({ ...candidate, matchConfidence: 'verified' }, true);
   };
 
   const handleAutoFill = async () => {
@@ -879,24 +939,27 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     const queryKey = `${type}::${cleanTitle.toLowerCase()}::${year}`;
     setFetchingMeta(true);
     try {
+      const langHint =
+        touchedFieldsRef.current.has('language') && customLanguage.trim()
+          ? customLanguage.trim()
+          : undefined;
       const meta = await fetchAutoMetadata(
         cleanTitle,
         year,
         type,
         effectiveStreamUrl || undefined,
-        customLanguage.trim() || undefined,
+        langHint,
       );
       setAutoPreview(meta);
       setAutoPreviewKey(queryKey);
+      lastAutoIdentityRef.current = queryKey;
       setThumbnailChoiceMode('auto');
       setCustomThumbnailUrl('');
-      if (!customLanguage.trim() && meta.language) {
-        setCustomLanguage(meta.language);
-      }
+      applyMetadataToFields(meta, true);
       if (meta.matchConfidence === 'verified') {
-        toast.success('Matched verified movie details & 16:9 poster!');
+        toast.success(`Auto-filled ${meta.industry} · IMDb ${meta.imdb.toFixed(1)} · ${meta.duration}!`);
       } else {
-        toast.info('No exact poster match found — clean 16:9 Cinema Card ready!');
+        toast.info('No exact database match found — filled defaults (you can customize below).');
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not auto-fetch metadata.');
@@ -1034,6 +1097,9 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
       setThumbnailChoiceMode('auto');
       setAutoPreview(null);
       setAutoPreviewKey('');
+      touchedFieldsRef.current.clear();
+      lastAutoIdentityRef.current = '';
+      lastAutoAppliedLangRef.current = '';
       setShowCustomize(false);
     };
 
@@ -1165,6 +1231,16 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
     setCustomDescription(item.description || '');
     setCustomImdb(item.imdb ? String(item.imdb) : '');
     setCustomDuration(item.duration || '');
+    touchedFieldsRef.current = new Set([
+      'language',
+      'industry',
+      'genre',
+      'description',
+      'imdb',
+      'duration',
+    ]);
+    lastAutoIdentityRef.current = `${item.type}::${item.title.trim().toLowerCase()}::${item.year}`;
+    lastAutoAppliedLangRef.current = '';
     setQualityChoice(item.quality || 'auto');
     setPrintChoice(item.printType || 'auto');
     setUrlDetectedPrint(item.printType || 'unknown');
@@ -2149,14 +2225,20 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       id="user-lang-input"
                       type="text"
                       value={customLanguage}
-                      onChange={(e) => setCustomLanguage(e.target.value)}
+                      onChange={(e) => {
+                        touchedFieldsRef.current.add('language');
+                        setCustomLanguage(e.target.value);
+                      }}
                       placeholder="Tamil, Multi Audio (Tam + Tel)..."
                       className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
                     />
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setCustomLanguage('Multi Audio')}
+                        onClick={() => {
+                          touchedFieldsRef.current.add('language');
+                          setCustomLanguage('Multi Audio');
+                        }}
                         className="px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] font-medium cursor-pointer"
                       >
                         Multi Audio
@@ -2165,7 +2247,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         <button
                           key={lang}
                           type="button"
-                          onClick={() => setCustomLanguage(lang)}
+                          onClick={() => {
+                            touchedFieldsRef.current.add('language');
+                            setCustomLanguage(lang);
+                          }}
                           className="px-2.5 py-1 rounded-md bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-white text-[11px] cursor-pointer"
                         >
                           {lang}
@@ -2216,7 +2301,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setCustomIndustry('')}
+                        onClick={() => {
+                          touchedFieldsRef.current.delete('industry');
+                          setCustomIndustry(isAutoPreviewFresh && autoPreview?.industry ? autoPreview.industry : '');
+                        }}
                         className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
                           !customIndustry
                             ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
@@ -2229,7 +2317,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                         <button
                           key={ind}
                           type="button"
-                          onClick={() => setCustomIndustry(ind)}
+                          onClick={() => {
+                            touchedFieldsRef.current.add('industry');
+                            setCustomIndustry(ind);
+                          }}
                           className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
                             customIndustry === ind
                               ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
@@ -2249,7 +2340,14 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setCustomGenres([])}
+                        onClick={() => {
+                          touchedFieldsRef.current.delete('genre');
+                          setCustomGenres(
+                            isAutoPreviewFresh && autoPreview?.genre?.length
+                              ? autoPreview.genre.slice(0, 6)
+                              : [],
+                          );
+                        }}
                         className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
                           customGenres.length === 0
                             ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200 font-semibold'
@@ -2264,15 +2362,16 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                           <button
                             key={g}
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              touchedFieldsRef.current.add('genre');
                               setCustomGenres((prev) =>
                                 prev.includes(g)
                                   ? prev.filter((item) => item !== g)
                                   : prev.length >= 6
                                     ? prev
                                     : [...prev, g],
-                              )
-                            }
+                              );
+                            }}
                             className={`px-2.5 py-1 rounded-md text-[11px] border cursor-pointer ${
                               picked
                                 ? 'bg-[#E50914] border-[#E50914] text-white font-semibold'
@@ -2296,7 +2395,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       id="user-desc-input"
                       rows={2}
                       value={customDescription}
-                      onChange={(e) => setCustomDescription(e.target.value)}
+                      onChange={(e) => {
+                        touchedFieldsRef.current.add('description');
+                        setCustomDescription(e.target.value);
+                      }}
                       placeholder="Auto-filled plot summary (override if needed)..."
                       className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white resize-none"
                     />
@@ -2312,7 +2414,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       min={1}
                       max={10}
                       value={customImdb}
-                      onChange={(e) => setCustomImdb(e.target.value)}
+                      onChange={(e) => {
+                        touchedFieldsRef.current.add('imdb');
+                        setCustomImdb(e.target.value);
+                      }}
                       placeholder="7.5"
                       className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white font-mono-tabular"
                     />
@@ -2325,7 +2430,10 @@ export function MyStoragePage({ onNavigate }: MyStoragePageProps) {
                       id="user-duration-input"
                       type="text"
                       value={customDuration}
-                      onChange={(e) => setCustomDuration(e.target.value)}
+                      onChange={(e) => {
+                        touchedFieldsRef.current.add('duration');
+                        setCustomDuration(e.target.value);
+                      }}
                       placeholder="2h 15m or 45m / ep"
                       className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-white"
                     />
